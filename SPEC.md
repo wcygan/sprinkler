@@ -179,7 +179,7 @@ Synchronous `std::net::UdpSocket` test receiver for local or LAN verification (w
 - `--bind <ADDR>` (default `127.0.0.1:54321`)
 - `--duration <DUR>` (optional auto-stop; otherwise runs until `SIGINT`/`SIGTERM`)
 - `--expect-interval <DUR>`, `--expect-bytes <N>`, `--expect-stamped`, `--long-gap-multiplier <F>`, `--max-long-gap-pct <F>`, `--max-loss-pct <F>`
-- `--event-log <PATH>`: optional uncapped JSONL event log written on a background thread recording every `missing_seq`, `late_recovery`, and `rx_long_gap` event with `unix_ns`, RFC 3339 `utc`, `seq`, `tx_gap_us`, and `rx_gap_us` (plus trailing `summary` line) for millisecond-aligned diagnosis separating host pacing stalls (`tx_gap_us >> interval`), RF/path drops (`missing_seq`), and zero-loss network holds (`rx_long_gap` with clean `tx_gap_us` and `0` loss).
+- `--event-log <PATH>`: optional uncapped JSONL event log written on a background thread recording every `missing_seq`, `late_recovery`, `rx_long_gap`, and `rx_burst` (≥3 consecutive packets compressed below `0.25 × expect_interval`, capturing `tx_span_us` vs. `burst_span_us`) with `unix_ns`, RFC 3339 `utc`, `seq`, `tx_ns`, `tx_gap_us`, and `rx_gap_us` (plus trailing `summary` line) for millisecond-aligned diagnosis separating late sends, bunched hold-and-release arrivals, and dropped packets.
 - `--json`: emit structured summary JSON (`started_at_utc`, `ended_at_utc`, `received`, `missing`, `out_of_order`, `size_mismatches`, `invalid_magic`, `tx_gap_{p50,p99,p999,max}_us`, `rx_gap_{p50,p99,p999,max}_us`, `rx_long_gap_pct`, `event_log_entries`, `passed`).
 - `--no-tui`: disables the interactive `ratatui` live dashboard.
 - Exits `0` if all expectations pass, non-zero otherwise.

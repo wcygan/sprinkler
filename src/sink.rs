@@ -82,6 +82,7 @@ pub enum SinkEventKind {
     MissingSeq,
     LateRecovery,
     RxLongGap,
+    RxBurst,
 }
 
 /// Zero-allocation event passed from the RX hot loop to the background event logger.
@@ -91,12 +92,16 @@ struct SinkEventRaw {
     t_ns: u64,
     unix_ns: u64,
     seq: Option<u64>,
+    tx_ns: Option<u64>,
     from_seq: Option<u64>,
     to_seq: Option<u64>,
     missing_count: Option<u64>,
     recovered_missing: Option<bool>,
     rx_gap_us: Option<f64>,
     tx_gap_us: Option<f64>,
+    burst_count: Option<u64>,
+    burst_span_us: Option<f64>,
+    tx_span_us: Option<f64>,
 }
 
 /// Structured JSONL event written by `sprinkler sink --event-log`.
@@ -109,6 +114,8 @@ pub struct SinkEventRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub from_seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_seq: Option<u64>,
@@ -120,6 +127,12 @@ pub struct SinkEventRecord {
     pub rx_gap_us: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_gap_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_span_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_span_us: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,12 +230,16 @@ fn spawn_event_logger(path: PathBuf) -> io::Result<EventLoggerHandle> {
                     unix_ns: raw.unix_ns,
                     utc: format_utc_rfc3339(raw.unix_ns),
                     seq: raw.seq,
+                    tx_ns: raw.tx_ns,
                     from_seq: raw.from_seq,
                     to_seq: raw.to_seq,
                     missing_count: raw.missing_count,
                     recovered_missing: raw.recovered_missing,
                     rx_gap_us: raw.rx_gap_us,
                     tx_gap_us: raw.tx_gap_us,
+                    burst_count: raw.burst_count,
+                    burst_span_us: raw.burst_span_us,
+                    tx_span_us: raw.tx_span_us,
                 };
                 serde_json::to_writer(&mut writer, &rec)
                     .map_err(|e| io::Error::other(e.to_string()))?;
@@ -253,6 +270,64 @@ pub fn bind_sink_socket(bind: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)>
     socket.set_read_timeout(Some(Duration::from_millis(20)))?;
     let local = socket.local_addr()?;
     Ok((socket, local))
+}
+
+/// Zero-allocation tracker for compressed release bursts (`rx_gap < 0.25 * expect_interval`).
+#[derive(Debug, Default)]
+struct BurstTracker {
+    active: bool,
+    from_seq: Option<u64>,
+    to_seq: Option<u64>,
+    count: u64,
+    first_t_ns: u64,
+    last_t_ns: u64,
+    first_unix_ns: u64,
+    first_tx_ns: Option<u64>,
+    last_tx_ns: Option<u64>,
+}
+
+impl BurstTracker {
+    fn flush(
+        &mut self,
+        etx: &Option<mpsc::Sender<SinkEventRaw>>,
+        expected_events: &mut u64,
+        event_send_failed: &mut bool,
+    ) {
+        if self.active
+            && self.count >= 3
+            && let Some(tx_ch) = etx
+        {
+            *expected_events += 1;
+            let tx_span_us = match (self.first_tx_ns, self.last_tx_ns) {
+                (Some(a), Some(b)) => Some(b.saturating_sub(a) as f64 / 1000.0),
+                _ => None,
+            };
+            if tx_ch
+                .send(SinkEventRaw {
+                    kind: SinkEventKind::RxBurst,
+                    t_ns: self.first_t_ns,
+                    unix_ns: self.first_unix_ns,
+                    seq: self.from_seq,
+                    tx_ns: self.first_tx_ns,
+                    from_seq: self.from_seq,
+                    to_seq: self.to_seq,
+                    missing_count: None,
+                    recovered_missing: None,
+                    rx_gap_us: None,
+                    tx_gap_us: None,
+                    burst_count: Some(self.count),
+                    burst_span_us: Some(
+                        self.last_t_ns.saturating_sub(self.first_t_ns) as f64 / 1000.0,
+                    ),
+                    tx_span_us,
+                })
+                .is_err()
+            {
+                *event_send_failed = true;
+            }
+        }
+        *self = Self::default();
+    }
 }
 
 /// Runs the synchronous UDP sink on an already-bound `UdpSocket`, updating `stats` lock-free.
@@ -300,6 +375,16 @@ pub fn run_sink_on_socket_with_stats(
     let rx_long_gap_threshold_us = opts
         .expect_interval
         .map(|d| (d.as_nanos() as f64 / 1000.0) * opts.long_gap_multiplier);
+    // Consecutive packets arriving closer than 25% of expected interval indicate compressed release bunching.
+    let burst_gap_threshold_ns = opts
+        .expect_interval
+        .map(|d| ((d.as_nanos() as u64) / 4).max(1));
+
+    let mut prev_pkt_seq: Option<u64> = None;
+    let mut prev_pkt_tx_ns: Option<u64> = None;
+    let mut prev_pkt_t_ns: u64 = 0;
+    let mut prev_pkt_unix_ns: u64 = 0;
+    let mut burst = BurstTracker::default();
 
     let started_at_unix_ns = unix_now_ns();
     let started_at_utc = format_utc_rfc3339(started_at_unix_ns);
@@ -343,11 +428,13 @@ pub fn run_sink_on_socket_with_stats(
                 .store(size_mismatches, Ordering::Relaxed);
         }
 
+        let mut cur_rx_gap_ns: Option<u64> = None;
         let mut cur_rx_gap_us: Option<f64> = None;
         let mut is_rx_long_gap = false;
         if let Some(prev_rx) = last_rx_time {
             let rx_gap_ns = now.duration_since(prev_rx).as_nanos().min(u64::MAX as u128) as u64;
             let rx_gap_us = rx_gap_ns as f64 / 1000.0;
+            cur_rx_gap_ns = Some(rx_gap_ns);
             cur_rx_gap_us = Some(rx_gap_us);
             total_rx_gaps += 1;
             rx_gap_hist.record_ns(rx_gap_ns);
@@ -368,10 +455,12 @@ pub fn run_sink_on_socket_with_stats(
         last_rx_time = Some(now);
 
         let mut cur_seq: Option<u64> = None;
+        let mut cur_tx_ns: Option<u64> = None;
         let mut cur_tx_gap_us: Option<f64> = None;
 
         if let Some(hdr) = decode_stamped(&buf[..n]) {
             cur_seq = Some(hdr.seq);
+            cur_tx_ns = Some(hdr.tx_ns);
             match highest_seq {
                 None => {
                     highest_seq = Some(hdr.seq);
@@ -414,12 +503,16 @@ pub fn run_sink_on_socket_with_stats(
                                     t_ns,
                                     unix_ns: pkt_unix_ns,
                                     seq: Some(hdr.seq),
+                                    tx_ns: Some(hdr.tx_ns),
                                     from_seq: Some(hi + 1),
                                     to_seq: Some(hdr.seq - 1),
                                     missing_count: Some(gap),
                                     recovered_missing: None,
                                     rx_gap_us: cur_rx_gap_us,
                                     tx_gap_us: cur_tx_gap_us,
+                                    burst_count: None,
+                                    burst_span_us: None,
+                                    tx_span_us: None,
                                 })
                                 .is_err()
                             {
@@ -444,12 +537,16 @@ pub fn run_sink_on_socket_with_stats(
                                     t_ns,
                                     unix_ns: pkt_unix_ns,
                                     seq: Some(hdr.seq),
+                                    tx_ns: Some(hdr.tx_ns),
                                     from_seq: None,
                                     to_seq: None,
                                     missing_count: None,
                                     recovered_missing: Some(recovered),
                                     rx_gap_us: cur_rx_gap_us,
                                     tx_gap_us: None,
+                                    burst_count: None,
+                                    burst_span_us: None,
+                                    tx_span_us: None,
                                 })
                                 .is_err()
                             {
@@ -464,6 +561,36 @@ pub fn run_sink_on_socket_with_stats(
             stats.invalid_magic.store(invalid_magic, Ordering::Relaxed);
         }
 
+        if let (Some(b_thresh), Some(gap_ns)) = (burst_gap_threshold_ns, cur_rx_gap_ns) {
+            if gap_ns < b_thresh {
+                if !burst.active {
+                    burst = BurstTracker {
+                        active: true,
+                        from_seq: prev_pkt_seq,
+                        to_seq: cur_seq,
+                        count: 2,
+                        first_t_ns: prev_pkt_t_ns,
+                        last_t_ns: t_ns,
+                        first_unix_ns: prev_pkt_unix_ns,
+                        first_tx_ns: prev_pkt_tx_ns,
+                        last_tx_ns: cur_tx_ns,
+                    };
+                } else {
+                    burst.count += 1;
+                    burst.to_seq = cur_seq;
+                    burst.last_t_ns = t_ns;
+                    burst.last_tx_ns = cur_tx_ns;
+                }
+            } else if burst.active {
+                burst.flush(&event_tx, &mut expected_events, &mut event_send_failed);
+            }
+        }
+
+        prev_pkt_seq = cur_seq;
+        prev_pkt_tx_ns = cur_tx_ns;
+        prev_pkt_t_ns = t_ns;
+        prev_pkt_unix_ns = pkt_unix_ns;
+
         if is_rx_long_gap && let Some(ref etx) = event_tx {
             expected_events += 1;
             if etx
@@ -472,18 +599,26 @@ pub fn run_sink_on_socket_with_stats(
                     t_ns,
                     unix_ns: pkt_unix_ns,
                     seq: cur_seq,
+                    tx_ns: cur_tx_ns,
                     from_seq: None,
                     to_seq: None,
                     missing_count: None,
                     recovered_missing: None,
                     rx_gap_us: cur_rx_gap_us,
                     tx_gap_us: cur_tx_gap_us,
+                    burst_count: None,
+                    burst_span_us: None,
+                    tx_span_us: None,
                 })
                 .is_err()
             {
                 event_send_failed = true;
             }
         }
+    }
+
+    if burst.active {
+        burst.flush(&event_tx, &mut expected_events, &mut event_send_failed);
     }
 
     drop(event_tx);

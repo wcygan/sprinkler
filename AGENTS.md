@@ -19,7 +19,7 @@
 - `src/net.rs` — `socket2` unconnected UDP setup and `IP_TOS` / `IPV6_TCLASS` readback
 - `src/pacer.rs` — `PacerSchedule` slip policy, zero-alloc `GapHistogram`, atomic stats + `GapRing`, gap logger, dedicated TX loop
 - `src/probe.rs` — opt-in connected-UDP pre-flight check (`sprinkler probe`) for ICMP `Port Unreachable` / echo detection
-- `src/sink.rs` — synchronous `std::net::UdpSocket` test receiver with bounded-memory `GapHistogram`s, UTC window metadata, and optional uncapped `--event-log` JSONL (`missing_seq`, `late_recovery`, `rx_long_gap`)
+- `src/sink.rs` — synchronous `std::net::UdpSocket` test receiver with bounded-memory `GapHistogram`s, UTC window metadata, and optional uncapped `--event-log` JSONL (`missing_seq`, `late_recovery`, `rx_long_gap`, `rx_burst`)
 - `src/selftest.rs` — one-command loopback verification (`127.0.0.1:0`)
 - `src/ui.rs` — ANSI-colored CLI output (TTY & `NO_COLOR` aware)
 - `src/tui.rs` — live `ratatui` dashboards for `run` and `sink`

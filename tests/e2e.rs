@@ -734,23 +734,29 @@ fn sink_event_log_captures_missing_seq_late_recovery_and_rx_long_gap() {
     encode_stamped(&mut pkt, 3, 7_500_000);
     tx.send_to(&pkt, sink_addr).unwrap();
 
-    // Sleep 30 ms (> 2x 5 ms = 10 ms threshold) -> send seq 6 with clean 2.5 ms tx_ns gap
-    // (simulates H3 network hold without loss: triggers RxLongGap with tx_gap_us=2500.0)
+    // Sleep 30 ms (> 2x 5 ms = 10 ms threshold) -> send seq 6, 7, 8, 9 back-to-back with 5 ms tx_ns spacing
+    // (simulates H3 network hold-and-release: triggers RxLongGap on seq 6 AND RxBurst across 6..=9!)
     thread::sleep(Duration::from_millis(30));
     encode_stamped(&mut pkt, 6, 15_000_000);
+    tx.send_to(&pkt, sink_addr).unwrap();
+    encode_stamped(&mut pkt, 7, 20_000_000);
+    tx.send_to(&pkt, sink_addr).unwrap();
+    encode_stamped(&mut pkt, 8, 25_000_000);
+    tx.send_to(&pkt, sink_addr).unwrap();
+    encode_stamped(&mut pkt, 9, 30_000_000);
     tx.send_to(&pkt, sink_addr).unwrap();
 
     thread::sleep(Duration::from_millis(40));
     sink_stop.store(true, Ordering::Relaxed);
     let summary = sink_handle.join().expect("join").expect("sink ok");
 
-    assert_eq!(summary.received, 5);
+    assert_eq!(summary.received, 8);
     assert_eq!(summary.missing, 2); // 3 skipped - 1 late recovered
     assert_eq!(summary.out_of_order, 1);
     assert!(summary.rx_long_gaps >= 1);
     assert!(summary.started_at_utc.ends_with('Z'));
     assert!(summary.ended_at_utc.ends_with('Z'));
-    assert!(summary.event_log_entries.unwrap_or(0) >= 3);
+    assert!(summary.event_log_entries.unwrap_or(0) >= 4);
 
     let raw = fs::read_to_string(&event_log_path).expect("read event log");
     let lines: Vec<serde_json::Value> = raw
@@ -759,7 +765,7 @@ fn sink_event_log_captures_missing_seq_late_recovery_and_rx_long_gap() {
         .collect();
     assert_eq!(lines.len() as u64, summary.event_log_entries.unwrap() + 1);
 
-    // Verify all 3 diagnostic event kinds and UTC timestamps
+    // Verify all 4 diagnostic event kinds (missing_seq, late_recovery, rx_long_gap, rx_burst) + UTC + tx_ns
     let missing_ev = lines
         .iter()
         .find(|v| v["event"].as_str() == Some("missing_seq"))
@@ -767,6 +773,7 @@ fn sink_event_log_captures_missing_seq_late_recovery_and_rx_long_gap() {
     assert_eq!(missing_ev["from_seq"].as_u64(), Some(2));
     assert_eq!(missing_ev["to_seq"].as_u64(), Some(4));
     assert_eq!(missing_ev["missing_count"].as_u64(), Some(3));
+    assert_eq!(missing_ev["tx_ns"].as_u64(), Some(12_500_000));
     assert!(missing_ev["utc"].as_str().is_some_and(|s| s.ends_with('Z')));
 
     let late_ev = lines
@@ -782,9 +789,20 @@ fn sink_event_log_captures_missing_seq_late_recovery_and_rx_long_gap() {
         .expect("rx_long_gap event on seq 6");
     assert!(hold_ev["rx_gap_us"].as_f64().unwrap_or(0.0) >= 20_000.0);
     assert_eq!(hold_ev["tx_gap_us"].as_f64(), Some(2_500.0));
+    assert_eq!(hold_ev["tx_ns"].as_u64(), Some(15_000_000));
     assert!(hold_ev["utc"].as_str().is_some_and(|s| s.ends_with('Z')));
 
+    let burst_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("rx_burst"))
+        .expect("rx_burst event for bunched release");
+    assert_eq!(burst_ev["from_seq"].as_u64(), Some(6));
+    assert_eq!(burst_ev["to_seq"].as_u64(), Some(9));
+    assert_eq!(burst_ev["burst_count"].as_u64(), Some(4));
+    assert_eq!(burst_ev["tx_span_us"].as_f64(), Some(15_000.0));
+    assert!(burst_ev["burst_span_us"].as_f64().unwrap_or(99_999.0) < 5_000.0);
+
     let last = lines.last().unwrap();
-    assert_eq!(last["summary"]["received"].as_u64(), Some(5));
+    assert_eq!(last["summary"]["received"].as_u64(), Some(8));
     assert_eq!(last["summary"]["missing"].as_u64(), Some(2));
 }
