@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & E2E tests
+        run: cargo test --workspace -- --test-threads=1
+      - name: Release selftest
+        run: |
+          cargo build --release
+          ./target/release/sprinkler selftest --duration 2s --interval 2.5ms --json
+
+  aeneas-drift:
+    name: Aeneas extraction drift check
+    runs-on: ubuntu-latest
+    env:
+      AENEAS_TAG: nightly-2026.12.08-0a8562f
+      CHARON_RUST_TOOLCHAIN: nightly-2026-11-25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly-2026-11-25
+        with:
+          components: rustc-dev, llvm-tools, rust-src
+      - name: Cache prebuilt Charon + Aeneas
+        id: aeneas-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sprinkler/aeneas/${{ env.AENEAS_TAG }}
+          key: aeneas-linux-x86_64-${{ env.AENEAS_TAG }}
+      - name: Download pinned Charon + Aeneas
+        if: steps.aeneas-cache.outputs.cache-hit != 'true'
+        run: |
+          DEST="$HOME/.cache/sprinkler/aeneas/$AENEAS_TAG"
+          mkdir -p "$DEST"
+          curl -fsSL "https://github.com/AeneasVerif/aeneas/releases/download/$AENEAS_TAG/aeneas-linux-x86_64.tar.gz" \
+            | tar -xzf - -C "$DEST"
+      - name: Re-extract crates/sprinkler-core and check for drift
+        run: |
+          ./scripts/extract-aeneas.sh
+          git diff --exit-code formal/SprinklerCore/
+
+  lean-proofs:
+    name: Lean 4 formal proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Cache formal/.lake
+        uses: actions/cache@v4
+        with:
+          path: formal/.lake
+          key: lean-lake-${{ hashFiles('formal/lean-toolchain', 'formal/lakefile.toml', 'formal/lake-manifest.json') }}
+          restore-keys: |
+            lean-lake-
+      - name: Build Lean 4 proof suite
+        working-directory: formal
+        run: |
+          lake exe cache get || true
+          lake build
+      - name: Audit zero sorry / custom axiom / admit
+        run: |
+          if grep -rnE '^\s*(sorry|axiom|admit)\b|\bsorry\b' formal/SprinklerProofs/ formal/SprinklerCore/ | grep -v 'zero `sorry`s'; then
+            echo "Found forbidden sorry/axiom/admit in Lean files!" >&2
+            exit 1
+          fi
+
+  nix:
+    name: Nix build & devShell
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Build package via flake
+        run: nix build --no-link
+      - name: Smoke-test nix develop shell
+        run: nix develop --command cargo fmt --check
