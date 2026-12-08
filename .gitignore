@@ -1,0 +1,5 @@
+/target
+/formal/.lake
+sprinkler.toml
+*.jsonl
+.DS_Store

@@ -1,0 +1,226 @@
+# `sprinkler` Specification
+
+**Status:** Draft v0.1  
+**Language / Runtime:** Rust (Edition 2024, `rustc` ≥ 1.85) + [`tokio`](https://docs.rs/tokio/latest/tokio/)  
+**License:** MIT / Apache-2.0 (open source)
+
+---
+
+## 1. Overview & Motivation
+
+`sprinkler` is a lightweight, constant-cadence, **one-way UDP packet pacer** written in Rust. It sends tiny, evenly spaced UDP datagrams at configurable sub-millisecond to multi-millisecond intervals (for example, `41 B` every `2.5 ms` ≈ `221 kbps`, or `1.667 ms` ≈ `331 kbps`) to an endpoint you control.
+
+### Why it exists
+- **Shared-medium upstream keepalive:** On shared-access networks (such as DOCSIS cable uplinks experiencing contention-request starvation or aggressive idle/power-save transitions), keeping a tiny, steady upstream trickle can prevent an idle transmit queue from repeatedly falling back into high-latency media acquisition.
+- **Zero GC pauses & zero return traffic:** Unlike garbage-collected runtimes or echo-based tools (`ping`, `irtt`), `sprinkler` allocates zero heap memory in its send loop and transmits strictly **one-way UDP** so return/downstream traffic is untouched.
+- **Built-in local verification:** Includes an async Tokio UDP receiver (`sprinkler sink`) and one-command loopback verification (`sprinkler selftest`) so pacing precision, packet sizes, DSCP tagging, and gap statistics can be verified end-to-end locally before touching a real network.
+
+### Non-goals
+- **Not a load/stress generator or flood tool.** Hard safety guardrails cap packet rate and wire bitrate to prevent accidental abuse.
+- **Not a two-way latency/RTT monitor.** One-way transmission only; use dedicated tools for two-way probing.
+
+---
+
+## 2. Architecture (`tokio` + Precision Pacer)
+
+```text
+                       ┌─────────────────────────────────────────────┐
+  sprinkler.toml ─────►│            Tokio Async Runtime              │
+  CLI overrides        │  • Config validation & DNS resolution       │
+                       │  • Duration timer & SIGINT/SIGTERM handling │
+                       │  • Live stderr progress ticker (optional)   │
+                       │  • Built-in `sink` / `selftest` UDP recv    │
+                       └──────────────┬───────────────▲──────────────┘
+                                      │               │
+                        watch::Receiver<bool>   Atomic stats +
+                        (graceful shutdown)     gap log stream
+                                      │               │
+                       ┌──────────────▼───────────────┴──────────────┐
+                       │  Dedicated TX Thread (spawn_blocking)       │
+                       │  • Unconnected UdpSocket + DSCP (socket2)   │
+                       │  • Monotonic Instant hybrid sleep + spin    │
+                       │  • Zero allocations in hot send loop        │
+                       │  • No catch-up bursting on OS slips         │
+                       └──────────────────────┬──────────────────────┘
+                                              │  one-way UDP (DSCP CS1)
+                                              ▼
+                       Owned target (e.g., cloud VM NSG-dropped port
+                       or local `sprinkler sink` on 127.0.0.1)
+```
+
+### Why `spawn_blocking` for the TX loop instead of `tokio::time::interval`?
+Tokio’s async timer wheel operates at **1 ms tick granularity**, which quantizes fractional intervals (e.g., `1.667 ms` or `2.5 ms`) into uneven bursts and interacts with OS timer coalescing (especially macOS XNU timer coalescing on sleeps > 1 ms).
+
+`sprinkler` uses **`tokio`** where async I/O and orchestration excel—lifecycle, graceful signals, timeouts, live reporting, and the async `tokio::net::UdpSocket` receiver for `sink` and `selftest`—while isolating the hot UDP transmit loop on a dedicated OS thread via `tokio::task::spawn_blocking`:
+
+1. **Hybrid sleep + spin pacing:** For each scheduled `next_deadline: Instant`:
+   - If `remaining > spin_lead`, sleep coarsely for `remaining - spin_lead` (`std::thread::sleep`).
+   - Spin with `std::hint::spin_loop()` until `Instant::now() >= next_deadline`.
+   - Platform defaults for `spin_lead = "auto"`:
+     - **Linux:** `250 µs` (`CLOCK_MONOTONIC`, minimal coalescing)
+     - **macOS:** `3500 µs` (prevents XNU coalescing overshoots on 1–20 ms sleeps)
+     - **Windows:** `2000 µs`
+2. **Slip / drift policy (no catch-up bursts):**
+   - Normal tick: `next_deadline += interval`.
+   - If an OS scheduling pause causes `now > next_deadline + interval`, **do not** fire a catch-up burst of back-to-back packets. Instead, reset `next_deadline = now + interval` and record a missed/slipped slot.
+3. **Uncapped long-gap accounting:**
+   - Every inter-write gap exceeding `long_gap_multiplier * interval` (default `2.0×`) increments `long_gaps`, updates `max_gap_ns`, and—when `gap_log_path` is set—streams `{ "seq": ..., "t_ns": ..., "gap_us": ... }` to disk with **no fixed entry cap** (unlike fixed 256-entry rings that truncate high-rate diagnostics).
+   - At run end, if `gap_log_path` was enabled, the writer flushes and asserts `logged_entries == summary.long_gaps`.
+4. **Unconnected UDP + DiffServ (`DSCP`):**
+   - Uses an **unconnected** `std::net::UdpSocket` (`bind` + `send_to`) so unexpected ICMP `Port Unreachable` responses cannot trigger `ECONNREFUSED` crashes.
+   - Applies `DSCP` via `socket2` (`set_tos_v4` for IPv4, `set_tclass_v6` for IPv6) before sending, defaulting to **`CS1` (Bulk, `0x20`)** so router QoS/CAKE queues always prioritize interactive/game traffic ahead of `sprinkler`.
+
+---
+
+## 3. Configuration (`sprinkler.toml`)
+
+### Discovery & precedence
+1. CLI flags (highest priority)
+2. Explicit `--config <path>`
+3. `./sprinkler.toml` in the current working directory
+4. `$XDG_CONFIG_HOME/sprinkler/sprinkler.toml` (or platform config dir)
+
+### Schema
+
+```toml
+[target]
+# Required. Destination IP:port or hostname:port that you own/control.
+# Recommended production target: an unused firewall/NSG-dropped UDP port on your own cloud VM.
+address = "127.0.0.1:54321"
+# Optional local bind address. Defaults to "0.0.0.0:0" (or "[::]:0" for IPv6 targets).
+bind = "0.0.0.0:0"
+
+[pacing]
+# Target time between consecutive UDP writes ("us", "ms", "s").
+interval = "2.5ms"
+# UDP payload length in bytes (1..=1200; minimum 20 when payload_mode = "stamped").
+payload_bytes = 41
+# "stamped" writes a 20-byte magic+seq+tx_ns header (for sink/selftest) zero-padded to payload_bytes.
+# "zero" writes all-zero bytes.
+payload_mode = "stamped"
+# Coarse-sleep lead before busy-spin: "auto" or an explicit duration (e.g. "250us", "3.5ms").
+spin_lead = "auto"
+# Safety auto-stop duration. Required unless allow_infinite = true and duration = "none".
+duration = "2h"
+allow_infinite = false
+
+[network]
+# DiffServ marking: "cs1" (Bulk, default), "le" (Lower Effort), "cs0" (Best Effort), or integer 0..=63.
+dscp = "cs1"
+# Optional IP TTL. Omit for OS default (typically 64). Values < 8 are rejected.
+# ttl = 64
+
+[safety]
+# Guardrails against accidental misconfiguration.
+min_interval = "500us"      # Hard floor: 2,000 pps max by default
+max_wire_kbps = 1000.0      # Hard ceiling: 1 Mbps IP+UDP wire rate by default
+
+[telemetry]
+# Periodic stderr status line ("0s" disables periodic output; final summary always prints).
+report_interval = "10s"
+# Gap threshold multiplier: gaps > long_gap_multiplier * interval count as long write gaps.
+long_gap_multiplier = 2.0
+# Quality gate threshold used by `selftest` and `sink` (and optional `--strict` on `run`).
+max_long_gap_pct = 1.0
+# Optional JSONL file recording every long write gap (uncapped) + final summary line.
+# gap_log_path = "sprinkler-gaps.jsonl"
+```
+
+### Validation rules (enforced before opening sockets or sending)
+- `pacing.interval >= safety.min_interval` and `safety.min_interval >= 200us`.
+- `pacing.payload_bytes` in `1..=1200`, and `>= 20` when `payload_mode == "stamped"`.
+- Computed IP+UDP wire bitrate `<= safety.max_wire_kbps`, where:
+  - `wire_bytes = payload_bytes + (20 for IPv4 | 40 for IPv6) + 8 (UDP)`
+  - `wire_kbps = (wire_bytes * 8.0) / (interval_secs * 1000.0)`
+- If `network.ttl` is set, `ttl >= 8` (blocks low-TTL tricks that hammer intermediate routers with ICMP Time Exceeded).
+- `pacing.duration` must be finite and `> 0` unless `allow_infinite = true`.
+- `pacing.spin_lead` (when explicit) must be `<= pacing.interval`.
+
+---
+
+## 4. Wire Format (`payload_mode = "stamped"`)
+
+All multi-byte integers are **big-endian** (network byte order):
+
+| Offset | Size | Field | Description |
+|---|---:|---|---|
+| `0..4` | 4 B | `magic` | ASCII `b"SPRK"` (`0x53 0x50 0x52 0x4B`) |
+| `4..12` | 8 B | `seq` | Monotonic 0-based packet sequence number (`u64`) |
+| `12..20` | 8 B | `tx_ns` | Sender monotonic nanoseconds since run start (`u64`) |
+| `20..N` | `N-20` B | `pad` | Zero bytes up to `payload_bytes` |
+
+This format lets `sprinkler sink` detect missing packets, out-of-order arrivals, wrong payload sizes, and both sender-side (`tx_ns` deltas) and receiver-side (`rx_ns` deltas) inter-packet gaps without wall-clock synchronization.
+
+---
+
+## 5. CLI Interface
+
+### `sprinkler run`
+Runs the one-way UDP pacer using `sprinkler.toml` (plus optional CLI overrides).
+- `--config <PATH>`: path to `sprinkler.toml`
+- `--target <ADDR>`, `--interval <DUR>`, `--payload-bytes <N>`, `--duration <DUR>`, `--dscp <VAL>`, `--gap-log <PATH>`
+- `--dry-run`: validates config, resolves target address, prints exact `pps`, IP+UDP `kbps`, DSCP hex, and resolved `spin_lead`, then exits `0` without sending.
+- `--strict`: exits non-zero if `long_gap_pct > max_long_gap_pct` or `write_errors > 0`.
+- `--json`: prints final run summary as a single JSON object to `stdout` (progress lines always go to `stderr`).
+
+### `sprinkler check`
+Validates `sprinkler.toml`, prints the resolved effective configuration and exact wire bitrate, and exits `0` on valid config or `2` on validation error.
+
+### `sprinkler sink`
+Async `tokio::net::UdpSocket` test receiver for local or LAN verification.
+- `--bind <ADDR>` (default `127.0.0.1:54321`)
+- `--duration <DUR>` (optional auto-stop; otherwise runs until `SIGINT`/`SIGTERM`)
+- `--expect-interval <DUR>`, `--expect-bytes <N>`, `--max-long-gap-pct <F>`, `--max-loss-pct <F>`
+- `--json`: emit structured summary JSON (`received`, `missing`, `out_of_order`, `size_mismatches`, `tx_gap_{p50,p99,max}_us`, `rx_gap_{p50,p99,max}_us`, `rx_long_gap_pct`, `passed`).
+- Exits `0` if all expectations pass, non-zero otherwise.
+
+### `sprinkler selftest`
+One-command, zero-network **end-to-end local verification**:
+- Reads `sprinkler.toml` (if present, or uses built-in defaults), clones `[pacing]`, `[network]`, and `[telemetry]` while overriding `[target].address` to an ephemeral loopback `sprinkler sink` bound on `127.0.0.1:0` and `duration` to `--duration` (default `3s`).
+- Runs the real Tokio runtime + `spawn_blocking` TX pacer + async UDP sink concurrently.
+- Asserts:
+  1. `received > 0` and within expected count window for `duration / interval`
+  2. `missing == 0`, `out_of_order == 0`, `size_mismatches == 0`, `write_errors == 0`
+  3. Sender `long_gap_pct <= max_long_gap_pct` and receiver `rx_long_gap_pct <= max_long_gap_pct`
+  4. DSCP socket option applied cleanly
+  5. Clean shutdown within `200 ms` of `duration`
+- Prints a concise human-readable (or `--json`) PASS/FAIL report and exits `0` on pass.
+
+---
+
+## 6. End-to-End Local Verification Plan
+
+Every change must pass:
+
+1. **Unit test suite (`cargo test --lib`):**
+   - TOML parsing, defaults, CLI override precedence, and every validation failure mode (rate floor, bitrate ceiling, `ttl < 8`, `payload_bytes < 20` in `stamped` mode, `allow_infinite = false` with `duration = "none"`).
+   - Wire bitrate math for both IPv4 (`+28 B`) and IPv6 (`+48 B`).
+   - Stamped wire header encode/decode round-trip.
+   - Slip/catch-up logic verifying that a simulated OS stall resets `next_deadline` without bursting.
+2. **In-process loopback E2E tests (`cargo test --test e2e`):**
+   - Loads a real temp `sprinkler.toml` and runs full sender → loopback UDP → Tokio `sink` at both `2.5ms` (`400 pps`) and `1667us` (`600 pps`) for 2 seconds each; verifies `0` packet loss, `0` reorders, exact `41 B` payloads, expected packet count, and `long_gap_pct <= 1.0%`.
+   - Verifies `IP_TOS` readback (`0x20` for `cs1`) on the bound UDP socket via `socket2`.
+   - Verifies uncapped `gap_log_path` JSONL output matches `summary.long_gaps` exactly.
+   - Verifies early cancellation (`watch` / `SIGINT` path) terminates cleanly and flushes final summary.
+3. **Two-process CLI smoke test:**
+   - Spawns compiled `sprinkler sink --bind 127.0.0.1:<port> --duration 4s --expect-interval 2.5ms --expect-bytes 41` and `sprinkler run --config <temp.toml> --duration 2s --strict` as separate OS processes and verifies both exit `0`.
+   - Runs `sprinkler selftest --duration 3s` directly and verifies exit `0`.
+
+---
+
+## 7. Dependencies (Minimal Crate Footprint)
+
+- `tokio` (`rt-multi-thread`, `macros`, `net`, `time`, `signal`, `sync`)
+- `socket2` (cross-platform DSCP `IP_TOS` / `IPV6_TCLASS` without hand-rolled `unsafe`)
+- `clap` (`derive`) for CLI parsing
+- `serde` (`derive`) + `toml` + `serde_json` for `sprinkler.toml` and JSON/JSONL telemetry
+- `humantime` (or small built-in parser) for durations like `"2.5ms"`, `"1667us"`, `"2h"`
+
+---
+
+## 8. Deployment & Good-Citizenship Notes (for README)
+
+- **Only target an IP/port you own or explicitly control.** A zero-server setup is an unused UDP port blocked by a cloud firewall/NSG (for example, Azure NSG default `DenyAllInBound` or `nftables drop`), verified once with `tcpdump icmp` to confirm zero ICMP `Port Unreachable` replies.
+- **Avoid low-TTL dropping:** Never set small TTL values to drop packets inside an ISP’s network.
+- **Keep `dscp = "cs1"`** so local router queues (CAKE / FQ-CoDel) always place interactive traffic ahead of `sprinkler`.
+- **Linux hosts pace best:** On Linux, `sprinkler` achieves sub-50 µs pacing precision with minimal CPU; optional `chrt -f 50` (or `CAP_SYS_NICE`) further eliminates scheduling jitter under heavy system load.

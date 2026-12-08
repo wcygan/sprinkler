@@ -1,0 +1,486 @@
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tokio::sync::watch;
+
+use crate::config::{EffectiveConfig, MAX_PAYLOAD_BYTES, PayloadMode};
+use crate::net::create_tx_socket;
+use crate::wire::encode_stamped;
+
+/// Pure pacing schedule implementing the no-catch-up-burst slip policy.
+#[derive(Debug, Clone)]
+pub struct PacerSchedule {
+    interval: Duration,
+    next_deadline: Instant,
+    slipped_slots: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceOutcome {
+    Normal,
+    Slipped,
+}
+
+impl PacerSchedule {
+    pub fn new(start: Instant, interval: Duration) -> Self {
+        Self {
+            interval,
+            next_deadline: start,
+            slipped_slots: 0,
+        }
+    }
+
+    pub fn next_deadline(&self) -> Instant {
+        self.next_deadline
+    }
+
+    pub fn slipped_slots(&self) -> u64 {
+        self.slipped_slots
+    }
+
+    /// Advances the schedule after sending a packet at `now`.
+    ///
+    /// - Normal tick: `next_deadline += interval`.
+    /// - Slip policy: if `now > next_deadline + interval`, do NOT fire catch-up
+    ///   bursts; reset `next_deadline = now + interval` and record a slipped slot.
+    pub fn advance(&mut self, now: Instant) -> AdvanceOutcome {
+        let normal_next = self.next_deadline + self.interval;
+        if now > normal_next {
+            self.next_deadline = now + self.interval;
+            self.slipped_slots += 1;
+            AdvanceOutcome::Slipped
+        } else {
+            self.next_deadline = normal_next;
+            AdvanceOutcome::Normal
+        }
+    }
+}
+
+/// Lock-free live counters updated by the dedicated TX thread and read by the Tokio reporter.
+#[derive(Debug, Default)]
+pub struct LiveStats {
+    pub packets_sent: AtomicU64,
+    pub bytes_sent: AtomicU64,
+    pub write_errors: AtomicU64,
+    pub long_gaps: AtomicU64,
+    pub slipped_slots: AtomicU64,
+    pub max_gap_ns: AtomicU64,
+}
+
+impl LiveStats {
+    pub fn update_max_gap(&self, gap_ns: u64) {
+        let mut current = self.max_gap_ns.load(Ordering::Relaxed);
+        while gap_ns > current {
+            match self.max_gap_ns.compare_exchange_weak(
+                current,
+                gap_ns,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct GapRecord {
+    pub seq: u64,
+    pub t_ns: u64,
+    pub gap_us: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunSummary {
+    pub target: SocketAddr,
+    pub interval_us: f64,
+    pub payload_bytes: usize,
+    pub wire_bytes: usize,
+    pub dscp_hex: String,
+    pub applied_tos_hex: String,
+    pub spin_lead_us: f64,
+    pub packets_sent: u64,
+    pub bytes_sent: u64,
+    pub write_errors: u64,
+    pub slipped_slots: u64,
+    pub long_gaps: u64,
+    pub long_gap_pct: f64,
+    pub max_gap_us: f64,
+    pub elapsed_secs: f64,
+    pub actual_pps: f64,
+    pub actual_wire_kbps: f64,
+    pub gap_log_entries: Option<u64>,
+    pub strict_passed: bool,
+}
+
+impl RunSummary {
+    pub fn format_human(&self) -> String {
+        format!(
+            "run summary: sent={} pkts ({} B), errors={}, slipped={}, long_gaps={} ({:.3}%), max_gap={:.1}us, elapsed={:.3}s, rate={:.1} pps ({:.1} kbps), tos={}",
+            self.packets_sent,
+            self.bytes_sent,
+            self.write_errors,
+            self.slipped_slots,
+            self.long_gaps,
+            self.long_gap_pct,
+            self.max_gap_us,
+            self.elapsed_secs,
+            self.actual_pps,
+            self.actual_wire_kbps,
+            self.applied_tos_hex,
+        )
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct GapLogSummaryLine<'a> {
+    summary: &'a RunSummary,
+}
+
+struct GapLoggerHandle {
+    tx: mpsc::Sender<GapRecord>,
+    summary_tx: mpsc::SyncSender<RunSummary>,
+    join: thread::JoinHandle<io::Result<u64>>,
+}
+
+fn spawn_gap_logger(path: PathBuf) -> io::Result<GapLoggerHandle> {
+    let file = File::create(&path)?;
+    let (tx, rx) = mpsc::channel::<GapRecord>();
+    let (summary_tx, summary_rx) = mpsc::sync_channel::<RunSummary>(1);
+
+    let join = thread::Builder::new()
+        .name("sprinkler-gap-log".to_string())
+        .spawn(move || -> io::Result<u64> {
+            let mut writer = BufWriter::new(file);
+            let mut count: u64 = 0;
+            while let Ok(rec) = rx.recv() {
+                serde_json::to_writer(&mut writer, &rec)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                writer.write_all(b"\n")?;
+                count += 1;
+            }
+            if let Ok(summary) = summary_rx.recv() {
+                let line = GapLogSummaryLine { summary: &summary };
+                serde_json::to_writer(&mut writer, &line)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                writer.write_all(b"\n")?;
+            }
+            writer.flush()?;
+            Ok(count)
+        })?;
+
+    Ok(GapLoggerHandle {
+        tx,
+        summary_tx,
+        join,
+    })
+}
+
+/// Runs the dedicated TX pacer on a blocking OS thread via `tokio::task::spawn_blocking`,
+/// coordinated with optional duration timeout, shutdown signal, and periodic stderr progress reporting.
+pub async fn run_pacer(
+    cfg: EffectiveConfig,
+    shutdown_rx: watch::Receiver<bool>,
+    enable_progress: bool,
+) -> io::Result<RunSummary> {
+    // Open and configure the unconnected UDP socket before entering the TX loop.
+    let (socket, applied_tos) = create_tx_socket(cfg.bind_addr, cfg.dscp, cfg.ttl)?;
+
+    let gap_logger = match &cfg.gap_log_path {
+        Some(path) => Some(spawn_gap_logger(path.clone())?),
+        None => None,
+    };
+
+    let stats = Arc::new(LiveStats::default());
+    let start_wall = Instant::now();
+
+    // Optional periodic stderr progress ticker managed by Tokio.
+    let (progress_stop_tx, mut progress_stop_rx) = watch::channel(false);
+    let progress_handle = if enable_progress && !cfg.report_interval.is_zero() {
+        let stats_clone = Arc::clone(&stats);
+        let report_interval = cfg.report_interval;
+        let wire_bytes = cfg.wire_bytes;
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(report_interval);
+            ticker.tick().await; // skip immediate tick at t=0
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let sent = stats_clone.packets_sent.load(Ordering::Relaxed);
+                        let errs = stats_clone.write_errors.load(Ordering::Relaxed);
+                        let lg = stats_clone.long_gaps.load(Ordering::Relaxed);
+                        let max_us = stats_clone.max_gap_ns.load(Ordering::Relaxed) as f64 / 1000.0;
+                        let elapsed = start_wall.elapsed().as_secs_f64().max(1e-9);
+                        let pps = sent as f64 / elapsed;
+                        let kbps = (sent as f64 * wire_bytes as f64 * 8.0) / (elapsed * 1000.0);
+                        let lg_pct = if sent > 1 {
+                            (lg as f64 / (sent - 1) as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        eprintln!(
+                            "[sprinkler] t={:.1}s sent={} pps={:.1} wire={:.1}kbps long_gaps={} ({:.2}%) max_gap={:.1}us errs={}",
+                            elapsed, sent, pps, kbps, lg, lg_pct, max_us, errs
+                        );
+                    }
+                    _ = progress_stop_rx.changed() => {
+                        break;
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let stats_tx = Arc::clone(&stats);
+    let cfg_tx = cfg.clone();
+
+    let (gap_tx, gap_summary_tx, gap_join) = match gap_logger {
+        Some(h) => (Some(h.tx), Some(h.summary_tx), Some(h.join)),
+        None => (None, None, None),
+    };
+
+    let tx_handle = tokio::task::spawn_blocking(move || -> io::Result<RunSummary> {
+        let mut buf = [0u8; MAX_PAYLOAD_BYTES];
+        let payload = &mut buf[..cfg_tx.payload_bytes];
+        let target = cfg_tx.target_addr;
+        let interval = cfg_tx.interval;
+        let spin_lead = cfg_tx.spin_lead;
+        let payload_mode = cfg_tx.payload_mode;
+        let long_gap_threshold_ns =
+            (interval.as_nanos() as f64) * cfg_tx.long_gap_multiplier;
+
+        let start = Instant::now();
+        let stop_at = cfg_tx.duration.map(|d| start + d);
+        let mut schedule = PacerSchedule::new(start, interval);
+
+        let mut seq: u64 = 0;
+        let mut prev_tx_ns: Option<u64> = None;
+        let mut local_sent: u64 = 0;
+        let mut local_bytes: u64 = 0;
+        let mut local_errors: u64 = 0;
+        let mut local_long_gaps: u64 = 0;
+        let mut local_max_gap_ns: u64 = 0;
+
+        'send_loop: loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if let Some(deadline_stop) = stop_at
+                && Instant::now() >= deadline_stop
+            {
+                break;
+            }
+
+            let target_time = schedule.next_deadline();
+            loop {
+                let now = Instant::now();
+                if now >= target_time {
+                    break;
+                }
+                if *shutdown_rx.borrow() {
+                    break 'send_loop;
+                }
+                if let Some(deadline_stop) = stop_at
+                    && now >= deadline_stop
+                {
+                    break 'send_loop;
+                }
+
+                let remaining = target_time.duration_since(now);
+                if remaining > spin_lead {
+                    let mut sleep_dur = remaining - spin_lead;
+                    if let Some(deadline_stop) = stop_at {
+                        let until_stop = deadline_stop.saturating_duration_since(now);
+                        if until_stop < sleep_dur {
+                            sleep_dur = until_stop;
+                        }
+                    }
+                    // Cap sleep chunks to keep signal shutdown responsive.
+                    std::thread::sleep(sleep_dur.min(Duration::from_millis(25)));
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+
+            // Re-check duration/shutdown right before transmit.
+            let send_now = Instant::now();
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if let Some(deadline_stop) = stop_at
+                && send_now >= deadline_stop
+            {
+                break;
+            }
+
+            let tx_ns = send_now.duration_since(start).as_nanos() as u64;
+            if payload_mode == PayloadMode::Stamped {
+                encode_stamped(payload, seq, tx_ns);
+            }
+
+            match socket.send_to(payload, target) {
+                Ok(n) => {
+                    local_sent += 1;
+                    local_bytes += n as u64;
+                    stats_tx.packets_sent.store(local_sent, Ordering::Relaxed);
+                    stats_tx.bytes_sent.store(local_bytes, Ordering::Relaxed);
+
+                    if let Some(prev) = prev_tx_ns {
+                        let gap_ns = tx_ns.saturating_sub(prev);
+                        if gap_ns > local_max_gap_ns {
+                            local_max_gap_ns = gap_ns;
+                            stats_tx.update_max_gap(gap_ns);
+                        }
+                        if (gap_ns as f64) > long_gap_threshold_ns {
+                            local_long_gaps += 1;
+                            stats_tx
+                                .long_gaps
+                                .store(local_long_gaps, Ordering::Relaxed);
+                            if let Some(ref gtx) = gap_tx {
+                                let _ = gtx.send(GapRecord {
+                                    seq,
+                                    t_ns: tx_ns,
+                                    gap_us: gap_ns as f64 / 1000.0,
+                                });
+                            }
+                        }
+                    }
+                    prev_tx_ns = Some(tx_ns);
+                    seq += 1;
+                }
+                Err(_) => {
+                    local_errors += 1;
+                    stats_tx
+                        .write_errors
+                        .store(local_errors, Ordering::Relaxed);
+                }
+            }
+
+            let after_send = Instant::now();
+            if schedule.advance(after_send) == AdvanceOutcome::Slipped {
+                stats_tx
+                    .slipped_slots
+                    .store(schedule.slipped_slots(), Ordering::Relaxed);
+            }
+        }
+
+        // Drop gap_tx so the logger thread finishes draining all GapRecords.
+        drop(gap_tx);
+
+        let elapsed_secs = start.elapsed().as_secs_f64().max(1e-9);
+        let total_gaps = local_sent.saturating_sub(1);
+        let long_gap_pct = if total_gaps == 0 {
+            0.0
+        } else {
+            (local_long_gaps as f64 / total_gaps as f64) * 100.0
+        };
+        let actual_pps = local_sent as f64 / elapsed_secs;
+        let actual_wire_kbps =
+            (local_sent as f64 * cfg_tx.wire_bytes as f64 * 8.0) / (elapsed_secs * 1000.0);
+        let strict_passed =
+            long_gap_pct <= cfg_tx.max_long_gap_pct && local_errors == 0;
+
+        let mut summary = RunSummary {
+            target,
+            interval_us: interval.as_nanos() as f64 / 1000.0,
+            payload_bytes: cfg_tx.payload_bytes,
+            wire_bytes: cfg_tx.wire_bytes,
+            dscp_hex: cfg_tx.dscp.tos_hex(),
+            applied_tos_hex: format!("0x{:02x}", applied_tos),
+            spin_lead_us: spin_lead.as_nanos() as f64 / 1000.0,
+            packets_sent: local_sent,
+            bytes_sent: local_bytes,
+            write_errors: local_errors,
+            slipped_slots: schedule.slipped_slots(),
+            long_gaps: local_long_gaps,
+            long_gap_pct,
+            max_gap_us: local_max_gap_ns as f64 / 1000.0,
+            elapsed_secs,
+            actual_pps,
+            actual_wire_kbps,
+            gap_log_entries: None,
+            strict_passed,
+        };
+
+        if let (Some(stx), Some(join)) = (gap_summary_tx, gap_join) {
+            let _ = stx.send(summary.clone());
+            let logged_entries = join
+                .join()
+                .map_err(|_| io::Error::other("gap logger thread panicked"))??;
+            assert_eq!(
+                logged_entries, summary.long_gaps,
+                "gap log entry count ({}) must equal summary.long_gaps ({})",
+                logged_entries, summary.long_gaps
+            );
+            summary.gap_log_entries = Some(logged_entries);
+        }
+
+        Ok(summary)
+    });
+
+    let result = tx_handle
+        .await
+        .map_err(|e| io::Error::other(format!("TX task join error: {}", e)))?;
+
+    let _ = progress_stop_tx.send(true);
+    if let Some(h) = progress_handle {
+        let _ = h.await;
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_advance_increments_deadline_steadily() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(2);
+        let mut sched = PacerSchedule::new(start, interval);
+
+        assert_eq!(sched.next_deadline(), start);
+        assert_eq!(sched.advance(start + Duration::from_micros(100)), AdvanceOutcome::Normal);
+        assert_eq!(sched.next_deadline(), start + interval);
+        assert_eq!(sched.slipped_slots(), 0);
+
+        assert_eq!(sched.advance(start + interval + Duration::from_micros(50)), AdvanceOutcome::Normal);
+        assert_eq!(sched.next_deadline(), start + interval * 2);
+        assert_eq!(sched.slipped_slots(), 0);
+    }
+
+    #[test]
+    fn simulated_os_stall_resets_deadline_without_catchup_burst() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(2);
+        let mut sched = PacerSchedule::new(start, interval);
+
+        // Simulate a 25ms OS scheduling stall (12+ intervals missed).
+        let stalled_now = start + Duration::from_millis(25);
+        let outcome = sched.advance(stalled_now);
+        assert_eq!(outcome, AdvanceOutcome::Slipped);
+        assert_eq!(sched.slipped_slots(), 1);
+        // Next deadline must be strictly in the future (stalled_now + interval),
+        // NOT start + interval (which would cause a 12-packet catch-up burst).
+        assert_eq!(sched.next_deadline(), stalled_now + interval);
+        assert!(sched.next_deadline() > stalled_now);
+
+        // Subsequent normal tick resumes steady pacing from the reset deadline.
+        let next_tick = stalled_now + interval + Duration::from_micros(10);
+        assert_eq!(sched.advance(next_tick), AdvanceOutcome::Normal);
+        assert_eq!(sched.next_deadline(), stalled_now + interval * 2);
+        assert_eq!(sched.slipped_slots(), 1);
+    }
+}

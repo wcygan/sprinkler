@@ -1,0 +1,29 @@
+# Example configuration for sprinkler
+# Copy to sprinkler.toml and set [target].address to an endpoint you own.
+
+[target]
+# Localhost loopback default (safe for `sprinkler sink` / local testing).
+# For real use, point to an unused firewall/NSG-dropped UDP port on a VM you own.
+address = "127.0.0.1:54321"
+bind = "0.0.0.0:0"
+
+[pacing]
+interval = "2.5ms"         # e.g., "2.5ms" (400 pps, ~221 kbps) or "1667us" (600 pps, ~331 kbps)
+payload_bytes = 41         # 41 B UDP = 69 B IPv4+UDP wire packet
+payload_mode = "stamped"   # "stamped" (20-byte seq/timestamp header) or "zero"
+spin_lead = "auto"         # OS default: Linux 250us, macOS 3500us, Windows 2000us
+duration = "2h"            # Automatic safety stop
+allow_infinite = false
+
+[network]
+dscp = "cs1"               # Low-priority Bulk so router QoS/CAKE prioritizes interactive traffic
+
+[safety]
+min_interval = "500us"     # Ceiling of 2,000 pps
+max_wire_kbps = 1000.0     # Ceiling of 1 Mbps wire rate
+
+[telemetry]
+report_interval = "10s"
+long_gap_multiplier = 2.0
+max_long_gap_pct = 1.0
+# gap_log_path = "sprinkler-gaps.jsonl"
