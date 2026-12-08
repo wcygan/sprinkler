@@ -4,7 +4,11 @@ A lightweight, constant-cadence, **one-way UDP packet pacer** written in pure sy
 
 Built for precision network latency diagnostics, DOCSIS/MAC grant-continuity testing, and reproducible one-way UDP pacing without async runtime jitter, hot-loop heap allocations, or return-path echo traffic.
 
+**Live terminal dashboard** — real-time throughput, inter-packet gap sparkline, and health telemetry while `sprinkler run` paces traffic:
+
 ![sprinkler live terminal dashboard](docs/tui-preview.png)
+
+**How it fits on your network** — `sprinkler` runs strictly on client-owned endpoints, sending a tiny one-way `DSCP CS1` trickle across your ISP to keep shared uplinks warm with zero return traffic:
 
 ![sprinkler network topology](docs/topology.webp)
 
