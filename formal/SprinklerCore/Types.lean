@@ -213,6 +213,14 @@ structure sink.BurstTrackerCore where
   first_tx_ns : Option Std.U64
   last_tx_ns : Option Std.U64
 
+/-- [sprinkler_core::sweep::SweepArmParams]
+    Source: 'crates/sprinkler-core/src/sweep.rs', lines 11:0-15:1
+    Visibility: public -/
+structure sweep.SweepArmParams where
+  interval_ns : Std.U64
+  payload_bytes : Std.Usize
+  dscp_codepoint : Std.U8
+
 /-- [sprinkler_core::time::CivilDate]
     Source: 'crates/sprinkler-core/src/time.rs', lines 4:0-8:1
     Visibility: public -/

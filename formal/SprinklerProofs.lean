@@ -5,6 +5,7 @@ import SprinklerProofs.Histogram
 import SprinklerProofs.Pacer
 import SprinklerProofs.RxClassify
 import SprinklerProofs.Sink
+import SprinklerProofs.Sweep
 import SprinklerProofs.Time
 import SprinklerProofs.Wire
 import SprinklerProofs.Axioms

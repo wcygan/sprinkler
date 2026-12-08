@@ -6,6 +6,7 @@ pub mod probe;
 pub mod qos;
 pub mod selftest;
 pub mod sink;
+pub mod sweep;
 pub mod time;
 pub mod tui;
 pub mod ui;

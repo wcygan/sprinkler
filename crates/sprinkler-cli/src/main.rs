@@ -16,6 +16,9 @@ use sprinkler::selftest::run_selftest;
 use sprinkler::sink::{
     LiveSinkStats, SinkOptions, bind_sink_socket, run_sink_on_socket_with_stats,
 };
+use sprinkler::sweep::{
+    SweepMode, SweepOptions, build_sweep_plan, parse_interval_list, parse_payload_list, run_sweep,
+};
 use sprinkler::tui::{run_pacer_tui, run_sink_tui};
 use sprinkler::ui::{
     format_config_pretty, format_probe_pretty, format_run_summary_pretty, format_selftest_pretty,
@@ -45,6 +48,8 @@ enum Command {
     Sink(SinkArgs),
     /// One-command, zero-network end-to-end local verification.
     Selftest(SelftestArgs),
+    /// Run a controlled, counterbalanced multi-block sweep experiment (spacing, payload, or DSCP).
+    Sweep(SweepArgs),
 }
 
 #[derive(Debug, Args)]
@@ -254,6 +259,73 @@ struct SelftestArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct SweepArgs {
+    /// Path to sprinkler.toml
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Override [target].address (IP:port or hostname:port)
+    #[arg(long)]
+    target: Option<String>,
+    /// Override [target].bind (local socket address, e.g. 0.0.0.0:0)
+    #[arg(long)]
+    bind: Option<String>,
+    /// Experiment template: spacing, payload, or dscp
+    #[arg(long)]
+    mode: String,
+    /// Comma-separated intervals for --mode spacing (e.g. 10ms,5ms,2.5ms,1.667ms)
+    #[arg(long, default_value = "10ms,5ms,2.5ms,1.667ms")]
+    intervals: String,
+    /// Comma-separated payload sizes in bytes for --mode payload (e.g. 41,120,276,512)
+    #[arg(long, default_value = "41,120,276,512")]
+    payloads: String,
+    /// Fixed [pacing].interval for --mode payload or --mode dscp
+    #[arg(long)]
+    interval: Option<String>,
+    /// Fixed [pacing].payload_bytes for --mode spacing or --mode dscp
+    #[arg(long)]
+    payload_bytes: Option<usize>,
+    /// Override [pacing].payload_mode (stamped or zero)
+    #[arg(long)]
+    payload_mode: Option<String>,
+    /// Override [pacing].spin_lead (auto or duration)
+    #[arg(long)]
+    spin_lead: Option<String>,
+    /// Override [network].dscp for --mode spacing or --mode payload
+    #[arg(long)]
+    dscp: Option<String>,
+    /// Override [network].ttl (8..=255)
+    #[arg(long)]
+    ttl: Option<u32>,
+    /// Override [telemetry].long_gap_multiplier (> 1.0)
+    #[arg(long)]
+    long_gap_multiplier: Option<f64>,
+    /// Number of counterbalanced pairs / Latin-square rounds (>= 1)
+    #[arg(long, default_value_t = 2)]
+    pairs: usize,
+    /// Duration of each individual block (e.g. 10m, 30s, 500ms)
+    #[arg(long, default_value = "60s")]
+    block_duration: String,
+    /// Quiet gap between consecutive blocks (e.g. 2s, 0s)
+    #[arg(long, default_value = "2s")]
+    gap_between_blocks: String,
+    /// Pacing gate maximum long-gap percentage (0.0..=100.0)
+    #[arg(long)]
+    max_long_gap_pct: Option<f64>,
+    /// Output directory for manifest.jsonl and per-block gap logs
+    #[arg(long, default_value = "sweep-out")]
+    out_dir: PathBuf,
+    /// Validate every arm and print the full planned schedule without opening sockets
+    #[arg(long)]
+    dry_run: bool,
+    /// Exit non-zero if any block fails the pacing gate or if aborted
+    #[arg(long)]
+    strict: bool,
+    /// Emit structured JSON summary (or dry-run plan) to stdout
+    #[arg(long)]
+    json: bool,
+}
+
 fn write_stdout_line(s: &str) {
     let mut out = io::stdout().lock();
     if let Err(e) = writeln!(out, "{s}")
@@ -281,6 +353,7 @@ fn main() -> ExitCode {
         Command::Probe(args) => handle_probe(args),
         Command::Sink(args) => handle_sink(args),
         Command::Selftest(args) => handle_selftest(args),
+        Command::Sweep(args) => handle_sweep(args),
     }
 }
 
@@ -680,6 +753,152 @@ fn handle_selftest(args: SelftestArgs) -> ExitCode {
         }
         Err(e) => {
             eprintln!("error: selftest failed: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn handle_sweep(args: SweepArgs) -> ExitCode {
+    let mode = match SweepMode::parse_str(&args.mode) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(2);
+        }
+    };
+    let block_duration = match parse_duration(&args.block_duration) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: invalid --block-duration: {}", e);
+            return ExitCode::from(2);
+        }
+    };
+    let gap_between_blocks = match parse_duration(&args.gap_between_blocks) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: invalid --gap-between-blocks: {}", e);
+            return ExitCode::from(2);
+        }
+    };
+    let intervals = if mode == SweepMode::Spacing {
+        match parse_interval_list(&args.intervals) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let payloads = if mode == SweepMode::Payload {
+        match parse_payload_list(&args.payloads) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let payload_mode = match args.payload_mode {
+        Some(ref s) => match PayloadMode::parse_str(s) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let (raw, src) = match load_raw_config(args.config.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(2);
+        }
+    };
+
+    let base_overrides = ConfigOverrides {
+        target: args.target,
+        bind: args.bind,
+        interval: args.interval,
+        payload_bytes: args.payload_bytes,
+        payload_mode,
+        spin_lead: args.spin_lead,
+        dscp: args.dscp,
+        ttl: args.ttl,
+        long_gap_multiplier: args.long_gap_multiplier,
+        max_long_gap_pct: args.max_long_gap_pct,
+        ..Default::default()
+    };
+
+    let opts = SweepOptions {
+        mode,
+        intervals,
+        payloads,
+        pairs: args.pairs,
+        block_duration,
+        gap_between_blocks,
+        max_long_gap_pct: args.max_long_gap_pct,
+        out_dir: args.out_dir,
+        base_overrides,
+    };
+
+    let plan = match build_sweep_plan(raw, src, &opts) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(2);
+        }
+    };
+
+    if args.dry_run {
+        if args.json {
+            match serde_json::to_string(&plan.to_dry_run_summary()) {
+                Ok(line) => write_stdout_line(&line),
+                Err(e) => {
+                    eprintln!("error: failed to serialize sweep dry-run JSON: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            write_stdout_line(&plan.format_dry_run_human());
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let shutdown = install_signal_flag();
+    match run_sweep(&plan, shutdown, !args.json) {
+        Ok(summary) => {
+            if args.json {
+                match serde_json::to_string(&summary) {
+                    Ok(line) => write_stdout_line(&line),
+                    Err(e) => {
+                        eprintln!("error: failed to serialize sweep summary JSON: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                write_stdout_line(&summary.format_human());
+            }
+            if args.strict && !summary.all_gates_passed {
+                eprintln!(
+                    "strict sweep check failed: completed={}/{}, failed_blocks={}, aborted={}",
+                    summary.completed_blocks,
+                    summary.planned_blocks,
+                    summary.failed_blocks,
+                    summary.aborted
+                );
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("error: sweep failed: {}", e);
             ExitCode::FAILURE
         }
     }

@@ -1601,6 +1601,82 @@ def sink.BurstTrackerCore.Insts.CoreDefaultDefault : core.default.Default
   default := sink.BurstTrackerCore.Insts.CoreDefaultDefault.default
 }
 
+/-- [sprinkler_core::sweep::MAX_LONG_GAP_BPS]
+    Source: 'crates/sprinkler-core/src/sweep.rs', lines 7:0-7:41
+    Visibility: public -/
+@[global_simps, irreducible] def sweep.MAX_LONG_GAP_BPS : Std.U64 := 10000#u64
+
+/-- [sprinkler_core::sweep::arm_for_block]:
+    Source: 'crates/sprinkler-core/src/sweep.rs', lines 23:0-31:1
+    Visibility: public -/
+def sweep.arm_for_block
+  (pair_idx : Std.Usize) (slot : Std.Usize) : Result Std.Usize := do
+  let pair_parity ← pair_idx % 2#usize
+  let slot_parity ← slot % 2#usize
+  if pair_parity = 0#usize
+  then ok slot_parity
+  else 1#usize - slot_parity
+
+/-- [sprinkler_core::sweep::latin_square_arm]:
+    Source: 'crates/sprinkler-core/src/sweep.rs', lines 41:0-50:1
+    Visibility: public -/
+def sweep.latin_square_arm
+  (num_arms : Std.Usize) (round_idx : Std.Usize) (slot : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  if num_arms = 0#usize
+  then ok none
+  else
+    let r ← round_idx % num_arms
+    let s ← slot % num_arms
+    let rem ← num_arms - r
+    if s >= rem
+    then let idx ← s - rem
+         ok (some idx)
+    else let idx ← r + s
+         ok (some idx)
+
+/-- [sprinkler_core::sweep::validate_sweep_arm]:
+    Source: 'crates/sprinkler-core/src/sweep.rs', lines 54:0-71:1
+    Visibility: public -/
+def sweep.validate_sweep_arm
+  (base : guardrails.RawGuardrails) (arm : sweep.SweepArmParams) :
+  Result (core.result.Result guardrails.ValidGuardrails
+    guardrails.GuardrailError)
+  := do
+  guardrails.validate_guardrails
+    {
+      base
+        with
+        interval_ns := arm.interval_ns,
+        payload_bytes := arm.payload_bytes,
+        dscp_codepoint := arm.dscp_codepoint
+    }
+
+/-- [sprinkler_core::sweep::pacing_gate_passed]:
+    Source: 'crates/sprinkler-core/src/sweep.rs', lines 78:0-85:1
+    Visibility: public -/
+def sweep.pacing_gate_passed
+  (long_gaps : Std.U64) (sent : Std.U64) (max_long_gap_bps : Std.U64) :
+  Result Bool
+  := do
+  if sent = 0#u64
+  then ok false
+  else
+    if max_long_gap_bps > sweep.MAX_LONG_GAP_BPS
+    then ok false
+    else
+      if long_gaps > sent
+      then ok false
+      else
+        let i ← lift (UScalar.cast .U128 long_gaps)
+        let i1 ← lift (UScalar.cast .U128 sweep.MAX_LONG_GAP_BPS)
+        let lhs ← i * i1
+        let i2 ← lift (UScalar.cast .U128 sent)
+        let i3 ← lift (UScalar.cast .U128 max_long_gap_bps)
+        let rhs ← i2 * i3
+        ok (lhs <= rhs)
+
 /-- [sprinkler_core::time::civil_from_days]:
     Source: 'crates/sprinkler-core/src/time.rs', lines 25:0-41:1
     Visibility: public -/
