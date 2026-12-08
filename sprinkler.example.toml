@@ -11,7 +11,7 @@ bind = "0.0.0.0:0"
 interval = "2.5ms"         # e.g., "2.5ms" (400 pps, ~221 kbps) or "1667us" (600 pps, ~331 kbps)
 payload_bytes = 41         # 41 B UDP = 69 B IPv4+UDP wire packet
 payload_mode = "stamped"   # "stamped" (20-byte seq/timestamp header) or "zero"
-spin_lead = "auto"         # OS default: Linux 250us, macOS 3500us, Windows 2000us
+spin_lead = "auto"         # OS default (Linux 250us, macOS 3500us, Windows 2000us), clamped to interval/2
 duration = "2h"            # Automatic safety stop
 allow_infinite = false
 
@@ -26,4 +26,4 @@ max_wire_kbps = 1000.0     # Ceiling of 1 Mbps wire rate
 report_interval = "10s"
 long_gap_multiplier = 2.0
 max_long_gap_pct = 1.0
-# gap_log_path = "sprinkler-gaps.jsonl"
+# gap_log_path = "sprinkler-gaps.jsonl"  # Uncapped JSONL gap log with UTC RFC 3339 timestamps + final summary

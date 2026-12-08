@@ -1,13 +1,18 @@
 use std::collections::HashSet;
-use std::io;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::net::{SocketAddr, UdpSocket};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::pacer::GapRing;
+use crate::pacer::{GapHistogram, GapRing};
+use crate::time::{format_utc_rfc3339, unix_now_ns};
 use crate::wire::decode_stamped;
 
 /// Lock-free live counters updated by the sink RX thread for live TUI dashboards.
@@ -17,6 +22,7 @@ pub struct LiveSinkStats {
     pub missing: AtomicU64,
     pub out_of_order: AtomicU64,
     pub size_mismatches: AtomicU64,
+    pub invalid_magic: AtomicU64,
     pub rx_long_gaps: AtomicU64,
     pub max_rx_gap_ns: AtomicU64,
     pub last_rx_gap_ns: AtomicU64,
@@ -47,9 +53,11 @@ pub struct SinkOptions {
     pub duration: Option<Duration>,
     pub expect_interval: Option<Duration>,
     pub expect_bytes: Option<usize>,
+    pub expect_stamped: bool,
     pub long_gap_multiplier: f64,
     pub max_long_gap_pct: f64,
     pub max_loss_pct: f64,
+    pub event_log_path: Option<PathBuf>,
 }
 
 impl Default for SinkOptions {
@@ -59,15 +67,67 @@ impl Default for SinkOptions {
             duration: None,
             expect_interval: None,
             expect_bytes: None,
+            expect_stamped: false,
             long_gap_multiplier: 2.0,
             max_long_gap_pct: 1.0,
             max_loss_pct: 0.0,
+            event_log_path: None,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SinkEventKind {
+    MissingSeq,
+    LateRecovery,
+    RxLongGap,
+}
+
+/// Zero-allocation event passed from the RX hot loop to the background event logger.
+#[derive(Debug, Clone, Copy)]
+struct SinkEventRaw {
+    kind: SinkEventKind,
+    t_ns: u64,
+    unix_ns: u64,
+    seq: Option<u64>,
+    from_seq: Option<u64>,
+    to_seq: Option<u64>,
+    missing_count: Option<u64>,
+    recovered_missing: Option<bool>,
+    rx_gap_us: Option<f64>,
+    tx_gap_us: Option<f64>,
+}
+
+/// Structured JSONL event written by `sprinkler sink --event-log`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SinkEventRecord {
+    pub event: SinkEventKind,
+    pub t_ns: u64,
+    pub unix_ns: u64,
+    pub utc: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovered_missing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_gap_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_gap_us: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SinkSummary {
+    pub started_at_utc: String,
+    pub started_at_unix_ns: u64,
+    pub ended_at_utc: String,
+    pub ended_at_unix_ns: u64,
     pub bind: SocketAddr,
     pub received: u64,
     pub missing: u64,
@@ -76,13 +136,16 @@ pub struct SinkSummary {
     pub invalid_magic: u64,
     pub tx_gap_p50_us: f64,
     pub tx_gap_p99_us: f64,
+    pub tx_gap_p999_us: f64,
     pub tx_gap_max_us: f64,
     pub rx_gap_p50_us: f64,
     pub rx_gap_p99_us: f64,
+    pub rx_gap_p999_us: f64,
     pub rx_gap_max_us: f64,
     pub rx_long_gaps: u64,
     pub rx_long_gap_pct: f64,
     pub loss_pct: f64,
+    pub event_log_entries: Option<u64>,
     pub passed: bool,
     pub failures: Vec<String>,
 }
@@ -91,24 +154,31 @@ impl SinkSummary {
     pub fn format_human(&self) -> String {
         let status = if self.passed { "PASS" } else { "FAIL" };
         let mut out = format!(
-            "sink [{status}] bind={bind}: received={recv}, missing={miss} ({loss:.3}%), out_of_order={ooo}, size_mismatches={sm}\n\
-             tx_gap_us: p50={tx50:.1}, p99={tx99:.1}, max={txmax:.1}\n\
-             rx_gap_us: p50={rx50:.1}, p99={rx99:.1}, max={rxmax:.1}, rx_long_gaps={rxl} ({rxlp:.3}%)",
+            "sink [{status}] bind={bind} started={started}: received={recv}, missing={miss} ({loss:.3}%), out_of_order={ooo}, size_mismatches={sm}, invalid_magic={im}\n\
+             tx_gap_us: p50={tx50:.1}, p99={tx99:.1}, p999={tx999:.1}, max={txmax:.1}\n\
+             rx_gap_us: p50={rx50:.1}, p99={rx99:.1}, p999={rx999:.1}, max={rxmax:.1}, rx_long_gaps={rxl} ({rxlp:.3}%)",
             bind = self.bind,
+            started = self.started_at_utc,
             recv = self.received,
             miss = self.missing,
             loss = self.loss_pct,
             ooo = self.out_of_order,
             sm = self.size_mismatches,
+            im = self.invalid_magic,
             tx50 = self.tx_gap_p50_us,
             tx99 = self.tx_gap_p99_us,
+            tx999 = self.tx_gap_p999_us,
             txmax = self.tx_gap_max_us,
             rx50 = self.rx_gap_p50_us,
             rx99 = self.rx_gap_p99_us,
+            rx999 = self.rx_gap_p999_us,
             rxmax = self.rx_gap_max_us,
             rxl = self.rx_long_gaps,
             rxlp = self.rx_long_gap_pct,
         );
+        if let Some(entries) = self.event_log_entries {
+            out.push_str(&format!("\nevent_log: {} entries flushed", entries));
+        }
         if !self.failures.is_empty() {
             out.push_str("\nfailures:");
             for f in &self.failures {
@@ -117,6 +187,63 @@ impl SinkSummary {
         }
         out
     }
+}
+
+#[derive(Debug, Serialize)]
+struct SinkEventSummaryLine<'a> {
+    summary: &'a SinkSummary,
+}
+
+struct EventLoggerHandle {
+    tx: mpsc::Sender<SinkEventRaw>,
+    summary_tx: mpsc::SyncSender<SinkSummary>,
+    join: thread::JoinHandle<io::Result<u64>>,
+}
+
+fn spawn_event_logger(path: PathBuf) -> io::Result<EventLoggerHandle> {
+    let file = File::create(&path)?;
+    let (tx, rx) = mpsc::channel::<SinkEventRaw>();
+    let (summary_tx, summary_rx) = mpsc::sync_channel::<SinkSummary>(1);
+
+    let join = thread::Builder::new()
+        .name("sprinkler-sink-log".to_string())
+        .spawn(move || -> io::Result<u64> {
+            let mut writer = BufWriter::new(file);
+            let mut count: u64 = 0;
+            while let Ok(raw) = rx.recv() {
+                let rec = SinkEventRecord {
+                    event: raw.kind,
+                    t_ns: raw.t_ns,
+                    unix_ns: raw.unix_ns,
+                    utc: format_utc_rfc3339(raw.unix_ns),
+                    seq: raw.seq,
+                    from_seq: raw.from_seq,
+                    to_seq: raw.to_seq,
+                    missing_count: raw.missing_count,
+                    recovered_missing: raw.recovered_missing,
+                    rx_gap_us: raw.rx_gap_us,
+                    tx_gap_us: raw.tx_gap_us,
+                };
+                serde_json::to_writer(&mut writer, &rec)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                writer.write_all(b"\n")?;
+                count += 1;
+            }
+            if let Ok(summary) = summary_rx.recv() {
+                let line = SinkEventSummaryLine { summary: &summary };
+                serde_json::to_writer(&mut writer, &line)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                writer.write_all(b"\n")?;
+            }
+            writer.flush()?;
+            Ok(count)
+        })?;
+
+    Ok(EventLoggerHandle {
+        tx,
+        summary_tx,
+        join,
+    })
 }
 
 /// Binds a synchronous `std::net::UdpSocket` for `sink` with a short read timeout
@@ -129,6 +256,9 @@ pub fn bind_sink_socket(bind: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)>
 }
 
 /// Runs the synchronous UDP sink on an already-bound `UdpSocket`, updating `stats` lock-free.
+///
+/// Uses bounded stack `GapHistogram`s (zero per-packet heap allocations) so multi-hour
+/// high-rate captures run in constant memory.
 pub fn run_sink_on_socket_with_stats(
     socket: UdpSocket,
     opts: SinkOptions,
@@ -136,6 +266,15 @@ pub fn run_sink_on_socket_with_stats(
     stats: Arc<LiveSinkStats>,
 ) -> io::Result<SinkSummary> {
     let local_addr = socket.local_addr()?;
+    let event_logger = match &opts.event_log_path {
+        Some(path) => Some(spawn_event_logger(path.clone())?),
+        None => None,
+    };
+    let (event_tx, event_summary_tx, event_join) = match event_logger {
+        Some(h) => (Some(h.tx), Some(h.summary_tx), Some(h.join)),
+        None => (None, None, None),
+    };
+
     let mut buf = [0u8; 2048];
 
     let mut received: u64 = 0;
@@ -149,15 +288,23 @@ pub fn run_sink_on_socket_with_stats(
     let mut last_tx_ns: Option<u64> = None;
     let mut last_rx_time: Option<Instant> = None;
 
-    let mut tx_gaps_us: Vec<f64> = Vec::new();
-    let mut rx_gaps_us: Vec<f64> = Vec::new();
+    let mut tx_gap_hist = GapHistogram::default();
+    let mut rx_gap_hist = GapHistogram::default();
+    let mut max_tx_gap_ns: u64 = 0;
+    let mut max_rx_gap_ns: u64 = 0;
+    let mut total_rx_gaps: u64 = 0;
     let mut rx_long_gaps: u64 = 0;
+    let mut expected_events: u64 = 0;
+    let mut event_send_failed = false;
 
     let rx_long_gap_threshold_us = opts
         .expect_interval
         .map(|d| (d.as_nanos() as f64 / 1000.0) * opts.long_gap_multiplier);
 
-    let deadline = opts.duration.map(|d| Instant::now() + d);
+    let started_at_unix_ns = unix_now_ns();
+    let started_at_utc = format_utc_rfc3339(started_at_unix_ns);
+    let start = Instant::now();
+    let deadline = opts.duration.map(|d| start + d);
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -182,6 +329,8 @@ pub fn run_sink_on_socket_with_stats(
         };
 
         let now = Instant::now();
+        let t_ns = now.duration_since(start).as_nanos().min(u64::MAX as u128) as u64;
+        let pkt_unix_ns = started_at_unix_ns.saturating_add(t_ns);
         received += 1;
         stats.received.store(received, Ordering::Relaxed);
 
@@ -194,23 +343,35 @@ pub fn run_sink_on_socket_with_stats(
                 .store(size_mismatches, Ordering::Relaxed);
         }
 
+        let mut cur_rx_gap_us: Option<f64> = None;
+        let mut is_rx_long_gap = false;
         if let Some(prev_rx) = last_rx_time {
-            let rx_gap_ns = now.duration_since(prev_rx).as_nanos() as u64;
+            let rx_gap_ns = now.duration_since(prev_rx).as_nanos().min(u64::MAX as u128) as u64;
             let rx_gap_us = rx_gap_ns as f64 / 1000.0;
+            cur_rx_gap_us = Some(rx_gap_us);
+            total_rx_gaps += 1;
+            rx_gap_hist.record_ns(rx_gap_ns);
+            if rx_gap_ns > max_rx_gap_ns {
+                max_rx_gap_ns = rx_gap_ns;
+            }
             stats.last_rx_gap_ns.store(rx_gap_ns, Ordering::Relaxed);
             stats.update_max_rx_gap(rx_gap_ns);
             stats.recent_rx_gaps_us.push(rx_gap_ns / 1000);
-            rx_gaps_us.push(rx_gap_us);
             if let Some(thresh) = rx_long_gap_threshold_us
                 && rx_gap_us > thresh
             {
                 rx_long_gaps += 1;
+                is_rx_long_gap = true;
                 stats.rx_long_gaps.store(rx_long_gaps, Ordering::Relaxed);
             }
         }
         last_rx_time = Some(now);
 
+        let mut cur_seq: Option<u64> = None;
+        let mut cur_tx_gap_us: Option<f64> = None;
+
         if let Some(hdr) = decode_stamped(&buf[..n]) {
+            cur_seq = Some(hdr.seq);
             match highest_seq {
                 None => {
                     highest_seq = Some(hdr.seq);
@@ -219,8 +380,12 @@ pub fn run_sink_on_socket_with_stats(
                 Some(hi) => {
                     if hdr.seq == hi + 1 {
                         if let Some(prev_tx) = last_tx_ns {
-                            let tx_gap_us = hdr.tx_ns.saturating_sub(prev_tx) as f64 / 1000.0;
-                            tx_gaps_us.push(tx_gap_us);
+                            let tx_gap_ns = hdr.tx_ns.saturating_sub(prev_tx);
+                            tx_gap_hist.record_ns(tx_gap_ns);
+                            if tx_gap_ns > max_tx_gap_ns {
+                                max_tx_gap_ns = tx_gap_ns;
+                            }
+                            cur_tx_gap_us = Some(tx_gap_ns as f64 / 1000.0);
                         }
                         highest_seq = Some(hdr.seq);
                         last_tx_ns = Some(hdr.tx_ns);
@@ -234,30 +399,109 @@ pub fn run_sink_on_socket_with_stats(
                             }
                         }
                         if let Some(prev_tx) = last_tx_ns {
-                            let tx_gap_us = hdr.tx_ns.saturating_sub(prev_tx) as f64 / 1000.0;
-                            tx_gaps_us.push(tx_gap_us);
+                            let tx_gap_ns = hdr.tx_ns.saturating_sub(prev_tx);
+                            tx_gap_hist.record_ns(tx_gap_ns);
+                            if tx_gap_ns > max_tx_gap_ns {
+                                max_tx_gap_ns = tx_gap_ns;
+                            }
+                            cur_tx_gap_us = Some(tx_gap_ns as f64 / 1000.0);
+                        }
+                        if let Some(ref etx) = event_tx {
+                            expected_events += 1;
+                            if etx
+                                .send(SinkEventRaw {
+                                    kind: SinkEventKind::MissingSeq,
+                                    t_ns,
+                                    unix_ns: pkt_unix_ns,
+                                    seq: Some(hdr.seq),
+                                    from_seq: Some(hi + 1),
+                                    to_seq: Some(hdr.seq - 1),
+                                    missing_count: Some(gap),
+                                    recovered_missing: None,
+                                    rx_gap_us: cur_rx_gap_us,
+                                    tx_gap_us: cur_tx_gap_us,
+                                })
+                                .is_err()
+                            {
+                                event_send_failed = true;
+                            }
                         }
                         highest_seq = Some(hdr.seq);
                         last_tx_ns = Some(hdr.tx_ns);
                     } else {
                         out_of_order += 1;
                         stats.out_of_order.store(out_of_order, Ordering::Relaxed);
-                        if missing_seqs.remove(&hdr.seq) {
+                        let recovered = missing_seqs.remove(&hdr.seq);
+                        if recovered {
                             missing = missing.saturating_sub(1);
                             stats.missing.store(missing, Ordering::Relaxed);
+                        }
+                        if let Some(ref etx) = event_tx {
+                            expected_events += 1;
+                            if etx
+                                .send(SinkEventRaw {
+                                    kind: SinkEventKind::LateRecovery,
+                                    t_ns,
+                                    unix_ns: pkt_unix_ns,
+                                    seq: Some(hdr.seq),
+                                    from_seq: None,
+                                    to_seq: None,
+                                    missing_count: None,
+                                    recovered_missing: Some(recovered),
+                                    rx_gap_us: cur_rx_gap_us,
+                                    tx_gap_us: None,
+                                })
+                                .is_err()
+                            {
+                                event_send_failed = true;
+                            }
                         }
                     }
                 }
             }
         } else {
             invalid_magic += 1;
+            stats.invalid_magic.store(invalid_magic, Ordering::Relaxed);
+        }
+
+        if is_rx_long_gap && let Some(ref etx) = event_tx {
+            expected_events += 1;
+            if etx
+                .send(SinkEventRaw {
+                    kind: SinkEventKind::RxLongGap,
+                    t_ns,
+                    unix_ns: pkt_unix_ns,
+                    seq: cur_seq,
+                    from_seq: None,
+                    to_seq: None,
+                    missing_count: None,
+                    recovered_missing: None,
+                    rx_gap_us: cur_rx_gap_us,
+                    tx_gap_us: cur_tx_gap_us,
+                })
+                .is_err()
+            {
+                event_send_failed = true;
+            }
         }
     }
 
-    let (tx_gap_p50_us, tx_gap_p99_us, tx_gap_max_us) = percentiles(&mut tx_gaps_us);
-    let (rx_gap_p50_us, rx_gap_p99_us, rx_gap_max_us) = percentiles(&mut rx_gaps_us);
+    drop(event_tx);
 
-    let total_rx_gaps = rx_gaps_us.len() as u64;
+    let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let ended_at_unix_ns = started_at_unix_ns.saturating_add(elapsed_ns);
+    let ended_at_utc = format_utc_rfc3339(ended_at_unix_ns);
+
+    let tx_gap_max_us = max_tx_gap_ns as f64 / 1000.0;
+    let tx_gap_p50_us = tx_gap_hist.percentile_us(0.50, tx_gap_max_us);
+    let tx_gap_p99_us = tx_gap_hist.percentile_us(0.99, tx_gap_max_us);
+    let tx_gap_p999_us = tx_gap_hist.percentile_us(0.999, tx_gap_max_us);
+
+    let rx_gap_max_us = max_rx_gap_ns as f64 / 1000.0;
+    let rx_gap_p50_us = rx_gap_hist.percentile_us(0.50, rx_gap_max_us);
+    let rx_gap_p99_us = rx_gap_hist.percentile_us(0.99, rx_gap_max_us);
+    let rx_gap_p999_us = rx_gap_hist.percentile_us(0.999, rx_gap_max_us);
+
     let rx_long_gap_pct = if total_rx_gaps == 0 {
         0.0
     } else {
@@ -278,6 +522,12 @@ pub fn run_sink_on_socket_with_stats(
     if opts.expect_bytes.is_some() && size_mismatches > 0 {
         failures.push(format!("{} packet(s) had unexpected size", size_mismatches));
     }
+    if opts.expect_stamped && invalid_magic > 0 {
+        failures.push(format!(
+            "{} packet(s) had invalid stamped header magic",
+            invalid_magic
+        ));
+    }
     if loss_pct > opts.max_loss_pct {
         failures.push(format!(
             "packet loss {:.3}% exceeds max_loss_pct {:.3}% (missing={})",
@@ -294,7 +544,11 @@ pub fn run_sink_on_socket_with_stats(
         ));
     }
 
-    Ok(SinkSummary {
+    let mut summary = SinkSummary {
+        started_at_utc,
+        started_at_unix_ns,
+        ended_at_utc,
+        ended_at_unix_ns,
         bind: local_addr,
         received,
         missing,
@@ -303,16 +557,35 @@ pub fn run_sink_on_socket_with_stats(
         invalid_magic,
         tx_gap_p50_us,
         tx_gap_p99_us,
+        tx_gap_p999_us,
         tx_gap_max_us,
         rx_gap_p50_us,
         rx_gap_p99_us,
+        rx_gap_p999_us,
         rx_gap_max_us,
         rx_long_gaps,
         rx_long_gap_pct,
         loss_pct,
+        event_log_entries: None,
         passed: failures.is_empty(),
         failures,
-    })
+    };
+
+    if let (Some(stx), Some(join)) = (event_summary_tx, event_join) {
+        let _ = stx.send(summary.clone());
+        let logged_events = join
+            .join()
+            .map_err(|_| io::Error::other("sink event logger thread panicked"))??;
+        if event_send_failed || logged_events != expected_events {
+            return Err(io::Error::other(format!(
+                "sink event log count mismatch: logged {} entries but expected {}",
+                logged_events, expected_events
+            )));
+        }
+        summary.event_log_entries = Some(logged_events);
+    }
+
+    Ok(summary)
 }
 
 pub fn run_sink_on_socket(
@@ -329,35 +602,22 @@ pub fn run_sink(opts: SinkOptions, shutdown: Arc<AtomicBool>) -> io::Result<Sink
     run_sink_on_socket(socket, opts, shutdown)
 }
 
-fn percentiles(values: &mut [f64]) -> (f64, f64, f64) {
-    if values.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
-    values.sort_by(|a, b| a.total_cmp(b));
-    let p50 = percentile_sorted(values, 0.50);
-    let p99 = percentile_sorted(values, 0.99);
-    let max = *values.last().unwrap_or(&0.0);
-    (p50, p99, max)
-}
-
-fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn computes_percentiles() {
-        let mut vals = vec![10.0, 2.0, 5.0, 1.0, 8.0, 3.0, 4.0, 6.0, 7.0, 9.0];
-        let (p50, p99, max) = percentiles(&mut vals);
-        assert_eq!(max, 10.0);
-        assert!((5.0..=6.0).contains(&p50));
-        assert!((9.0..=10.0).contains(&p99));
+    fn histogram_percentiles_are_bounded_and_accurate() {
+        let mut h = GapHistogram::default();
+        for n in 1..=1000u64 {
+            h.record_ns(n * 10_000); // 10us..10_000us
+        }
+        let max_us = 10_000.0;
+        let p50 = h.percentile_us(0.50, max_us);
+        let p99 = h.percentile_us(0.99, max_us);
+        let p999 = h.percentile_us(0.999, max_us);
+        assert!((5_000.0..=5_100.0).contains(&p50));
+        assert!((9_900.0..=10_000.0).contains(&p99));
+        assert!((9_900.0..=10_000.0).contains(&p999));
     }
 }

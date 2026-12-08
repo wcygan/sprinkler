@@ -12,6 +12,7 @@ use sprinkler::config::{ConfigOverrides, Dscp, load_raw_config, resolve_and_vali
 use sprinkler::net::{create_tx_socket, read_socket_tos};
 use sprinkler::pacer::run_pacer;
 use sprinkler::sink::{SinkOptions, bind_sink_socket, run_sink_on_socket};
+use sprinkler::wire::encode_stamped;
 
 fn run_loopback_case(interval_str: &str, expected_pps: f64) {
     let dir = TempDir::new().expect("tempdir");
@@ -56,9 +57,11 @@ max_long_gap_pct = 1.0
         duration: None,
         expect_interval: Some(cfg.interval),
         expect_bytes: Some(41),
+        expect_stamped: true,
         long_gap_multiplier: cfg.long_gap_multiplier,
         max_long_gap_pct: 1.0,
         max_loss_pct: 0.0,
+        event_log_path: None,
     };
 
     let sink_stop = Arc::new(AtomicBool::new(false));
@@ -79,6 +82,12 @@ max_long_gap_pct = 1.0
 
     assert_eq!(sender.write_errors, 0, "write_errors should be 0");
     assert_eq!(sender.applied_tos_hex, "0x20", "CS1 TOS should be 0x20");
+    assert!(sender.started_at_utc.ends_with('Z'));
+    assert!(sender.ended_at_utc.ends_with('Z'));
+    assert!(sender.started_at_unix_ns > 1_700_000_000_000_000_000);
+    assert!(sender.tx_gap_p50_us > 0.0);
+    assert!(sender.tx_gap_p99_us >= sender.tx_gap_p50_us);
+    assert!(sender.tx_gap_p999_us >= sender.tx_gap_p99_us);
     assert!(
         sender.long_gap_pct <= 1.0,
         "sender long_gap_pct {:.3}% > 1.0% (interval={})",
@@ -89,6 +98,8 @@ max_long_gap_pct = 1.0
     assert_eq!(receiver.missing, 0, "expected 0 packet loss");
     assert_eq!(receiver.out_of_order, 0, "expected 0 reorders");
     assert_eq!(receiver.size_mismatches, 0, "expected exact 41 B payloads");
+    assert_eq!(receiver.invalid_magic, 0, "expected valid SPRK headers");
+    assert!(receiver.rx_gap_p999_us >= receiver.rx_gap_p99_us);
     assert!(
         receiver.received >= min_count && receiver.received <= max_count,
         "received {} outside [{}..={}] for interval={}",
@@ -131,6 +142,13 @@ fn verifies_ip_tos_readback_via_socket2() {
     let (sock_cs0, applied_cs0) = create_tx_socket(bind, Dscp::CS0, None).expect("cs0 socket");
     assert_eq!(applied_cs0, 0x00);
     assert_eq!(read_socket_tos(&sock_cs0).expect("read tos"), 0x00);
+
+    // Also verify IPv6 IPV6_TCLASS readback when loopback IPv6 is available.
+    let bind_v6: SocketAddr = "[::1]:0".parse().unwrap();
+    if let Ok((sock_v6, applied_v6)) = create_tx_socket(bind_v6, Dscp::CS1, None) {
+        assert_eq!(applied_v6, 0x20);
+        assert_eq!(read_socket_tos(&sock_v6).expect("read tclass"), 0x20);
+    }
 }
 
 #[test]
@@ -206,6 +224,14 @@ gap_log_path = "{gap_log}"
     let first: serde_json::Value = serde_json::from_str(lines[0]).expect("parse gap record");
     assert!(first.get("seq").is_some());
     assert!(first.get("t_ns").is_some());
+    assert!(first["unix_ns"].as_u64().unwrap_or(0) >= summary.started_at_unix_ns);
+    assert!(
+        first["utc"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z') && s.len() == 30),
+        "expected RFC3339 nanosecond UTC timestamp, got {:?}",
+        first["utc"]
+    );
     assert!(first.get("gap_us").is_some());
 
     let last: serde_json::Value =
@@ -214,6 +240,13 @@ gap_log_path = "{gap_log}"
         last["summary"]["long_gaps"].as_u64(),
         Some(summary.long_gaps)
     );
+    assert!(
+        last["summary"]["started_at_utc"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z'))
+    );
+    assert!(last["summary"]["tx_gap_p99_us"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(last["summary"]["tx_gap_p999_us"].as_f64().unwrap_or(0.0) > 0.0);
 }
 
 #[test]
@@ -428,4 +461,330 @@ max_long_gap_pct = 1.0
     let st_json: serde_json::Value =
         serde_json::from_slice(&selftest_out.stdout).expect("valid selftest JSON");
     assert_eq!(st_json["passed"].as_bool(), Some(true));
+    assert_eq!(st_json["receiver"]["invalid_magic"].as_u64(), Some(0));
+}
+
+#[test]
+fn probe_detects_silent_closed_and_echoing_targets_on_loopback() {
+    let bin = env!("CARGO_BIN_EXE_sprinkler");
+
+    // 1. Silent listening socket (simulates a cloud DROP / sink target) -> PASS.
+    let silent_sock = UdpSocket::bind("127.0.0.1:0").expect("bind silent");
+    let silent_addr = silent_sock.local_addr().unwrap();
+    let silent_out = Command::new(bin)
+        .args([
+            "probe",
+            "--target",
+            &silent_addr.to_string(),
+            "--bind",
+            "127.0.0.1:0",
+            "--count",
+            "2",
+            "--spacing",
+            "20ms",
+            "--wait",
+            "60ms",
+            "--json",
+        ])
+        .output()
+        .expect("run probe silent");
+    assert!(
+        silent_out.status.success(),
+        "probe should pass on silent target: stdout={} stderr={}",
+        String::from_utf8_lossy(&silent_out.stdout),
+        String::from_utf8_lossy(&silent_out.stderr)
+    );
+    let silent_json: serde_json::Value =
+        serde_json::from_slice(&silent_out.stdout).expect("probe silent json");
+    assert_eq!(silent_json["passed"].as_bool(), Some(true));
+    assert_eq!(silent_json["icmp_unreachable"].as_bool(), Some(false));
+    assert_eq!(silent_json["udp_replies"].as_u64(), Some(0));
+    drop(silent_sock);
+
+    // 2. Closed port on loopback -> detects ICMP Port Unreachable (ECONNREFUSED) -> FAIL.
+    let closed_probe = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral");
+    let closed_addr = closed_probe.local_addr().unwrap();
+    drop(closed_probe);
+
+    let closed_out = Command::new(bin)
+        .args([
+            "probe",
+            "--target",
+            &closed_addr.to_string(),
+            "--bind",
+            "127.0.0.1:0",
+            "--count",
+            "3",
+            "--spacing",
+            "20ms",
+            "--wait",
+            "100ms",
+            "--json",
+        ])
+        .output()
+        .expect("run probe closed");
+    assert!(
+        !closed_out.status.success(),
+        "probe should fail on closed loopback port: stdout={}",
+        String::from_utf8_lossy(&closed_out.stdout)
+    );
+    let closed_json: serde_json::Value =
+        serde_json::from_slice(&closed_out.stdout).expect("probe closed json");
+    assert_eq!(closed_json["passed"].as_bool(), Some(false));
+    assert_eq!(closed_json["icmp_unreachable"].as_bool(), Some(true));
+
+    // 3. Echoing UDP socket -> detects unexpected UDP replies -> FAIL.
+    let echo_sock = UdpSocket::bind("127.0.0.1:0").expect("bind echo");
+    echo_sock
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("set timeout");
+    let echo_addr = echo_sock.local_addr().unwrap();
+    let echo_thread = thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        if let Ok((n, peer)) = echo_sock.recv_from(&mut buf) {
+            let _ = echo_sock.send_to(&buf[..n], peer);
+        }
+    });
+
+    let echo_out = Command::new(bin)
+        .args([
+            "probe",
+            "--target",
+            &echo_addr.to_string(),
+            "--bind",
+            "127.0.0.1:0",
+            "--count",
+            "2",
+            "--spacing",
+            "30ms",
+            "--wait",
+            "80ms",
+            "--json",
+        ])
+        .output()
+        .expect("run probe echo");
+    let _ = echo_thread.join();
+
+    assert!(
+        !echo_out.status.success(),
+        "probe should fail on echoing target: stdout={}",
+        String::from_utf8_lossy(&echo_out.stdout)
+    );
+    let echo_json: serde_json::Value =
+        serde_json::from_slice(&echo_out.stdout).expect("probe echo json");
+    assert_eq!(echo_json["passed"].as_bool(), Some(false));
+    assert!(echo_json["udp_replies"].as_u64().unwrap_or(0) >= 1);
+}
+
+#[test]
+fn cli_full_overrides_check_json_and_expect_stamped() {
+    let bin = env!("CARGO_BIN_EXE_sprinkler");
+
+    // 1. Full CLI overrides on `check --json` without a config file.
+    let check_out = Command::new(bin)
+        .args([
+            "check",
+            "--target",
+            "127.0.0.1:54321",
+            "--bind",
+            "127.0.0.1:0",
+            "--interval",
+            "1667us",
+            "--payload-bytes",
+            "16",
+            "--payload-mode",
+            "zero",
+            "--spin-lead",
+            "500us",
+            "--duration",
+            "none",
+            "--allow-infinite",
+            "--dscp",
+            "le",
+            "--ttl",
+            "64",
+            "--report-interval",
+            "0s",
+            "--long-gap-multiplier",
+            "2.5",
+            "--max-long-gap-pct",
+            "0.5",
+            "--json",
+        ])
+        .output()
+        .expect("run check --json");
+    assert!(
+        check_out.status.success(),
+        "check --json failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let cfg_json: serde_json::Value =
+        serde_json::from_slice(&check_out.stdout).expect("valid check JSON");
+    assert_eq!(cfg_json["payload_bytes"].as_u64(), Some(16));
+    assert_eq!(cfg_json["payload_mode"].as_str(), Some("zero"));
+    assert_eq!(cfg_json["spin_lead_us"].as_f64(), Some(500.0));
+    assert_eq!(cfg_json["allow_infinite"].as_bool(), Some(true));
+    assert!(cfg_json["duration_secs"].is_null());
+    assert_eq!(cfg_json["dscp_tos_hex"].as_str(), Some("0x04"));
+    assert_eq!(cfg_json["ttl"].as_u64(), Some(64));
+    assert_eq!(cfg_json["long_gap_multiplier"].as_f64(), Some(2.5));
+    assert_eq!(cfg_json["max_long_gap_pct"].as_f64(), Some(0.5));
+
+    // 2. Verify `sink --expect-stamped` fails when sender uses `--payload-mode zero`.
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_thread = Arc::clone(&sink_stop);
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                expect_stamped: true,
+                ..Default::default()
+            },
+            sink_stop_thread,
+        )
+    });
+
+    let zero_out = Command::new(bin)
+        .args([
+            "run",
+            "--target",
+            &sink_addr.to_string(),
+            "--bind",
+            "127.0.0.1:0",
+            "--interval",
+            "5ms",
+            "--payload-bytes",
+            "16",
+            "--payload-mode",
+            "zero",
+            "--duration",
+            "150ms",
+            "--report-interval",
+            "0s",
+            "--json",
+        ])
+        .output()
+        .expect("run zero mode");
+    assert!(
+        zero_out.status.success(),
+        "zero run failed: {}",
+        String::from_utf8_lossy(&zero_out.stderr)
+    );
+
+    thread::sleep(Duration::from_millis(50));
+    sink_stop.store(true, Ordering::Relaxed);
+    let sink_summary = sink_handle.join().expect("join").expect("sink ok");
+    assert!(sink_summary.received > 5);
+    assert_eq!(sink_summary.invalid_magic, sink_summary.received);
+    assert!(
+        !sink_summary.passed,
+        "expect_stamped should fail on zero payload"
+    );
+}
+
+#[test]
+fn sink_event_log_captures_missing_seq_late_recovery_and_rx_long_gap() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("sink-events.jsonl");
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_thread = Arc::clone(&sink_stop);
+    let log_path_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_millis(5)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 100.0,
+                event_log_path: Some(log_path_clone),
+            },
+            sink_stop_thread,
+        )
+    });
+
+    let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+    let mut pkt = [0u8; 41];
+
+    // Send seq 0, seq 1 (2.5 ms apart)
+    encode_stamped(&mut pkt, 0, 0);
+    tx.send_to(&pkt, sink_addr).unwrap();
+    thread::sleep(Duration::from_millis(2));
+
+    encode_stamped(&mut pkt, 1, 2_500_000);
+    tx.send_to(&pkt, sink_addr).unwrap();
+    thread::sleep(Duration::from_millis(2));
+
+    // Skip seq 2, 3, 4 -> send seq 5 (triggers MissingSeq: from_seq=2, to_seq=4, missing_count=3)
+    encode_stamped(&mut pkt, 5, 12_500_000);
+    tx.send_to(&pkt, sink_addr).unwrap();
+    thread::sleep(Duration::from_millis(2));
+
+    // Late arrival of seq 3 (triggers LateRecovery: recovered_missing=true)
+    encode_stamped(&mut pkt, 3, 7_500_000);
+    tx.send_to(&pkt, sink_addr).unwrap();
+
+    // Sleep 30 ms (> 2x 5 ms = 10 ms threshold) -> send seq 6 with clean 2.5 ms tx_ns gap
+    // (simulates H3 network hold without loss: triggers RxLongGap with tx_gap_us=2500.0)
+    thread::sleep(Duration::from_millis(30));
+    encode_stamped(&mut pkt, 6, 15_000_000);
+    tx.send_to(&pkt, sink_addr).unwrap();
+
+    thread::sleep(Duration::from_millis(40));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink ok");
+
+    assert_eq!(summary.received, 5);
+    assert_eq!(summary.missing, 2); // 3 skipped - 1 late recovered
+    assert_eq!(summary.out_of_order, 1);
+    assert!(summary.rx_long_gaps >= 1);
+    assert!(summary.started_at_utc.ends_with('Z'));
+    assert!(summary.ended_at_utc.ends_with('Z'));
+    assert!(summary.event_log_entries.unwrap_or(0) >= 3);
+
+    let raw = fs::read_to_string(&event_log_path).expect("read event log");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    assert_eq!(lines.len() as u64, summary.event_log_entries.unwrap() + 1);
+
+    // Verify all 3 diagnostic event kinds and UTC timestamps
+    let missing_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("missing_seq"))
+        .expect("missing_seq event");
+    assert_eq!(missing_ev["from_seq"].as_u64(), Some(2));
+    assert_eq!(missing_ev["to_seq"].as_u64(), Some(4));
+    assert_eq!(missing_ev["missing_count"].as_u64(), Some(3));
+    assert!(missing_ev["utc"].as_str().is_some_and(|s| s.ends_with('Z')));
+
+    let late_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("late_recovery"))
+        .expect("late_recovery event");
+    assert_eq!(late_ev["seq"].as_u64(), Some(3));
+    assert_eq!(late_ev["recovered_missing"].as_bool(), Some(true));
+
+    let hold_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("rx_long_gap") && v["seq"].as_u64() == Some(6))
+        .expect("rx_long_gap event on seq 6");
+    assert!(hold_ev["rx_gap_us"].as_f64().unwrap_or(0.0) >= 20_000.0);
+    assert_eq!(hold_ev["tx_gap_us"].as_f64(), Some(2_500.0));
+    assert!(hold_ev["utc"].as_str().is_some_and(|s| s.ends_with('Z')));
+
+    let last = lines.last().unwrap();
+    assert_eq!(last["summary"]["received"].as_u64(), Some(5));
+    assert_eq!(last["summary"]["missing"].as_u64(), Some(2));
 }

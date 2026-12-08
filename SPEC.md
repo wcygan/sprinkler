@@ -58,15 +58,18 @@ Async timer wheels (such as Tokio's 1 ms tick wheel) quantize fractional interva
      - **Linux:** `250 µs` (`CLOCK_MONOTONIC`, minimal coalescing)
      - **macOS:** `3500 µs` (prevents XNU coalescing overshoots on 1–20 ms sleeps)
      - **Windows:** `2000 µs`
+   - **Auto clamping:** In `auto` mode, the platform default is clamped to `interval / 2` (`min(platform_auto, interval / 2)`) so short intervals (for example, `2.5 ms` or `1.667 ms` on macOS) never silently busy-spin 100% of a CPU core. Users who want pure-spin can pass an explicit `--spin-lead` equal to `interval`.
 2. **Slip / drift policy (no catch-up bursts):**
    - Normal tick: `next_deadline += interval`.
    - If an OS scheduling pause causes `now > next_deadline + interval`, **do not** fire a catch-up burst of back-to-back packets. Instead, reset `next_deadline = now + interval` and record a missed/slipped slot.
-3. **Uncapped long-gap accounting:**
-   - Every inter-write gap exceeding `long_gap_multiplier * interval` (default `2.0×`) increments `long_gaps`, updates `max_gap_ns`, and—when `gap_log_path` is set—streams `{ "seq": ..., "t_ns": ..., "gap_us": ... }` to disk with **no fixed entry cap** (unlike fixed 256-entry rings that truncate high-rate diagnostics).
-   - At run end, if `gap_log_path` was enabled, the writer flushes and asserts `logged_entries == summary.long_gaps`.
-4. **Unconnected UDP + DiffServ (`DSCP`):**
-   - Uses an **unconnected** `std::net::UdpSocket` (`bind` + `send_to`) so unexpected ICMP `Port Unreachable` responses cannot trigger `ECONNREFUSED` crashes.
+3. **Uncapped long-gap accounting + stack histogram + UTC correlation:**
+   - Every inter-write gap is recorded in a fixed-size, zero-heap-allocation microsecond histogram (`tx_gap_p50_us`, `tx_gap_p99_us`, `tx_gap_p999_us`, with `10 µs` resolution up to `5 ms`).
+   - Every inter-write gap exceeding `long_gap_multiplier * interval` (default `2.0×`) increments `long_gaps`, updates `max_gap_ns`, and—when `gap_log_path` is set—streams `{ "seq": ..., "t_ns": ..., "unix_ns": ..., "utc": "2026-12-08T04:12:34.123456789Z", "gap_us": ... }` to disk on a background writer thread with **no fixed entry cap** (unlike fixed 256-entry rings that truncate high-rate diagnostics). Wall-clock RFC 3339 UTC formatting runs strictly off the hot TX thread.
+   - At run end, `RunSummary` records `started_at_utc`, `started_at_unix_ns`, `ended_at_utc`, `ended_at_unix_ns`, `long_gap_threshold_us`, and `tx_gap_{p50,p99,p999}_us`. If `gap_log_path` was enabled, the writer flushes and returns an I/O error if `logged_entries != summary.long_gaps`.
+4. **Unconnected UDP + DiffServ (`DSCP`) + opt-in `probe`:**
+   - `sprinkler run` uses an **unconnected** `std::net::UdpSocket` (`bind` + `send_to`) so unexpected ICMP `Port Unreachable` responses cannot trigger `ECONNREFUSED` crashes.
    - Applies `DSCP` via `socket2` (`set_tos_v4` for IPv4, `set_tclass_v6` for IPv6) before sending, defaulting to **`CS1` (Bulk, `0x20`)** so router QoS/CAKE queues always prioritize interactive/game traffic ahead of `sprinkler`.
+   - `sprinkler probe` is an opt-in pre-flight check using a **connected** UDP socket (1–20 tiny probes) so the OS surfaces ICMP `Port Unreachable` (`ECONNREFUSED`) or unexpected UDP echoes without needing `sudo tcpdump`.
 
 ---
 
@@ -156,31 +159,38 @@ This format lets `sprinkler sink` detect missing packets, out-of-order arrivals,
 ### `sprinkler run`
 Runs the one-way UDP pacer using `sprinkler.toml` (plus optional CLI overrides).
 - `--config <PATH>`: path to `sprinkler.toml`
-- `--target <ADDR>`, `--interval <DUR>`, `--payload-bytes <N>`, `--duration <DUR>`, `--dscp <VAL>`, `--gap-log <PATH>`
-- `--dry-run`: validates config, resolves target address, prints exact `pps`, IP+UDP `kbps`, DSCP hex, and resolved `spin_lead`, then exits `0` without sending.
+- Config overrides: `--target <ADDR>`, `--bind <ADDR>`, `--interval <DUR>`, `--payload-bytes <N>`, `--payload-mode <stamped|zero>`, `--spin-lead <auto|DUR>`, `--duration <DUR|none>`, `--allow-infinite`, `--dscp <VAL>`, `--ttl <8..=255>`, `--report-interval <DUR>`, `--long-gap-multiplier <F>`, `--max-long-gap-pct <F>`, `--gap-log <PATH>`
+- `--dry-run`: validates config, resolves target address, prints exact `pps`, IP+UDP `kbps`, DSCP hex, and resolved `spin_lead`, then exits `0` without sending (combine with `--json` for machine-readable output).
 - `--strict`: exits non-zero if `long_gap_pct > max_long_gap_pct` or `write_errors > 0`.
-- `--json`: prints final run summary as a single JSON object to `stdout` (progress lines always go to `stderr`).
+- `--json`: prints final run summary (or `--dry-run` config snapshot) as a single JSON object to `stdout` (progress lines always go to `stderr`).
 - `--no-tui`: disables the interactive `ratatui` live dashboard even when attached to a TTY.
 
 ### `sprinkler check`
-Validates `sprinkler.toml`, prints the resolved effective configuration and exact wire bitrate, and exits `0` on valid config or `2` on validation error.
+Validates `sprinkler.toml` (plus any CLI overrides), prints the resolved effective configuration and exact wire bitrate (pretty ANSI or `--json`), and exits `0` on valid config or `2` on validation error.
+
+### `sprinkler probe`
+Opt-in pre-flight target silence check before deploying against a remote discard port.
+- Sends `--count` (default `3`, max `20`) datagrams spaced by `--spacing` (default `100ms`) over a **connected** UDP socket and waits `--wait` (default `300ms`) for delayed errors/replies.
+- Fails (exit `1`) if ICMP `Port Unreachable` (`ECONNREFUSED`) or any unexpected UDP reply is observed; exits `0` when the target silently drops packets.
+- Supports `--config`, `--target`, `--bind`, `--payload-bytes`, `--payload-mode`, `--dscp`, `--ttl`, and `--json`.
 
 ### `sprinkler sink`
-Synchronous `std::net::UdpSocket` test receiver for local or LAN verification (with optional live `ratatui` dashboard on interactive TTYs).
+Synchronous `std::net::UdpSocket` test receiver for local or LAN verification (with optional live `ratatui` dashboard on interactive TTYs). Uses bounded stack `GapHistogram`s (constant O(1) memory for multi-hour high-rate runs).
 - `--bind <ADDR>` (default `127.0.0.1:54321`)
 - `--duration <DUR>` (optional auto-stop; otherwise runs until `SIGINT`/`SIGTERM`)
-- `--expect-interval <DUR>`, `--expect-bytes <N>`, `--max-long-gap-pct <F>`, `--max-loss-pct <F>`
-- `--json`: emit structured summary JSON (`received`, `missing`, `out_of_order`, `size_mismatches`, `tx_gap_{p50,p99,max}_us`, `rx_gap_{p50,p99,max}_us`, `rx_long_gap_pct`, `passed`).
+- `--expect-interval <DUR>`, `--expect-bytes <N>`, `--expect-stamped`, `--long-gap-multiplier <F>`, `--max-long-gap-pct <F>`, `--max-loss-pct <F>`
+- `--event-log <PATH>`: optional uncapped JSONL event log written on a background thread recording every `missing_seq`, `late_recovery`, and `rx_long_gap` event with `unix_ns`, RFC 3339 `utc`, `seq`, `tx_gap_us`, and `rx_gap_us` (plus trailing `summary` line) for millisecond-aligned diagnosis separating host pacing stalls (`tx_gap_us >> interval`), RF/path drops (`missing_seq`), and zero-loss network holds (`rx_long_gap` with clean `tx_gap_us` and `0` loss).
+- `--json`: emit structured summary JSON (`started_at_utc`, `ended_at_utc`, `received`, `missing`, `out_of_order`, `size_mismatches`, `invalid_magic`, `tx_gap_{p50,p99,p999,max}_us`, `rx_gap_{p50,p99,p999,max}_us`, `rx_long_gap_pct`, `event_log_entries`, `passed`).
 - `--no-tui`: disables the interactive `ratatui` live dashboard.
 - Exits `0` if all expectations pass, non-zero otherwise.
 
 ### `sprinkler selftest`
 One-command, zero-network **end-to-end local verification**:
-- Reads `sprinkler.toml` (if present, or uses built-in defaults), clones `[pacing]`, `[network]`, and `[telemetry]` while overriding `[target].address` to an ephemeral loopback `sprinkler sink` bound on `127.0.0.1:0` and `duration` to `--duration` (default `3s`).
+- Reads `sprinkler.toml` (if present, or uses built-in defaults), clones `[pacing]`, `[network]`, and `[telemetry]` while overriding `[target].address` to an ephemeral loopback `sprinkler sink` bound on `127.0.0.1:0` and `duration` to `--duration` (default `3s`). Supports `--interval`, `--payload-bytes`, `--spin-lead`, `--dscp`, and `--json`.
 - Runs the dedicated TX pacer thread and loopback UDP sink thread concurrently.
 - Asserts:
   1. `received > 0` and within expected count window for `duration / interval`
-  2. `missing == 0`, `out_of_order == 0`, `size_mismatches == 0`, `write_errors == 0`
+  2. `missing == 0`, `out_of_order == 0`, `size_mismatches == 0`, `invalid_magic == 0`, `write_errors == 0`
   3. Sender `long_gap_pct <= max_long_gap_pct` and receiver `rx_long_gap_pct <= max_long_gap_pct`
   4. DSCP socket option applied cleanly
   5. Clean shutdown within `200 ms` of `duration`
@@ -193,18 +203,22 @@ One-command, zero-network **end-to-end local verification**:
 Every change must pass:
 
 1. **Unit test suite (`cargo test --lib`):**
-   - TOML parsing, defaults, CLI override precedence, and every validation failure mode (rate floor, bitrate ceiling, `ttl < 8`, `payload_bytes < 20` in `stamped` mode, `allow_infinite = false` with `duration = "none"`).
+   - TOML parsing, defaults, CLI override precedence, `auto` `spin_lead` clamping to `interval / 2`, and every validation failure mode (rate floor, bitrate ceiling, `ttl < 8`, `payload_bytes < 20` in `stamped` mode, `allow_infinite = false` with `duration = "none"`).
    - Wire bitrate math for both IPv4 (`+28 B`) and IPv6 (`+48 B`).
    - Stamped wire header encode/decode round-trip.
-   - Slip/catch-up logic verifying that a simulated OS stall resets `next_deadline` without bursting.
-2. **In-process loopback E2E tests (`cargo test --test e2e`):**
-   - Loads a real temp `sprinkler.toml` and runs full sender → loopback UDP → Tokio `sink` at both `2.5ms` (`400 pps`) and `1667us` (`600 pps`) for 2 seconds each; verifies `0` packet loss, `0` reorders, exact `41 B` payloads, expected packet count, and `long_gap_pct <= 1.0%`.
-   - Verifies `IP_TOS` readback (`0x20` for `cs1`) on the bound UDP socket via `socket2`.
-   - Verifies uncapped `gap_log_path` JSONL output matches `summary.long_gaps` exactly.
-   - Verifies early cancellation (`watch` / `SIGINT` path) terminates cleanly and flushes final summary.
+   - Slip/catch-up logic verifying that a simulated OS stall resets `next_deadline` without bursting, plus stack `GapHistogram` percentiles and pure-`std` UTC RFC 3339 formatting.
+2. **In-process loopback E2E tests (`cargo test --test e2e -- --test-threads=1`):**
+   - Loads a real temp `sprinkler.toml` and runs full sender → loopback UDP → synchronous `sink` at both `2.5ms` (`400 pps`) and `1667us` (`600 pps`) for 2 seconds each; verifies `0` packet loss, `0` reorders, `0` invalid magic, exact `41 B` payloads, UTC window metadata, TX/RX `p50/p99/p999` stats, expected packet count, and `long_gap_pct <= 1.0%`.
+   - Verifies `IP_TOS` (IPv4) and `IPV6_TCLASS` (IPv6) readback (`0x20` for `cs1`) on the bound UDP socket via `socket2`.
+   - Verifies uncapped `gap_log_path` JSONL output matches `summary.long_gaps` exactly and carries `unix_ns` + RFC 3339 `utc` timestamps on every record.
+   - Verifies early cancellation (`AtomicBool` / `SIGINT` path) terminates cleanly and flushes final summary.
+   - Verifies `sprinkler probe` passes on a silent UDP socket and fails on closed (`ECONNREFUSED` / ICMP Port Unreachable) and echoing loopback sockets.
+   - Verifies full CLI overrides (`check --json`) and `sink --expect-stamped` rejection of `zero`-mode payloads.
 3. **Two-process CLI smoke test:**
    - Spawns compiled `sprinkler sink --bind 127.0.0.1:<port> --duration 4s --expect-interval 2.5ms --expect-bytes 41` and `sprinkler run --config <temp.toml> --duration 2s --strict` as separate OS processes and verifies both exit `0`.
    - Runs `sprinkler selftest --duration 3s` directly and verifies exit `0`.
+4. **Formal proofs (`cd formal && lake build`):**
+   - Machine-checked Lean 4 proofs (`formal/SprinklerProofs/{Wire,Config,Pacer,Sink}.lean`) covering big-endian header round-trip, DSCP encoding, config safety guardrails, `auto` `spin_lead` non-pure-spin clamping, no-catch-up-burst slip policy, uncapped gap-log exactness, sink sequence/recovery conservation laws, and invalid-magic accounting — with zero `sorry`s and zero custom axioms.
 
 ---
 

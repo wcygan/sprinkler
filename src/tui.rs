@@ -126,7 +126,9 @@ pub fn run_pacer_tui(
                 Span::raw("  │  interval "),
                 Span::styled(
                     format_duration(cfg.interval),
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  │  payload "),
                 Span::styled(
@@ -134,12 +136,13 @@ pub fn run_pacer_tui(
                     Style::default().fg(Color::White),
                 ),
                 Span::raw("  │  DSCP "),
-                Span::styled(
-                    cfg.dscp.to_string(),
-                    Style::default().fg(Color::Magenta),
-                ),
+                Span::styled(cfg.dscp.to_string(), Style::default().fg(Color::Magenta)),
             ]))
-            .block(Block::default().borders(Borders::ALL).title("One-Way UDP Pacer"));
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("One-Way UDP Pacer"),
+            );
             f.render_widget(header, chunks[0]);
 
             // 2. Duration Gauge
@@ -157,7 +160,10 @@ pub fn run_pacer_tui(
                         ),
                     )
                 }
-                None => (1.0, format!("elapsed {:.1}s  (infinite mode)", elapsed_secs)),
+                None => (
+                    1.0,
+                    format!("elapsed {:.1}s  (infinite mode)", elapsed_secs),
+                ),
             };
             let gauge = Gauge::default()
                 .block(Block::default().borders(Borders::ALL).title("Progress"))
@@ -181,7 +187,9 @@ pub fn run_pacer_tui(
                     Span::styled("Packets: ", Style::default().fg(Color::DarkGray)),
                     Span::styled(
                         sent.to_string(),
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
                     ),
                 ]),
                 Line::from(vec![
@@ -222,7 +230,11 @@ pub fn run_pacer_tui(
                     ),
                 ]),
             ])
-            .block(Block::default().borders(Borders::ALL).title("Pacing Jitter"));
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Pacing Jitter"),
+            );
             f.render_widget(pace_card, cols[1]);
 
             let health_card = Paragraph::new(vec![
@@ -231,7 +243,11 @@ pub fn run_pacer_tui(
                     Span::styled(
                         errors.to_string(),
                         Style::default()
-                            .fg(if errors == 0 { Color::Green } else { Color::Red })
+                            .fg(if errors == 0 {
+                                Color::Green
+                            } else {
+                                Color::Red
+                            })
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]),
@@ -241,7 +257,16 @@ pub fn run_pacer_tui(
                 ]),
                 Line::from(vec![
                     Span::styled("Spin lead: ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(format_duration(cfg.spin_lead)),
+                    if cfg.pure_spin {
+                        Span::styled(
+                            format!("{} (pure-spin)", format_duration(cfg.spin_lead)),
+                            Style::default().fg(Color::Yellow),
+                        )
+                    } else if cfg.spin_lead_clamped {
+                        Span::raw(format!("{} (50% cap)", format_duration(cfg.spin_lead)))
+                    } else {
+                        Span::raw(format_duration(cfg.spin_lead))
+                    },
                 ]),
             ])
             .block(Block::default().borders(Borders::ALL).title("Health"));
@@ -352,7 +377,9 @@ pub fn run_sink_tui(
                     Span::styled("Received: ", Style::default().fg(Color::DarkGray)),
                     Span::styled(
                         format!("{} ({:.1} pps)", received, rx_pps),
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
                     ),
                 ]),
                 Line::from(vec![
@@ -360,12 +387,19 @@ pub fn run_sink_tui(
                     Span::styled(
                         missing.to_string(),
                         Style::default()
-                            .fg(if missing == 0 { Color::Green } else { Color::Red })
+                            .fg(if missing == 0 {
+                                Color::Green
+                            } else {
+                                Color::Red
+                            })
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]),
                 Line::from(vec![
-                    Span::styled("Reorders / Size err: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        "Reorders / Size err: ",
+                        Style::default().fg(Color::DarkGray),
+                    ),
                     Span::styled(
                         format!("{} / {}", ooo, size_err),
                         Style::default().fg(if ooo == 0 && size_err == 0 {

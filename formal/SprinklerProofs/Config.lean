@@ -65,6 +65,27 @@ inductive SpinLeadSpec where
   | explicit (ns : Nat)
   deriving DecidableEq, Repr
 
+/-- Mirrors `SpinLeadSpec::resolved(self, interval)`:
+    in `auto` mode, clamps the platform default to `interval / 2` so short intervals
+    never silently busy-spin 100% of a CPU core. -/
+def resolvedSpinLead (sp : SpinLeadSpec) (platformAutoNs intervalNs : Nat) : Nat :=
+  match sp with
+  | .auto => min platformAutoNs (intervalNs / 2)
+  | .explicit d => d
+
+/-- `auto` spin lead never exceeds half the packet interval. -/
+theorem autoSpinLead_le_half_interval (platformAutoNs intervalNs : Nat) :
+    resolvedSpinLead .auto platformAutoNs intervalNs ≤ intervalNs / 2 := by
+  unfold resolvedSpinLead
+  exact Nat.min_le_right _ _
+
+/-- `auto` spin lead is strictly less than any positive interval (never silently pure-spins). -/
+theorem autoSpinLead_never_pure_spin (platformAutoNs intervalNs : Nat)
+    (hpos : 0 < intervalNs) :
+    resolvedSpinLead .auto platformAutoNs intervalNs < intervalNs := by
+  have h := autoSpinLead_le_half_interval platformAutoNs intervalNs
+  omega
+
 /-- Wire packet size in bytes: `payload + 28` (IPv4+UDP) or `payload + 48` (IPv6+UDP). -/
 def wirePacketBytes (payloadBytes : Nat) (isIpv6 : Bool) : Nat :=
   payloadBytes + (if isIpv6 then 40 else 20) + 8
@@ -245,6 +266,28 @@ theorem spec_default_within_1mbps :
 /-- Spec example sanity check: `41 B` IPv4 at `1667us` (`1_667_000 ns`) is within `1000 kbps`. -/
 theorem spec_600pps_within_1mbps :
     wireRateWithinCap 41 false 1_667_000 1_000_000 := by
+  decide
+
+/-- Resolved spin lead for ANY validated config (both `auto` and `explicit`)
+    never exceeds `cfg.intervalNs`. -/
+theorem resolvedSpinLead_le_interval (c cfg : CandidateConfig) (platformAutoNs : Nat)
+    (hok : validateConfig c = .ok cfg) :
+    resolvedSpinLead cfg.spinLead platformAutoNs cfg.intervalNs ≤ cfg.intervalNs := by
+  have ⟨heq, hinv⟩ := validateConfig_sound c cfg hok
+  rw [heq]
+  cases hsp : c.spinLead with
+  | auto =>
+    have h := autoSpinLead_le_half_interval platformAutoNs c.intervalNs
+    omega
+  | explicit d =>
+    unfold resolvedSpinLead
+    exact hinv.spin_lead_bounded d hsp
+
+/-- On macOS (`3_500_000 ns` base), `auto` spin lead clamps cleanly to `1_250_000 ns` at `2.5ms`
+    and `833_500 ns` at `1667us`. -/
+theorem macos_auto_spin_lead_clamped_examples :
+    resolvedSpinLead .auto 3_500_000 2_500_000 = 1_250_000 ∧
+    resolvedSpinLead .auto 3_500_000 1_667_000 = 833_500 := by
   decide
 
 end Sprinkler.Config

@@ -3,6 +3,7 @@ use std::io::IsTerminal;
 use crate::config::{EffectiveConfig, SpinLeadSpec};
 use crate::duration::format_duration;
 use crate::pacer::RunSummary;
+use crate::probe::ProbeReport;
 use crate::selftest::SelftestReport;
 use crate::sink::SinkSummary;
 
@@ -112,7 +113,21 @@ pub fn format_config_pretty(cfg: &EffectiveConfig, header: &str) -> String {
         .map(format_duration)
         .unwrap_or_else(|| "infinite".to_string());
     let spin_mode = match cfg.spin_lead_spec {
-        SpinLeadSpec::Auto => format!("{} (auto)", format_duration(cfg.spin_lead)),
+        SpinLeadSpec::Auto if cfg.spin_lead_clamped => {
+            format!(
+                "{} {}",
+                format_duration(cfg.spin_lead),
+                p.dim("(auto, clamped to 50%)")
+            )
+        }
+        SpinLeadSpec::Auto => format!("{} {}", format_duration(cfg.spin_lead), p.dim("(auto)")),
+        SpinLeadSpec::Explicit(_) if cfg.pure_spin => {
+            format!(
+                "{} {}",
+                format_duration(cfg.spin_lead),
+                p.yellow("(pure-spin: 1 CPU core)")
+            )
+        }
         SpinLeadSpec::Explicit(_) => format_duration(cfg.spin_lead),
     };
     let ttl_str = cfg
@@ -133,7 +148,11 @@ pub fn format_config_pretty(cfg: &EffectiveConfig, header: &str) -> String {
     let row = |k: &str, v: String| format!("  {} {}", p.dim(&format!("{k:<11}")), v);
 
     [
-        format!("{} {}", p.badge_ok(header), p.bold("sprinkler configuration")),
+        format!(
+            "{} {}",
+            p.badge_ok(header),
+            p.bold("sprinkler configuration")
+        ),
         row("config", src),
         row(
             "target",
@@ -212,6 +231,10 @@ pub fn format_run_summary_pretty(s: &RunSummary, max_long_gap_pct: f64) -> Strin
             p.dim(&format!("-> {}", s.target))
         ),
         row(
+            "window",
+            format!("{} {} {}", s.started_at_utc, p.dim("->"), s.ended_at_utc),
+        ),
+        row(
             "transmitted",
             format!(
                 "{} pkts ({} B) in {:.3}s",
@@ -229,11 +252,17 @@ pub fn format_run_summary_pretty(s: &RunSummary, max_long_gap_pct: f64) -> Strin
             ),
         ),
         row(
+            "tx_gap_us",
+            format!(
+                "p50={:.0}  p99={:.0}  p999={:.0}  max={:.1}",
+                s.tx_gap_p50_us, s.tx_gap_p99_us, s.tx_gap_p999_us, s.max_gap_us
+            ),
+        ),
+        row(
             "pacing",
             format!(
-                "long_gaps={}  max_gap={:.1}us  slipped={}",
+                "long_gaps={}  slipped={}",
                 p.pct_color(s.long_gap_pct, max_long_gap_pct, &lg_text),
-                s.max_gap_us,
                 s.slipped_slots
             ),
         ),
@@ -271,6 +300,7 @@ pub fn format_sink_summary_pretty(s: &SinkSummary) -> String {
     let miss_text = format!("{} ({:.3}%)", s.missing, s.loss_pct);
     let ooo_text = s.out_of_order.to_string();
     let sm_text = s.size_mismatches.to_string();
+    let im_text = s.invalid_magic.to_string();
     let rxl_text = format!("{} ({:.3}%)", s.rx_long_gaps, s.rx_long_gap_pct);
 
     let mut lines = vec![
@@ -281,33 +311,46 @@ pub fn format_sink_summary_pretty(s: &SinkSummary) -> String {
             p.dim(&format!("@ {}", s.bind))
         ),
         row(
+            "window",
+            format!("{} {} {}", s.started_at_utc, p.dim("->"), s.ended_at_utc),
+        ),
+        row(
             "packets",
             format!(
-                "received={}  missing={}  out_of_order={}  size_mismatches={}",
+                "received={}  missing={}  out_of_order={}  size_mismatches={}  invalid_magic={}",
                 p.bold_cyan(&s.received.to_string()),
                 p.zero_or_red(s.missing, &miss_text),
                 p.zero_or_red(s.out_of_order, &ooo_text),
                 p.zero_or_red(s.size_mismatches, &sm_text),
+                p.zero_or_red(s.invalid_magic, &im_text),
             ),
         ),
         row(
             "tx_gap_us",
             format!(
-                "p50={:.1}  p99={:.1}  max={:.1}",
-                s.tx_gap_p50_us, s.tx_gap_p99_us, s.tx_gap_max_us
+                "p50={:.1}  p99={:.1}  p999={:.1}  max={:.1}",
+                s.tx_gap_p50_us, s.tx_gap_p99_us, s.tx_gap_p999_us, s.tx_gap_max_us
             ),
         ),
         row(
             "rx_gap_us",
             format!(
-                "p50={:.1}  p99={:.1}  max={:.1}  rx_long_gaps={}",
+                "p50={:.1}  p99={:.1}  p999={:.1}  max={:.1}  rx_long_gaps={}",
                 s.rx_gap_p50_us,
                 s.rx_gap_p99_us,
+                s.rx_gap_p999_us,
                 s.rx_gap_max_us,
                 p.pct_color(s.rx_long_gap_pct, 1.0, &rxl_text),
             ),
         ),
     ];
+
+    if let Some(entries) = s.event_log_entries {
+        lines.push(row(
+            "event_log",
+            format!("{} entries flushed", p.green(&entries.to_string())),
+        ));
+    }
 
     if !s.failures.is_empty() {
         lines.push(format!("  {}", p.red("failures:")));
@@ -356,11 +399,12 @@ pub fn format_selftest_pretty(r: &SelftestReport) -> String {
         row(
             "sender",
             format!(
-                "sent={} (expected~={})  errors={}  long_gaps={}  max_gap={:.1}us  tos={}",
+                "sent={} (expected~={})  errors={}  long_gaps={}  p99={:.0}us  max={:.1}us  tos={}",
                 p.bold_cyan(&r.sender.packets_sent.to_string()),
                 r.expected_packets,
                 p.zero_or_red(r.sender.write_errors, &r.sender.write_errors.to_string()),
                 p.pct_color(r.sender.long_gap_pct, 1.0, &s_lg),
+                r.sender.tx_gap_p99_us,
                 r.sender.max_gap_us,
                 tos_str,
             ),
@@ -368,10 +412,13 @@ pub fn format_selftest_pretty(r: &SelftestReport) -> String {
         row(
             "receiver",
             format!(
-                "recv={}  missing={}  ooo={}  size_err={}  rx_long_gaps={}  p50={:.1}us  p99={:.1}us  max={:.1}us",
+                "recv={}  missing={}  ooo={}  size_err={}  rx_long_gaps={}  p50={:.1}us  p99={:.1}us  p999={:.1}us  max={:.1}us",
                 p.bold_cyan(&r.receiver.received.to_string()),
                 p.zero_or_red(r.receiver.missing, &r.receiver.missing.to_string()),
-                p.zero_or_red(r.receiver.out_of_order, &r.receiver.out_of_order.to_string()),
+                p.zero_or_red(
+                    r.receiver.out_of_order,
+                    &r.receiver.out_of_order.to_string()
+                ),
                 p.zero_or_red(
                     r.receiver.size_mismatches,
                     &r.receiver.size_mismatches.to_string()
@@ -379,6 +426,7 @@ pub fn format_selftest_pretty(r: &SelftestReport) -> String {
                 p.pct_color(r.receiver.rx_long_gap_pct, 1.0, &r_lg),
                 r.receiver.rx_gap_p50_us,
                 r.receiver.rx_gap_p99_us,
+                r.receiver.rx_gap_p999_us,
                 r.receiver.rx_gap_max_us,
             ),
         ),
@@ -392,4 +440,55 @@ pub fn format_selftest_pretty(r: &SelftestReport) -> String {
     }
 
     lines.join("\n")
+}
+
+/// Renders the final report for `sprinkler probe`.
+pub fn format_probe_pretty(r: &ProbeReport) -> String {
+    let p = Palette::auto();
+    let badge = if r.passed {
+        p.badge_pass()
+    } else {
+        p.badge_fail()
+    };
+    let row = |k: &str, v: String| format!("  {} {}", p.dim(&format!("{k:<11}")), v);
+    let icmp_str = if r.icmp_unreachable {
+        p.red("yes (ECONNREFUSED)")
+    } else {
+        p.green("no")
+    };
+    let verdict_str = if r.passed {
+        p.green(&r.verdict)
+    } else {
+        p.red(&r.verdict)
+    };
+
+    [
+        format!(
+            "{} {} {}",
+            badge,
+            p.bold("sprinkler probe"),
+            p.dim(&format!("-> {}", r.target))
+        ),
+        row("checked_at", r.checked_at_utc.clone()),
+        row(
+            "probes",
+            format!(
+                "sent={}  icmp_unreachable={}  udp_replies={}  send_errors={}",
+                p.bold_cyan(&r.probes_sent.to_string()),
+                icmp_str,
+                p.zero_or_red(r.udp_replies as u64, &r.udp_replies.to_string()),
+                p.zero_or_red(r.send_errors as u64, &r.send_errors.to_string()),
+            ),
+        ),
+        row(
+            "socket",
+            format!(
+                "tos={} {}",
+                p.cyan(&r.applied_tos_hex),
+                p.dim(&format!("(requested {})", r.dscp_hex))
+            ),
+        ),
+        row("verdict", verdict_str),
+    ]
+    .join("\n")
 }

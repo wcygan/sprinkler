@@ -32,8 +32,8 @@ impl SelftestReport {
         let status = if self.passed { "PASS" } else { "FAIL" };
         let mut out = format!(
             "selftest [{status}] (duration={:.2}s, wall={:.3}s, overshoot={:.1}ms)\n\
-             sender:   sent={} pkts, expected~={}, errors={}, long_gaps={} ({:.3}%), max_gap={:.1}us, tos={} (verified={})\n\
-             receiver: recv={} pkts, missing={}, out_of_order={}, size_mismatches={}, rx_long_gaps={} ({:.3}%), rx_p50={:.1}us, rx_p99={:.1}us, rx_max={:.1}us",
+             sender:   sent={} pkts, expected~={}, errors={}, long_gaps={} ({:.3}%), tx_p99={:.0}us, max_gap={:.1}us, tos={} (verified={})\n\
+             receiver: recv={} pkts, missing={}, out_of_order={}, size_mismatches={}, invalid_magic={}, rx_long_gaps={} ({:.3}%), rx_p50={:.1}us, rx_p99={:.1}us, rx_p999={:.1}us, rx_max={:.1}us",
             self.duration_secs,
             self.wall_elapsed_secs,
             self.shutdown_overshoot_ms,
@@ -42,6 +42,7 @@ impl SelftestReport {
             self.sender.write_errors,
             self.sender.long_gaps,
             self.sender.long_gap_pct,
+            self.sender.tx_gap_p99_us,
             self.sender.max_gap_us,
             self.sender.applied_tos_hex,
             self.dscp_verified,
@@ -49,10 +50,12 @@ impl SelftestReport {
             self.receiver.missing,
             self.receiver.out_of_order,
             self.receiver.size_mismatches,
+            self.receiver.invalid_magic,
             self.receiver.rx_long_gaps,
             self.receiver.rx_long_gap_pct,
             self.receiver.rx_gap_p50_us,
             self.receiver.rx_gap_p99_us,
+            self.receiver.rx_gap_p999_us,
             self.receiver.rx_gap_max_us,
         );
         if !self.failures.is_empty() {
@@ -119,9 +122,11 @@ pub fn run_selftest(
         duration: None,
         expect_interval: Some(cfg.interval),
         expect_bytes: Some(cfg.payload_bytes),
+        expect_stamped: true,
         long_gap_multiplier: cfg.long_gap_multiplier,
         max_long_gap_pct: cfg.max_long_gap_pct,
         max_loss_pct: 0.0,
+        event_log_path: None,
     };
 
     let sink_stop = Arc::new(AtomicBool::new(false));
@@ -178,6 +183,12 @@ pub fn run_selftest(
         failures.push(format!(
             "size mismatches: {}",
             receiver_summary.size_mismatches
+        ));
+    }
+    if receiver_summary.invalid_magic != 0 {
+        failures.push(format!(
+            "invalid stamped header magic: {}",
+            receiver_summary.invalid_magic
         ));
     }
     if sender_summary.write_errors != 0 {

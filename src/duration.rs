@@ -68,7 +68,10 @@ pub fn parse_duration(input: &str) -> Result<Duration, DurationParseError> {
         _ => {
             return Err(DurationParseError {
                 input: input.to_string(),
-                reason: format!("unknown unit {:?} (expected ns, us, ms, s, m, or h)", unit_str),
+                reason: format!(
+                    "unknown unit {:?} (expected ns, us, ms, s, m, or h)",
+                    unit_str
+                ),
             });
         }
     };
@@ -135,9 +138,18 @@ mod tests {
         assert_eq!(parse_duration("500ns").unwrap(), Duration::from_nanos(500));
         assert_eq!(parse_duration("200us").unwrap(), Duration::from_micros(200));
         assert_eq!(parse_duration("250µs").unwrap(), Duration::from_micros(250));
-        assert_eq!(parse_duration("1667us").unwrap(), Duration::from_micros(1667));
-        assert_eq!(parse_duration("2.5ms").unwrap(), Duration::from_nanos(2_500_000));
-        assert_eq!(parse_duration("3.5ms").unwrap(), Duration::from_nanos(3_500_000));
+        assert_eq!(
+            parse_duration("1667us").unwrap(),
+            Duration::from_micros(1667)
+        );
+        assert_eq!(
+            parse_duration("2.5ms").unwrap(),
+            Duration::from_nanos(2_500_000)
+        );
+        assert_eq!(
+            parse_duration("3.5ms").unwrap(),
+            Duration::from_nanos(3_500_000)
+        );
         assert_eq!(parse_duration("10s").unwrap(), Duration::from_secs(10));
         assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7200));
     }

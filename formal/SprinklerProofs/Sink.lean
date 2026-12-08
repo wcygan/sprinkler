@@ -2,27 +2,28 @@ import SprinklerProofs.Wire
 import SprinklerProofs.Config
 
 /-!
-# Async Sink Sequence, Loss, Reorder, and End-to-End Verification (`src/sink.rs`)
+# Synchronous Sink Sequence, Loss, Reorder, and End-to-End Verification (`src/sink.rs`)
 
 Formalizes:
-1. Sequence-number tracking (`received`, `missing`, `outOfOrder`, `highestSeq`, `missingSeqs`).
+1. Sequence-number tracking (`received`, `missing`, `outOfOrder`, `invalidMagic`, `highestSeq`, `missingSeqs`).
 2. Zero-loss / zero-reorder theorem for consecutive in-order streams.
 3. Late-packet recovery conservation law (`received + missing` preserved when a missing packet arrives out of order).
-4. End-to-end stamped packet pipeline theorem combining `Config`, `Wire`, and `Sink`.
+4. End-to-end stamped packet pipeline theorem combining `Config`, `Wire`, and `Sink` (including `invalidMagic` accounting).
 -/
 
 namespace Sprinkler.Sink
 
 structure SinkState where
-  received    : Nat
-  missing     : Nat
-  outOfOrder  : Nat
-  highestSeq  : Option Nat
-  missingSeqs : List Nat
+  received     : Nat
+  missing      : Nat
+  outOfOrder   : Nat
+  invalidMagic : Nat
+  highestSeq   : Option Nat
+  missingSeqs  : List Nat
   deriving DecidableEq, Repr
 
 def SinkState.init : SinkState :=
-  { received := 0, missing := 0, outOfOrder := 0, highestSeq := none, missingSeqs := [] }
+  { received := 0, missing := 0, outOfOrder := 0, invalidMagic := 0, highestSeq := none, missingSeqs := [] }
 
 /-- Mirrors the stamped-packet sequence accounting in `sink::run_sink_on_socket`. -/
 def SinkState.onSeq (st : SinkState) (seq : Nat) : SinkState :=
@@ -103,11 +104,11 @@ theorem sink_inorder_stream (start n : Nat) :
     fin.highestSeq = some (start + n) := by
   simp only [consecutiveSeqs, SinkState.onSeqs]
   have hfirst : SinkState.init.onSeq start =
-      { received := 1, missing := 0, outOfOrder := 0, highestSeq := some start, missingSeqs := [] } := by
+      { received := 1, missing := 0, outOfOrder := 0, invalidMagic := 0, highestSeq := some start, missingSeqs := [] } := by
     rfl
   rw [hfirst]
   have hrest := onSeqs_consecutive_from
-    { received := 1, missing := 0, outOfOrder := 0, highestSeq := some start, missingSeqs := [] }
+    { received := 1, missing := 0, outOfOrder := 0, invalidMagic := 0, highestSeq := some start, missingSeqs := [] }
     start n rfl
   dsimp only at hrest
   refine ⟨by omega, hrest.2.1, hrest.2.2.1, hrest.2.2.2⟩
@@ -153,15 +154,25 @@ theorem sink_gap_skip_accounting (st : SinkState) (hi seq : Nat)
 
 /-! ### End-to-End Pipeline Theorem (`Config` + `Wire` + `Sink`) -/
 
-/-- Process a raw UDP payload through `Wire.decodeStamped` and feed valid headers into `SinkState`. -/
+/-- Process a raw UDP payload through `Wire.decodeStamped` and feed valid headers into `SinkState`,
+    mirroring `sink::run_sink_on_socket_with_stats` (`invalid_magic` increments on invalid headers). -/
 def processDatagram (st : SinkState) (payload : Array UInt8) : SinkState :=
   match Sprinkler.Wire.decodeStamped payload with
   | some hdr => st.onSeq hdr.seq.toNat
-  | none     => st
+  | none     => { st with received := st.received + 1, invalidMagic := st.invalidMagic + 1 }
+
+/-- Invalid stamped payloads always increment `invalidMagic` (enforced by `--expect-stamped` / `selftest`). -/
+theorem processDatagram_invalid_increments_magic (st : SinkState) (payload : Array UInt8)
+    (hnone : Sprinkler.Wire.decodeStamped payload = none) :
+    (processDatagram st payload).invalidMagic = st.invalidMagic + 1 ∧
+    (processDatagram st payload).received = st.received + 1 := by
+  unfold processDatagram
+  rw [hnone]
+  exact ⟨rfl, rfl⟩
 
 /-- End-to-end single-packet theorem: for any validated stamped configuration,
     encoding a packet with `Wire.encodeStamped` produces a datagram of exact length `cfg.payloadBytes`
-    whose decoding always succeeds and feeds `seq` cleanly into `SinkState`. -/
+    whose decoding always succeeds, increments `invalidMagic` by 0, and feeds `seq` cleanly into `SinkState`. -/
 theorem validated_stamped_datagram_roundtrip
     (c cfg : Sprinkler.Config.CandidateConfig)
     (hok : Sprinkler.Config.validateConfig c = .ok cfg)
@@ -171,7 +182,8 @@ theorem validated_stamped_datagram_roundtrip
     let pkt := Sprinkler.Wire.encodeStamped buf seq txNs
     pkt.size = cfg.payloadBytes ∧
     Sprinkler.Wire.decodeStamped pkt = some { seq, txNs } ∧
-    processDatagram SinkState.init pkt = SinkState.init.onSeq seq.toNat := by
+    processDatagram SinkState.init pkt = SinkState.init.onSeq seq.toNat ∧
+    (processDatagram SinkState.init pkt).invalidMagic = 0 := by
   have ⟨heq, hinv⟩ := Sprinkler.Config.validateConfig_sound c cfg hok
   subst heq
   have hlen : 20 ≤ cfg.payloadBytes := hinv.stamped_min_payload hmode
@@ -182,8 +194,8 @@ theorem validated_stamped_datagram_roundtrip
     simp [Sprinkler.Wire.encodeStamped_size]
   have hdec := Sprinkler.Wire.decode_encode_roundtrip
     (Array.replicate cfg.payloadBytes (0 : UInt8)) seq txNs hbuf
-  refine ⟨hsz, hdec, ?_⟩
-  unfold processDatagram
-  rw [hdec]
+  refine ⟨hsz, hdec, ?_, ?_⟩
+  · unfold processDatagram; rw [hdec]
+  · unfold processDatagram; rw [hdec]; rfl
 
 end Sprinkler.Sink

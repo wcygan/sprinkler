@@ -39,6 +39,19 @@ pub enum PayloadMode {
     Zero,
 }
 
+impl PayloadMode {
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stamped" => Ok(PayloadMode::Stamped),
+            "zero" => Ok(PayloadMode::Zero),
+            other => Err(format!(
+                "invalid payload_mode {:?} (expected \"stamped\" or \"zero\")",
+                other
+            )),
+        }
+    }
+}
+
 impl fmt::Display for PayloadMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -110,7 +123,13 @@ impl Dscp {
 
 impl fmt::Display for Dscp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (dscp={}, tos={})", self.label(), self.0, self.tos_hex())
+        write!(
+            f,
+            "{} (dscp={}, tos={})",
+            self.label(),
+            self.0,
+            self.tos_hex()
+        )
     }
 }
 
@@ -159,10 +178,24 @@ impl SpinLeadSpec {
         }
     }
 
-    pub fn resolved(self) -> Duration {
+    /// Resolves the effective spin lead for `interval`.
+    ///
+    /// In `Auto` mode, clamps the platform default to `interval / 2` so `sprinkler`
+    /// never silently busy-spins 100% of a CPU core on short intervals (e.g., macOS
+    /// at `2.5ms` or `1667us`). Users who want pure-spin can pass an explicit
+    /// `--spin-lead` equal to `interval`.
+    pub fn resolved(self, interval: Duration) -> (Duration, bool) {
         match self {
-            SpinLeadSpec::Auto => auto_spin_lead(),
-            SpinLeadSpec::Explicit(d) => d,
+            SpinLeadSpec::Auto => {
+                let base = auto_spin_lead();
+                let cap = interval / 2;
+                if base > cap {
+                    (cap, true)
+                } else {
+                    (base, false)
+                }
+            }
+            SpinLeadSpec::Explicit(d) => (d, false),
         }
     }
 }
@@ -306,8 +339,15 @@ pub struct ConfigOverrides {
     pub bind: Option<String>,
     pub interval: Option<String>,
     pub payload_bytes: Option<usize>,
+    pub payload_mode: Option<PayloadMode>,
+    pub spin_lead: Option<String>,
     pub duration: Option<String>,
+    pub allow_infinite: bool,
     pub dscp: Option<String>,
+    pub ttl: Option<u32>,
+    pub report_interval: Option<String>,
+    pub long_gap_multiplier: Option<f64>,
+    pub max_long_gap_pct: Option<f64>,
     pub gap_log: Option<PathBuf>,
 }
 
@@ -323,6 +363,8 @@ pub struct EffectiveConfig {
     pub payload_mode: PayloadMode,
     pub spin_lead_spec: SpinLeadSpec,
     pub spin_lead: Duration,
+    pub spin_lead_clamped: bool,
+    pub pure_spin: bool,
     pub duration: Option<Duration>,
     pub allow_infinite: bool,
     pub dscp: Dscp,
@@ -351,7 +393,16 @@ impl EffectiveConfig {
             .map(format_duration)
             .unwrap_or_else(|| "infinite".to_string());
         let spin_mode = match self.spin_lead_spec {
+            SpinLeadSpec::Auto if self.spin_lead_clamped => {
+                format!("{} (auto, clamped to 50%)", format_duration(self.spin_lead))
+            }
             SpinLeadSpec::Auto => format!("{} (auto)", format_duration(self.spin_lead)),
+            SpinLeadSpec::Explicit(_) if self.pure_spin => {
+                format!(
+                    "{} (pure-spin: 1 CPU core)",
+                    format_duration(self.spin_lead)
+                )
+            }
             SpinLeadSpec::Explicit(_) => format_duration(self.spin_lead),
         };
         let ttl_str = self
@@ -398,12 +449,83 @@ impl EffectiveConfig {
             mlgp = self.max_long_gap_pct,
         )
     }
+
+    /// Structured JSON summary for `sprinkler check --json` and `sprinkler run --dry-run --json`.
+    pub fn to_json_summary(&self) -> EffectiveConfigSummary {
+        EffectiveConfigSummary {
+            source_path: self.source_path.as_ref().map(|p| p.display().to_string()),
+            target_raw: self.target_raw.clone(),
+            target_addr: self.target_addr,
+            bind_addr: self.bind_addr,
+            is_ipv6: self.target_addr.is_ipv6(),
+            interval_us: self.interval.as_nanos() as f64 / 1000.0,
+            pps: self.pps,
+            payload_bytes: self.payload_bytes,
+            payload_mode: self.payload_mode,
+            wire_bytes: self.wire_bytes,
+            wire_kbps: self.wire_kbps,
+            spin_lead_us: self.spin_lead.as_nanos() as f64 / 1000.0,
+            spin_lead_auto: matches!(self.spin_lead_spec, SpinLeadSpec::Auto),
+            spin_lead_clamped: self.spin_lead_clamped,
+            pure_spin: self.pure_spin,
+            duration_secs: self.duration.map(|d| d.as_secs_f64()),
+            allow_infinite: self.allow_infinite,
+            dscp_label: self.dscp.label(),
+            dscp_codepoint: self.dscp.codepoint(),
+            dscp_tos_hex: self.dscp.tos_hex(),
+            ttl: self.ttl,
+            min_interval_us: self.min_interval.as_nanos() as f64 / 1000.0,
+            max_wire_kbps: self.max_wire_kbps,
+            report_interval_secs: self.report_interval.as_secs_f64(),
+            long_gap_multiplier: self.long_gap_multiplier,
+            max_long_gap_pct: self.max_long_gap_pct,
+            gap_log_path: self.gap_log_path.as_ref().map(|p| p.display().to_string()),
+        }
+    }
+}
+
+/// Serializable resolved configuration snapshot emitted by `--json` on `check` and `--dry-run`.
+#[derive(Debug, Clone, Serialize)]
+pub struct EffectiveConfigSummary {
+    pub source_path: Option<String>,
+    pub target_raw: String,
+    pub target_addr: SocketAddr,
+    pub bind_addr: SocketAddr,
+    pub is_ipv6: bool,
+    pub interval_us: f64,
+    pub pps: f64,
+    pub payload_bytes: usize,
+    pub payload_mode: PayloadMode,
+    pub wire_bytes: usize,
+    pub wire_kbps: f64,
+    pub spin_lead_us: f64,
+    pub spin_lead_auto: bool,
+    pub spin_lead_clamped: bool,
+    pub pure_spin: bool,
+    pub duration_secs: Option<f64>,
+    pub allow_infinite: bool,
+    pub dscp_label: String,
+    pub dscp_codepoint: u8,
+    pub dscp_tos_hex: String,
+    pub ttl: Option<u32>,
+    pub min_interval_us: f64,
+    pub max_wire_kbps: f64,
+    pub report_interval_secs: f64,
+    pub long_gap_multiplier: f64,
+    pub max_long_gap_pct: f64,
+    pub gap_log_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum ConfigError {
-    Io { path: PathBuf, message: String },
-    Parse { path: Option<PathBuf>, message: String },
+    Io {
+        path: PathBuf,
+        message: String,
+    },
+    Parse {
+        path: Option<PathBuf>,
+        message: String,
+    },
     Validation(String),
 }
 
@@ -413,10 +535,16 @@ impl fmt::Display for ConfigError {
             ConfigError::Io { path, message } => {
                 write!(f, "failed to read config {}: {}", path.display(), message)
             }
-            ConfigError::Parse { path: Some(p), message } => {
+            ConfigError::Parse {
+                path: Some(p),
+                message,
+            } => {
                 write!(f, "failed to parse {}: {}", p.display(), message)
             }
-            ConfigError::Parse { path: None, message } => {
+            ConfigError::Parse {
+                path: None,
+                message,
+            } => {
                 write!(f, "failed to parse config: {}", message)
             }
             ConfigError::Validation(msg) => write!(f, "config validation error: {}", msg),
@@ -491,7 +619,9 @@ pub fn discover_config_path(explicit: Option<&Path>) -> Result<Option<PathBuf>, 
 }
 
 /// Loads `RawConfig` from an optional discovered path (or returns built-in defaults if `None`).
-pub fn load_raw_config(explicit: Option<&Path>) -> Result<(RawConfig, Option<PathBuf>), ConfigError> {
+pub fn load_raw_config(
+    explicit: Option<&Path>,
+) -> Result<(RawConfig, Option<PathBuf>), ConfigError> {
     let path = discover_config_path(explicit)?;
     match path {
         Some(p) => {
@@ -532,11 +662,32 @@ pub fn resolve_and_validate(
     if let Some(payload_bytes) = overrides.payload_bytes {
         raw.pacing.payload_bytes = payload_bytes;
     }
+    if let Some(payload_mode) = overrides.payload_mode {
+        raw.pacing.payload_mode = payload_mode;
+    }
+    if let Some(ref spin_lead) = overrides.spin_lead {
+        raw.pacing.spin_lead = spin_lead.clone();
+    }
     if let Some(ref duration) = overrides.duration {
         raw.pacing.duration = duration.clone();
     }
+    if overrides.allow_infinite {
+        raw.pacing.allow_infinite = true;
+    }
     if let Some(ref dscp) = overrides.dscp {
         raw.network.dscp = RawDscp::Name(dscp.clone());
+    }
+    if let Some(ttl) = overrides.ttl {
+        raw.network.ttl = Some(ttl);
+    }
+    if let Some(ref report_interval) = overrides.report_interval {
+        raw.telemetry.report_interval = report_interval.clone();
+    }
+    if let Some(lgm) = overrides.long_gap_multiplier {
+        raw.telemetry.long_gap_multiplier = lgm;
+    }
+    if let Some(mlgp) = overrides.max_long_gap_pct {
+        raw.telemetry.max_long_gap_pct = mlgp;
     }
     if let Some(ref gap_log) = overrides.gap_log {
         raw.telemetry.gap_log_path = Some(gap_log.clone());
@@ -550,7 +701,10 @@ pub fn resolve_and_validate(
     })?;
 
     let target_addr = resolve_socket_addr(&target_raw).map_err(|e| {
-        ConfigError::Validation(format!("cannot resolve [target].address {:?}: {}", target_raw, e))
+        ConfigError::Validation(format!(
+            "cannot resolve [target].address {:?}: {}",
+            target_raw, e
+        ))
     })?;
 
     let bind_addr = match raw.target.bind {
@@ -574,9 +728,8 @@ pub fn resolve_and_validate(
     }
 
     // 3. Parse & validate safety + pacing intervals
-    let min_interval = parse_duration(&raw.safety.min_interval).map_err(|e| {
-        ConfigError::Validation(format!("invalid [safety].min_interval: {}", e))
-    })?;
+    let min_interval = parse_duration(&raw.safety.min_interval)
+        .map_err(|e| ConfigError::Validation(format!("invalid [safety].min_interval: {}", e)))?;
     if min_interval < HARD_MIN_INTERVAL {
         return Err(ConfigError::Validation(format!(
             "[safety].min_interval ({}) must be >= {}",
@@ -630,8 +783,8 @@ pub fn resolve_and_validate(
     }
 
     // 6. Validate spin_lead
-    let spin_lead_spec = SpinLeadSpec::parse_str(&raw.pacing.spin_lead)
-        .map_err(ConfigError::Validation)?;
+    let spin_lead_spec =
+        SpinLeadSpec::parse_str(&raw.pacing.spin_lead).map_err(ConfigError::Validation)?;
     if let SpinLeadSpec::Explicit(explicit_lead) = spin_lead_spec
         && explicit_lead > interval
     {
@@ -641,7 +794,8 @@ pub fn resolve_and_validate(
             format_duration(interval)
         )));
     }
-    let spin_lead = spin_lead_spec.resolved();
+    let (spin_lead, spin_lead_clamped) = spin_lead_spec.resolved(interval);
+    let pure_spin = spin_lead >= interval;
 
     // 7. Validate duration & allow_infinite
     let duration_trimmed = raw.pacing.duration.trim();
@@ -708,6 +862,8 @@ pub fn resolve_and_validate(
         payload_mode: raw.pacing.payload_mode,
         spin_lead_spec,
         spin_lead,
+        spin_lead_clamped,
+        pure_spin,
         duration,
         allow_infinite: raw.pacing.allow_infinite,
         dscp,
@@ -953,5 +1109,54 @@ dscp = 46
         let cfg = resolve_and_validate(raw, None, &ConfigOverrides::default()).unwrap();
         assert_eq!(cfg.dscp.codepoint(), 46);
         assert_eq!(cfg.dscp.tos_byte(), 46 << 2);
+    }
+
+    #[test]
+    fn auto_spin_lead_clamps_to_half_interval() {
+        let raw = parse_raw_toml(valid_toml(), None).unwrap();
+        let cfg = resolve_and_validate(
+            raw,
+            None,
+            &ConfigOverrides {
+                interval: Some("1667us".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cfg.spin_lead <= cfg.interval / 2);
+        assert!(!cfg.pure_spin);
+        if auto_spin_lead() > cfg.interval / 2 {
+            assert!(cfg.spin_lead_clamped);
+            assert_eq!(cfg.spin_lead, cfg.interval / 2);
+        }
+    }
+
+    #[test]
+    fn extended_cli_overrides_apply_cleanly() {
+        let raw = parse_raw_toml(valid_toml(), None).unwrap();
+        let overrides = ConfigOverrides {
+            bind: Some("127.0.0.1:0".to_string()),
+            payload_mode: Some(PayloadMode::Zero),
+            payload_bytes: Some(12),
+            spin_lead: Some("500us".to_string()),
+            ttl: Some(64),
+            duration: Some("none".to_string()),
+            allow_infinite: true,
+            report_interval: Some("0s".to_string()),
+            long_gap_multiplier: Some(1.5),
+            max_long_gap_pct: Some(0.5),
+            ..Default::default()
+        };
+        let cfg = resolve_and_validate(raw, None, &overrides).unwrap();
+        assert_eq!(cfg.bind_addr, "127.0.0.1:0".parse::<SocketAddr>().unwrap());
+        assert_eq!(cfg.payload_mode, PayloadMode::Zero);
+        assert_eq!(cfg.payload_bytes, 12);
+        assert_eq!(cfg.spin_lead, Duration::from_micros(500));
+        assert_eq!(cfg.ttl, Some(64));
+        assert_eq!(cfg.duration, None);
+        assert!(cfg.allow_infinite);
+        assert_eq!(cfg.report_interval, Duration::ZERO);
+        assert!((cfg.long_gap_multiplier - 1.5).abs() < 1e-9);
+        assert!((cfg.max_long_gap_pct - 0.5).abs() < 1e-9);
     }
 }

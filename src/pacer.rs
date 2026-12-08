@@ -12,9 +12,86 @@ use serde::Serialize;
 
 use crate::config::{EffectiveConfig, MAX_PAYLOAD_BYTES, PayloadMode};
 use crate::net::create_tx_socket;
+use crate::time::{format_utc_rfc3339, unix_now_ns};
 use crate::wire::encode_stamped;
 
 pub const SPARKLINE_LEN: usize = 128;
+
+const HIST_LEN: usize = 770;
+
+/// Fixed-size, zero-heap-allocation microsecond gap histogram for TX tail stats.
+///
+/// Bucket layout:
+/// - `0..500`:   `0..5,000 us` (`10 us` step — exact 10 us resolution for 500us..5ms intervals)
+/// - `500..650`: `5,000..20,000 us` (`100 us` step)
+/// - `650..730`: `20,000..100,000 us` (`1,000 us` = `1 ms` step)
+/// - `730..769`: `100,000..4,000,000 us` (`100,000 us` = `100 ms` step)
+/// - `769`:      `>= 4,000,000 us` (`>= 4 s`) overflow
+#[derive(Debug, Clone)]
+pub struct GapHistogram {
+    buckets: [u64; HIST_LEN],
+    total: u64,
+}
+
+impl Default for GapHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: [0u64; HIST_LEN],
+            total: 0,
+        }
+    }
+}
+
+impl GapHistogram {
+    #[inline]
+    pub fn record_ns(&mut self, gap_ns: u64) {
+        let us = gap_ns / 1_000;
+        let idx = if us < 5_000 {
+            (us / 10) as usize
+        } else if us < 20_000 {
+            500 + ((us - 5_000) / 100) as usize
+        } else if us < 100_000 {
+            650 + ((us - 20_000) / 1_000) as usize
+        } else if us < 4_000_000 {
+            730 + ((us - 100_000) / 100_000) as usize
+        } else {
+            HIST_LEN - 1
+        };
+        self.buckets[idx] += 1;
+        self.total += 1;
+    }
+
+    /// Returns the upper bound (in microseconds) of the bucket containing percentile `p` (`0.0..=1.0`).
+    pub fn percentile_us(&self, p: f64, exact_max_us: f64) -> f64 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        let target = ((self.total as f64) * p.clamp(0.0, 1.0)).ceil().max(1.0) as u64;
+        let mut seen = 0u64;
+        for (i, &count) in self.buckets.iter().enumerate() {
+            seen += count;
+            if seen >= target {
+                let upper = Self::bucket_upper_us(i);
+                return upper.min(exact_max_us);
+            }
+        }
+        exact_max_us
+    }
+
+    fn bucket_upper_us(idx: usize) -> f64 {
+        if idx < 500 {
+            ((idx + 1) * 10) as f64
+        } else if idx < 650 {
+            (5_000 + (idx - 500 + 1) * 100) as f64
+        } else if idx < 730 {
+            (20_000 + (idx - 650 + 1) * 1_000) as f64
+        } else if idx < HIST_LEN - 1 {
+            (100_000 + (idx - 730 + 1) * 100_000) as f64
+        } else {
+            f64::INFINITY
+        }
+    }
+}
 
 /// Lock-free atomic ring buffer storing recent inter-packet gaps (in microseconds)
 /// for live TUI sparklines with zero allocations or locks in the TX/RX hot loop.
@@ -134,28 +211,48 @@ impl LiveStats {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+/// Zero-allocation message passed from the TX hot loop to the background gap logger.
+#[derive(Debug, Clone, Copy)]
+struct GapRecordRaw {
+    seq: u64,
+    t_ns: u64,
+    unix_ns: u64,
+    gap_us: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct GapRecord {
     pub seq: u64,
     pub t_ns: u64,
+    pub unix_ns: u64,
+    pub utc: String,
     pub gap_us: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RunSummary {
+    pub started_at_utc: String,
+    pub started_at_unix_ns: u64,
+    pub ended_at_utc: String,
+    pub ended_at_unix_ns: u64,
     pub target: SocketAddr,
     pub interval_us: f64,
     pub payload_bytes: usize,
+    pub payload_mode: PayloadMode,
     pub wire_bytes: usize,
     pub dscp_hex: String,
     pub applied_tos_hex: String,
     pub spin_lead_us: f64,
+    pub long_gap_threshold_us: f64,
     pub packets_sent: u64,
     pub bytes_sent: u64,
     pub write_errors: u64,
     pub slipped_slots: u64,
     pub long_gaps: u64,
     pub long_gap_pct: f64,
+    pub tx_gap_p50_us: f64,
+    pub tx_gap_p99_us: f64,
+    pub tx_gap_p999_us: f64,
     pub max_gap_us: f64,
     pub elapsed_secs: f64,
     pub actual_pps: f64,
@@ -167,13 +264,17 @@ pub struct RunSummary {
 impl RunSummary {
     pub fn format_human(&self) -> String {
         format!(
-            "run summary: sent={} pkts ({} B), errors={}, slipped={}, long_gaps={} ({:.3}%), max_gap={:.1}us, elapsed={:.3}s, rate={:.1} pps ({:.1} kbps), tos={}",
+            "run summary: started={} sent={} pkts ({} B), errors={}, slipped={}, long_gaps={} ({:.3}%), p50={:.0}us, p99={:.0}us, p999={:.0}us, max_gap={:.1}us, elapsed={:.3}s, rate={:.1} pps ({:.1} kbps), tos={}",
+            self.started_at_utc,
             self.packets_sent,
             self.bytes_sent,
             self.write_errors,
             self.slipped_slots,
             self.long_gaps,
             self.long_gap_pct,
+            self.tx_gap_p50_us,
+            self.tx_gap_p99_us,
+            self.tx_gap_p999_us,
             self.max_gap_us,
             self.elapsed_secs,
             self.actual_pps,
@@ -189,14 +290,14 @@ struct GapLogSummaryLine<'a> {
 }
 
 struct GapLoggerHandle {
-    tx: mpsc::Sender<GapRecord>,
+    tx: mpsc::Sender<GapRecordRaw>,
     summary_tx: mpsc::SyncSender<RunSummary>,
     join: thread::JoinHandle<io::Result<u64>>,
 }
 
 fn spawn_gap_logger(path: PathBuf) -> io::Result<GapLoggerHandle> {
     let file = File::create(&path)?;
-    let (tx, rx) = mpsc::channel::<GapRecord>();
+    let (tx, rx) = mpsc::channel::<GapRecordRaw>();
     let (summary_tx, summary_rx) = mpsc::sync_channel::<RunSummary>(1);
 
     let join = thread::Builder::new()
@@ -204,7 +305,14 @@ fn spawn_gap_logger(path: PathBuf) -> io::Result<GapLoggerHandle> {
         .spawn(move || -> io::Result<u64> {
             let mut writer = BufWriter::new(file);
             let mut count: u64 = 0;
-            while let Ok(rec) = rx.recv() {
+            while let Ok(raw) = rx.recv() {
+                let rec = GapRecord {
+                    seq: raw.seq,
+                    t_ns: raw.t_ns,
+                    unix_ns: raw.unix_ns,
+                    utc: format_utc_rfc3339(raw.unix_ns),
+                    gap_us: raw.gap_us,
+                };
                 serde_json::to_writer(&mut writer, &rec)
                     .map_err(|e| io::Error::other(e.to_string()))?;
                 writer.write_all(b"\n")?;
@@ -304,6 +412,8 @@ pub fn run_pacer_with_stats(
     let payload_mode = cfg.payload_mode;
     let long_gap_threshold_ns = (interval.as_nanos() as f64) * cfg.long_gap_multiplier;
 
+    let started_at_unix_ns = unix_now_ns();
+    let started_at_utc = format_utc_rfc3339(started_at_unix_ns);
     let start = Instant::now();
     let stop_at = cfg.duration.map(|d| start + d);
     let mut schedule = PacerSchedule::new(start, interval);
@@ -315,6 +425,8 @@ pub fn run_pacer_with_stats(
     let mut local_errors: u64 = 0;
     let mut local_long_gaps: u64 = 0;
     let mut local_max_gap_ns: u64 = 0;
+    let mut gap_hist = GapHistogram::default();
+    let mut gap_send_failed = false;
 
     'send_loop: loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -380,6 +492,7 @@ pub fn run_pacer_with_stats(
 
                 if let Some(prev) = prev_tx_ns {
                     let gap_ns = tx_ns.saturating_sub(prev);
+                    gap_hist.record_ns(gap_ns);
                     stats.last_gap_ns.store(gap_ns, Ordering::Relaxed);
                     stats.recent_gaps_us.push(gap_ns / 1000);
                     if gap_ns > local_max_gap_ns {
@@ -389,12 +502,17 @@ pub fn run_pacer_with_stats(
                     if (gap_ns as f64) > long_gap_threshold_ns {
                         local_long_gaps += 1;
                         stats.long_gaps.store(local_long_gaps, Ordering::Relaxed);
-                        if let Some(ref gtx) = gap_tx {
-                            let _ = gtx.send(GapRecord {
-                                seq,
-                                t_ns: tx_ns,
-                                gap_us: gap_ns as f64 / 1000.0,
-                            });
+                        if let Some(ref gtx) = gap_tx
+                            && gtx
+                                .send(GapRecordRaw {
+                                    seq,
+                                    t_ns: tx_ns,
+                                    unix_ns: started_at_unix_ns.saturating_add(tx_ns),
+                                    gap_us: gap_ns as f64 / 1000.0,
+                                })
+                                .is_err()
+                        {
+                            gap_send_failed = true;
                         }
                     }
                 }
@@ -421,7 +539,11 @@ pub fn run_pacer_with_stats(
         let _ = h.join();
     }
 
-    let elapsed_secs = start.elapsed().as_secs_f64().max(1e-9);
+    let elapsed = start.elapsed();
+    let elapsed_secs = elapsed.as_secs_f64().max(1e-9);
+    let ended_at_unix_ns =
+        started_at_unix_ns.saturating_add(elapsed.as_nanos().min(u64::MAX as u128) as u64);
+    let ended_at_utc = format_utc_rfc3339(ended_at_unix_ns);
     let total_gaps = local_sent.saturating_sub(1);
     let long_gap_pct = if total_gaps == 0 {
         0.0
@@ -431,23 +553,36 @@ pub fn run_pacer_with_stats(
     let actual_pps = local_sent as f64 / elapsed_secs;
     let actual_wire_kbps =
         (local_sent as f64 * cfg.wire_bytes as f64 * 8.0) / (elapsed_secs * 1000.0);
+    let max_gap_us = local_max_gap_ns as f64 / 1000.0;
+    let tx_gap_p50_us = gap_hist.percentile_us(0.50, max_gap_us);
+    let tx_gap_p99_us = gap_hist.percentile_us(0.99, max_gap_us);
+    let tx_gap_p999_us = gap_hist.percentile_us(0.999, max_gap_us);
     let strict_passed = long_gap_pct <= cfg.max_long_gap_pct && local_errors == 0;
 
     let mut summary = RunSummary {
+        started_at_utc,
+        started_at_unix_ns,
+        ended_at_utc,
+        ended_at_unix_ns,
         target,
         interval_us: interval.as_nanos() as f64 / 1000.0,
         payload_bytes: cfg.payload_bytes,
+        payload_mode,
         wire_bytes: cfg.wire_bytes,
         dscp_hex: cfg.dscp.tos_hex(),
         applied_tos_hex: format!("0x{:02x}", applied_tos),
         spin_lead_us: spin_lead.as_nanos() as f64 / 1000.0,
+        long_gap_threshold_us: long_gap_threshold_ns / 1000.0,
         packets_sent: local_sent,
         bytes_sent: local_bytes,
         write_errors: local_errors,
         slipped_slots: schedule.slipped_slots(),
         long_gaps: local_long_gaps,
         long_gap_pct,
-        max_gap_us: local_max_gap_ns as f64 / 1000.0,
+        tx_gap_p50_us,
+        tx_gap_p99_us,
+        tx_gap_p999_us,
+        max_gap_us,
         elapsed_secs,
         actual_pps,
         actual_wire_kbps,
@@ -460,11 +595,12 @@ pub fn run_pacer_with_stats(
         let logged_entries = join
             .join()
             .map_err(|_| io::Error::other("gap logger thread panicked"))??;
-        assert_eq!(
-            logged_entries, summary.long_gaps,
-            "gap log entry count ({}) must equal summary.long_gaps ({})",
-            logged_entries, summary.long_gaps
-        );
+        if gap_send_failed || logged_entries != summary.long_gaps {
+            return Err(io::Error::other(format!(
+                "gap log count mismatch: logged {} entries but summary recorded {} long gaps",
+                logged_entries, summary.long_gaps
+            )));
+        }
         summary.gap_log_entries = Some(logged_entries);
     }
 
@@ -524,5 +660,20 @@ mod tests {
         assert_eq!(sched.advance(next_tick), AdvanceOutcome::Normal);
         assert_eq!(sched.next_deadline(), stalled_now + interval * 2);
         assert_eq!(sched.slipped_slots(), 1);
+    }
+
+    #[test]
+    fn gap_histogram_tracks_p50_p99_p999_without_allocs() {
+        let mut h = GapHistogram::default();
+        for _ in 0..990 {
+            h.record_ns(2_500_000); // 2500 us
+        }
+        for _ in 0..9 {
+            h.record_ns(6_000_000); // 6000 us
+        }
+        h.record_ns(42_000_000); // 42000 us
+        assert!((2500.0..=2510.0).contains(&h.percentile_us(0.50, 42_000.0)));
+        assert!((2500.0..=6100.0).contains(&h.percentile_us(0.99, 42_000.0)));
+        assert!((41_000.0..=42_000.0).contains(&h.percentile_us(0.9999, 42_000.0)));
     }
 }
