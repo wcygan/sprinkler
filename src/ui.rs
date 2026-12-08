@@ -261,18 +261,27 @@ pub fn format_run_summary_pretty(s: &RunSummary, max_long_gap_pct: f64) -> Strin
         row(
             "pacing",
             format!(
-                "long_gaps={}  slipped={}",
+                "long_gaps={}  slipped={}  max_wake_overshoot={:.1}us",
                 p.pct_color(s.long_gap_pct, max_long_gap_pct, &lg_text),
-                s.slipped_slots
+                s.slipped_slots,
+                s.max_wake_overshoot_us
             ),
         ),
         row(
             "socket",
             format!(
-                "write_errors={}  tos={}  spin_lead={:.0}us",
+                "write_errors={}  tos={}  spin_lead={:.0}us  qos={}  tx_cpu={}",
                 p.zero_or_red(s.write_errors, &err_text),
                 p.cyan(&s.applied_tos_hex),
-                s.spin_lead_us
+                s.spin_lead_us,
+                if s.qos_elevated {
+                    "interactive"
+                } else {
+                    "default"
+                },
+                s.tx_cpu_pct
+                    .map(|c| format!("{c:.1}%"))
+                    .unwrap_or_else(|| "n/a".to_string()),
             ),
         ),
     ];

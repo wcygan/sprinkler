@@ -233,6 +233,9 @@ gap_log_path = "{gap_log}"
         first["utc"]
     );
     assert!(first.get("gap_us").is_some());
+    assert!(first.get("wake_overshoot_us").is_some());
+    assert!(first.get("send_us").is_some());
+    assert!(summary.tx_cpu_pct.is_some());
 
     let last: serde_json::Value =
         serde_json::from_str(lines.last().unwrap()).expect("parse summary line");

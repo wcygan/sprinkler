@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::config::{EffectiveConfig, MAX_PAYLOAD_BYTES, PayloadMode};
 use crate::net::create_tx_socket;
-use crate::qos::elevate_thread_qos;
+use crate::qos::{compute_cpu_pct, elevate_thread_qos, thread_cpu_time_ns};
 use crate::time::{format_utc_rfc3339, unix_now_ns};
 use crate::wire::encode_stamped;
 
@@ -219,6 +219,8 @@ struct GapRecordRaw {
     t_ns: u64,
     unix_ns: u64,
     gap_us: f64,
+    wake_overshoot_us: f64,
+    send_us: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -228,6 +230,8 @@ pub struct GapRecord {
     pub unix_ns: u64,
     pub utc: String,
     pub gap_us: f64,
+    pub wake_overshoot_us: f64,
+    pub send_us: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -244,6 +248,8 @@ pub struct RunSummary {
     pub dscp_hex: String,
     pub applied_tos_hex: String,
     pub spin_lead_us: f64,
+    pub qos_elevated: bool,
+    pub tx_cpu_pct: Option<f64>,
     pub long_gap_threshold_us: f64,
     pub packets_sent: u64,
     pub bytes_sent: u64,
@@ -255,6 +261,7 @@ pub struct RunSummary {
     pub tx_gap_p99_us: f64,
     pub tx_gap_p999_us: f64,
     pub max_gap_us: f64,
+    pub max_wake_overshoot_us: f64,
     pub elapsed_secs: f64,
     pub actual_pps: f64,
     pub actual_wire_kbps: f64,
@@ -313,6 +320,8 @@ fn spawn_gap_logger(path: PathBuf) -> io::Result<GapLoggerHandle> {
                     unix_ns: raw.unix_ns,
                     utc: format_utc_rfc3339(raw.unix_ns),
                     gap_us: raw.gap_us,
+                    wake_overshoot_us: raw.wake_overshoot_us,
+                    send_us: raw.send_us,
                 };
                 serde_json::to_writer(&mut writer, &rec)
                     .map_err(|e| io::Error::other(e.to_string()))?;
@@ -344,7 +353,7 @@ pub fn run_pacer_with_stats(
     stats: Arc<LiveStats>,
     enable_progress: bool,
 ) -> io::Result<RunSummary> {
-    let _ = elevate_thread_qos();
+    let qos_elevated = elevate_thread_qos();
     let (socket, applied_tos) = create_tx_socket(cfg.bind_addr, cfg.dscp, cfg.ttl)?;
 
     let gap_logger = match &cfg.gap_log_path {
@@ -416,6 +425,7 @@ pub fn run_pacer_with_stats(
 
     let started_at_unix_ns = unix_now_ns();
     let started_at_utc = format_utc_rfc3339(started_at_unix_ns);
+    let cpu_start_ns = thread_cpu_time_ns();
     let start = Instant::now();
     let stop_at = cfg.duration.map(|d| start + d);
     let mut schedule = PacerSchedule::new(start, interval);
@@ -427,6 +437,7 @@ pub fn run_pacer_with_stats(
     let mut local_errors: u64 = 0;
     let mut local_long_gaps: u64 = 0;
     let mut local_max_gap_ns: u64 = 0;
+    let mut local_max_wake_overshoot_ns: u64 = 0;
     let mut gap_hist = GapHistogram::default();
     let mut gap_send_failed = false;
 
@@ -480,12 +491,27 @@ pub fn run_pacer_with_stats(
             break;
         }
 
+        let wake_overshoot_ns = send_now
+            .saturating_duration_since(target_time)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        if wake_overshoot_ns > local_max_wake_overshoot_ns {
+            local_max_wake_overshoot_ns = wake_overshoot_ns;
+        }
+
         let tx_ns = send_now.duration_since(start).as_nanos() as u64;
         if payload_mode == PayloadMode::Stamped {
             encode_stamped(payload, seq, tx_ns);
         }
 
-        match socket.send_to(payload, target) {
+        let send_res = socket.send_to(payload, target);
+        let after_send = Instant::now();
+        let send_ns = after_send
+            .saturating_duration_since(send_now)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+
+        match send_res {
             Ok(n) => {
                 local_sent += 1;
                 local_bytes += n as u64;
@@ -511,6 +537,8 @@ pub fn run_pacer_with_stats(
                                     t_ns: tx_ns,
                                     unix_ns: started_at_unix_ns.saturating_add(tx_ns),
                                     gap_us: gap_ns as f64 / 1000.0,
+                                    wake_overshoot_us: wake_overshoot_ns as f64 / 1000.0,
+                                    send_us: send_ns as f64 / 1000.0,
                                 })
                                 .is_err()
                         {
@@ -527,7 +555,6 @@ pub fn run_pacer_with_stats(
             }
         }
 
-        let after_send = Instant::now();
         if schedule.advance(after_send) == AdvanceOutcome::Slipped {
             stats
                 .slipped_slots
@@ -541,8 +568,10 @@ pub fn run_pacer_with_stats(
         let _ = h.join();
     }
 
+    let cpu_end_ns = thread_cpu_time_ns();
     let elapsed = start.elapsed();
     let elapsed_secs = elapsed.as_secs_f64().max(1e-9);
+    let tx_cpu_pct = compute_cpu_pct(cpu_start_ns, cpu_end_ns, elapsed_secs);
     let ended_at_unix_ns =
         started_at_unix_ns.saturating_add(elapsed.as_nanos().min(u64::MAX as u128) as u64);
     let ended_at_utc = format_utc_rfc3339(ended_at_unix_ns);
@@ -556,6 +585,7 @@ pub fn run_pacer_with_stats(
     let actual_wire_kbps =
         (local_sent as f64 * cfg.wire_bytes as f64 * 8.0) / (elapsed_secs * 1000.0);
     let max_gap_us = local_max_gap_ns as f64 / 1000.0;
+    let max_wake_overshoot_us = local_max_wake_overshoot_ns as f64 / 1000.0;
     let tx_gap_p50_us = gap_hist.percentile_us(0.50, max_gap_us);
     let tx_gap_p99_us = gap_hist.percentile_us(0.99, max_gap_us);
     let tx_gap_p999_us = gap_hist.percentile_us(0.999, max_gap_us);
@@ -574,6 +604,8 @@ pub fn run_pacer_with_stats(
         dscp_hex: cfg.dscp.tos_hex(),
         applied_tos_hex: format!("0x{:02x}", applied_tos),
         spin_lead_us: spin_lead.as_nanos() as f64 / 1000.0,
+        qos_elevated,
+        tx_cpu_pct,
         long_gap_threshold_us: long_gap_threshold_ns / 1000.0,
         packets_sent: local_sent,
         bytes_sent: local_bytes,
@@ -585,6 +617,7 @@ pub fn run_pacer_with_stats(
         tx_gap_p99_us,
         tx_gap_p999_us,
         max_gap_us,
+        max_wake_overshoot_us,
         elapsed_secs,
         actual_pps,
         actual_wire_kbps,

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::pacer::{GapHistogram, GapRing};
-use crate::qos::elevate_thread_qos;
+use crate::qos::{compute_cpu_pct, elevate_thread_qos, thread_cpu_time_ns};
 use crate::time::{format_utc_rfc3339, unix_now_ns};
 use crate::wire::decode_stamped;
 
@@ -143,6 +143,8 @@ pub struct SinkSummary {
     pub ended_at_utc: String,
     pub ended_at_unix_ns: u64,
     pub bind: SocketAddr,
+    pub qos_elevated: bool,
+    pub rx_cpu_pct: Option<f64>,
     pub received: u64,
     pub missing: u64,
     pub out_of_order: u64,
@@ -341,7 +343,7 @@ pub fn run_sink_on_socket_with_stats(
     shutdown: Arc<AtomicBool>,
     stats: Arc<LiveSinkStats>,
 ) -> io::Result<SinkSummary> {
-    let _ = elevate_thread_qos();
+    let qos_elevated = elevate_thread_qos();
     let local_addr = socket.local_addr()?;
     let event_logger = match &opts.event_log_path {
         Some(path) => Some(spawn_event_logger(path.clone())?),
@@ -390,6 +392,7 @@ pub fn run_sink_on_socket_with_stats(
 
     let started_at_unix_ns = unix_now_ns();
     let started_at_utc = format_utc_rfc3339(started_at_unix_ns);
+    let cpu_start_ns = thread_cpu_time_ns();
     let start = Instant::now();
     let deadline = opts.duration.map(|d| start + d);
 
@@ -625,7 +628,10 @@ pub fn run_sink_on_socket_with_stats(
 
     drop(event_tx);
 
-    let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let cpu_end_ns = thread_cpu_time_ns();
+    let elapsed = start.elapsed();
+    let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+    let rx_cpu_pct = compute_cpu_pct(cpu_start_ns, cpu_end_ns, elapsed.as_secs_f64().max(1e-9));
     let ended_at_unix_ns = started_at_unix_ns.saturating_add(elapsed_ns);
     let ended_at_utc = format_utc_rfc3339(ended_at_unix_ns);
 
@@ -687,6 +693,8 @@ pub fn run_sink_on_socket_with_stats(
         ended_at_utc,
         ended_at_unix_ns,
         bind: local_addr,
+        qos_elevated,
+        rx_cpu_pct,
         received,
         missing,
         out_of_order,
