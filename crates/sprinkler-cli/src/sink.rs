@@ -9,8 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sprinkler_core::rx_classify::{
+    RxAttribution, RxDropTracker, classify_rx_event, rx_queue_delay_ns,
+};
 use sprinkler_core::sink::{BurstRecordCore, BurstTrackerCore, SeqOutcome, SinkSeqState};
 
+use crate::net::{KernelTsSource, configure_sink_rx_metadata, recv_with_metadata};
 use crate::pacer::{GapHistogram, GapRing};
 use crate::qos::{compute_cpu_pct, elevate_thread_qos, thread_cpu_time_ns};
 use crate::time::{format_utc_rfc3339, unix_now_ns};
@@ -27,6 +31,8 @@ pub struct LiveSinkStats {
     pub rx_long_gaps: AtomicU64,
     pub max_rx_gap_ns: AtomicU64,
     pub last_rx_gap_ns: AtomicU64,
+    pub rx_socket_drops: AtomicU64,
+    pub max_rx_queue_delay_ns: AtomicU64,
     pub recent_rx_gaps_us: GapRing,
 }
 
@@ -38,6 +44,22 @@ impl LiveSinkStats {
             match self.max_rx_gap_ns.compare_exchange_weak(
                 current,
                 gap_ns,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn update_max_rx_queue_delay(&self, delay_ns: u64) {
+        let mut current = self.max_rx_queue_delay_ns.load(Ordering::Relaxed);
+        while delay_ns > current {
+            match self.max_rx_queue_delay_ns.compare_exchange_weak(
+                current,
+                delay_ns,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
@@ -89,12 +111,66 @@ pub enum SinkEventKind {
     RxBurst,
 }
 
+/// JSON-serializable mirror of `sprinkler_core::rx_classify::RxAttribution`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RxAttributionJson {
+    OnTime,
+    WireBurst,
+    VmReadDelay,
+    RxSocketDrop,
+    WireLoss,
+}
+
+impl From<RxAttribution> for RxAttributionJson {
+    #[inline]
+    fn from(a: RxAttribution) -> Self {
+        match a {
+            RxAttribution::OnTime => RxAttributionJson::OnTime,
+            RxAttribution::WireBurst => RxAttributionJson::WireBurst,
+            RxAttribution::VmReadDelay => RxAttributionJson::VmReadDelay,
+            RxAttribution::RxSocketDrop => RxAttributionJson::RxSocketDrop,
+            RxAttribution::WireLoss => RxAttributionJson::WireLoss,
+        }
+    }
+}
+
+/// Per-category packet attribution totals in `SinkSummary`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct AttributionCounts {
+    pub on_time: u64,
+    pub wire_burst: u64,
+    pub vm_read_delay: u64,
+    pub rx_socket_drop: u64,
+    pub wire_loss: u64,
+}
+
+impl AttributionCounts {
+    #[inline]
+    pub fn record(&mut self, attr: RxAttribution) {
+        match attr {
+            RxAttribution::OnTime => self.on_time = self.on_time.saturating_add(1),
+            RxAttribution::WireBurst => self.wire_burst = self.wire_burst.saturating_add(1),
+            RxAttribution::VmReadDelay => self.vm_read_delay = self.vm_read_delay.saturating_add(1),
+            RxAttribution::RxSocketDrop => {
+                self.rx_socket_drop = self.rx_socket_drop.saturating_add(1)
+            }
+            RxAttribution::WireLoss => self.wire_loss = self.wire_loss.saturating_add(1),
+        }
+    }
+}
+
 /// Zero-allocation event passed from the RX hot loop to the background event logger.
 #[derive(Debug, Clone, Copy)]
 struct SinkEventRaw {
     kind: SinkEventKind,
     t_ns: u64,
     unix_ns: u64,
+    kernel_rx_unix_ns: Option<u64>,
+    userspace_rx_unix_ns: u64,
+    rx_queue_delay_us: Option<f64>,
+    rx_socket_drops: u64,
+    attribution: RxAttributionJson,
     seq: Option<u64>,
     tx_ns: Option<u64>,
     from_seq: Option<u64>,
@@ -102,6 +178,7 @@ struct SinkEventRaw {
     missing_count: Option<u64>,
     recovered_missing: Option<bool>,
     rx_gap_us: Option<f64>,
+    kernel_rx_gap_us: Option<f64>,
     tx_gap_us: Option<f64>,
     burst_count: Option<u64>,
     burst_span_us: Option<f64>,
@@ -116,6 +193,13 @@ pub struct SinkEventRecord {
     pub unix_ns: u64,
     pub utc: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_rx_unix_ns: Option<u64>,
+    pub userspace_rx_unix_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_queue_delay_us: Option<f64>,
+    pub rx_socket_drops: u64,
+    pub attribution: RxAttributionJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_ns: Option<u64>,
@@ -129,6 +213,8 @@ pub struct SinkEventRecord {
     pub recovered_missing: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rx_gap_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_rx_gap_us: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_gap_us: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,6 +232,8 @@ pub struct SinkSummary {
     pub ended_at_utc: String,
     pub ended_at_unix_ns: u64,
     pub bind: SocketAddr,
+    pub kernel_ts_source: KernelTsSource,
+    pub kernel_ts_packets: u64,
     pub qos_elevated: bool,
     pub rx_cpu_pct: Option<f64>,
     pub received: u64,
@@ -161,6 +249,12 @@ pub struct SinkSummary {
     pub rx_gap_p99_us: f64,
     pub rx_gap_p999_us: f64,
     pub rx_gap_max_us: f64,
+    pub rx_queue_delay_p50_us: f64,
+    pub rx_queue_delay_p99_us: f64,
+    pub rx_queue_delay_p999_us: f64,
+    pub rx_queue_delay_max_us: f64,
+    pub rx_socket_drops: u64,
+    pub attribution: AttributionCounts,
     pub rx_long_gaps: u64,
     pub rx_long_gap_pct: f64,
     pub loss_pct: f64,
@@ -176,7 +270,9 @@ impl SinkSummary {
         let mut out = format!(
             "sink [{status}] bind={bind} started={started}: received={recv}, missing={miss} ({loss:.3}%), out_of_order={ooo}, size_mismatches={sm}, invalid_magic={im}\n\
              tx_gap_us: p50={tx50:.1}, p99={tx99:.1}, p999={tx999:.1}, max={txmax:.1}\n\
-             rx_gap_us: p50={rx50:.1}, p99={rx99:.1}, p999={rx999:.1}, max={rxmax:.1}, rx_long_gaps={rxl} ({rxlp:.3}%)",
+             rx_gap_us: p50={rx50:.1}, p99={rx99:.1}, p999={rx999:.1}, max={rxmax:.1}, rx_long_gaps={rxl} ({rxlp:.3}%)\n\
+             rx_queue_delay_us ({kts}, {ktp}/{recv} pkts): p50={qd50:.1}, p99={qd99:.1}, p999={qd999:.1}, max={qdmax:.1}, rx_socket_drops={drops}\n\
+             attribution: on_time={ot}, wire_burst={wb}, vm_read_delay={vd}, rx_socket_drop={sd}, wire_loss={wl}",
             bind = self.bind,
             started = self.started_at_utc,
             recv = self.received,
@@ -195,6 +291,18 @@ impl SinkSummary {
             rxmax = self.rx_gap_max_us,
             rxl = self.rx_long_gaps,
             rxlp = self.rx_long_gap_pct,
+            kts = self.kernel_ts_source.as_str(),
+            ktp = self.kernel_ts_packets,
+            qd50 = self.rx_queue_delay_p50_us,
+            qd99 = self.rx_queue_delay_p99_us,
+            qd999 = self.rx_queue_delay_p999_us,
+            qdmax = self.rx_queue_delay_max_us,
+            drops = self.rx_socket_drops,
+            ot = self.attribution.on_time,
+            wb = self.attribution.wire_burst,
+            vd = self.attribution.vm_read_delay,
+            sd = self.attribution.rx_socket_drop,
+            wl = self.attribution.wire_loss,
         );
         if let Some(entries) = self.event_log_entries {
             out.push_str(&format!("\nevent_log: {} entries flushed", entries));
@@ -239,6 +347,11 @@ fn spawn_event_logger(path: PathBuf) -> io::Result<EventLoggerHandle> {
                             t_ns: raw.t_ns,
                             unix_ns: raw.unix_ns,
                             utc: format_utc_rfc3339(raw.unix_ns),
+                            kernel_rx_unix_ns: raw.kernel_rx_unix_ns,
+                            userspace_rx_unix_ns: raw.userspace_rx_unix_ns,
+                            rx_queue_delay_us: raw.rx_queue_delay_us,
+                            rx_socket_drops: raw.rx_socket_drops,
+                            attribution: raw.attribution,
                             seq: raw.seq,
                             tx_ns: raw.tx_ns,
                             from_seq: raw.from_seq,
@@ -246,6 +359,7 @@ fn spawn_event_logger(path: PathBuf) -> io::Result<EventLoggerHandle> {
                             missing_count: raw.missing_count,
                             recovered_missing: raw.recovered_missing,
                             rx_gap_us: raw.rx_gap_us,
+                            kernel_rx_gap_us: raw.kernel_rx_gap_us,
                             tx_gap_us: raw.tx_gap_us,
                             burst_count: raw.burst_count,
                             burst_span_us: raw.burst_span_us,
@@ -288,16 +402,31 @@ fn spawn_event_logger(path: PathBuf) -> io::Result<EventLoggerHandle> {
 }
 
 /// Binds a synchronous `std::net::UdpSocket` for `sink` with a short read timeout
-/// so shutdown signals and finite durations terminate promptly.
+/// so shutdown signals and finite durations terminate promptly, and enables kernel
+/// RX timestamps (plus `SO_RXQ_OVFL` on Linux).
 pub fn bind_sink_socket(bind: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)> {
     let socket = UdpSocket::bind(bind)?;
     socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+    let _ = configure_sink_rx_metadata(&socket);
     let local = socket.local_addr()?;
     Ok((socket, local))
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct BurstMeta {
+    first_kernel_rx_ns: Option<u64>,
+    first_userspace_rx_ns: u64,
+    has_kernel_ts: bool,
+    max_queue_delay_ns: u64,
+    min_kernel_gap_ns: Option<u64>,
+    socket_drops: u64,
+}
+
 fn emit_burst(
     rec: BurstRecordCore,
+    meta: BurstMeta,
+    burst_gap_threshold_ns: u64,
+    vm_delay_threshold_ns: u64,
     etx: &Option<mpsc::Sender<SinkEventRaw>>,
     expected_events: &mut u64,
     event_send_failed: &mut bool,
@@ -308,11 +437,26 @@ fn emit_burst(
             (Some(a), Some(b)) => Some(b.saturating_sub(a) as f64 / 1000.0),
             _ => None,
         };
+        let attribution = RxAttributionJson::from(classify_rx_event(
+            meta.min_kernel_gap_ns,
+            meta.max_queue_delay_ns,
+            meta.socket_drops,
+            0,
+            burst_gap_threshold_ns,
+            vm_delay_threshold_ns,
+        ));
         if tx_ch
             .send(SinkEventRaw {
                 kind: SinkEventKind::RxBurst,
                 t_ns: rec.first_t_ns,
                 unix_ns: rec.first_unix_ns,
+                kernel_rx_unix_ns: meta.first_kernel_rx_ns,
+                userspace_rx_unix_ns: meta.first_userspace_rx_ns,
+                rx_queue_delay_us: meta
+                    .has_kernel_ts
+                    .then(|| meta.max_queue_delay_ns as f64 / 1000.0),
+                rx_socket_drops: meta.socket_drops,
+                attribution,
                 seq: rec.from_seq,
                 tx_ns: rec.first_tx_ns,
                 from_seq: rec.from_seq,
@@ -320,6 +464,7 @@ fn emit_burst(
                 missing_count: None,
                 recovered_missing: None,
                 rx_gap_us: None,
+                kernel_rx_gap_us: meta.min_kernel_gap_ns.map(|g| g as f64 / 1000.0),
                 tx_gap_us: None,
                 burst_count: Some(rec.count),
                 burst_span_us: Some(rec.last_t_ns.saturating_sub(rec.first_t_ns) as f64 / 1000.0),
@@ -344,6 +489,7 @@ pub fn run_sink_on_socket_with_stats(
 ) -> io::Result<SinkSummary> {
     let qos_elevated = elevate_thread_qos();
     let local_addr = socket.local_addr()?;
+    let caps = configure_sink_rx_metadata(&socket);
     let event_logger = match &opts.event_log_path {
         Some(path) => Some(spawn_event_logger(path.clone())?),
         None => None,
@@ -356,13 +502,19 @@ pub fn run_sink_on_socket_with_stats(
     let mut buf = [0u8; 2048];
 
     let mut seq_state = SinkSeqState::new();
+    let mut drop_tracker = RxDropTracker::new();
+    let mut attribution_counts = AttributionCounts::default();
     let mut size_mismatches: u64 = 0;
     let mut last_rx_time: Option<Instant> = None;
+    let mut last_kernel_rx_ns: Option<u64> = None;
+    let mut kernel_ts_packets: u64 = 0;
 
     let mut tx_gap_hist = GapHistogram::default();
     let mut rx_gap_hist = GapHistogram::default();
+    let mut rx_queue_delay_hist = GapHistogram::default();
     let mut max_tx_gap_ns: u64 = 0;
     let mut max_rx_gap_ns: u64 = 0;
+    let mut max_rx_queue_delay_ns: u64 = 0;
     let mut total_rx_gaps: u64 = 0;
     let mut rx_long_gaps: u64 = 0;
     let mut expected_events: u64 = 0;
@@ -375,12 +527,23 @@ pub fn run_sink_on_socket_with_stats(
     let burst_gap_threshold_ns = opts
         .expect_interval
         .map(|d| ((d.as_nanos() as u64) / 4).max(1));
+    let burst_thresh_for_classify = burst_gap_threshold_ns.unwrap_or(0);
+    // Dequeue delay >= max(expect_interval / 2, 1 ms) (or 2 ms when interval unspecified)
+    // indicates the datagram waited in the local kernel RX buffer before userspace recvmsg.
+    let vm_delay_threshold_ns = opts
+        .expect_interval
+        .map(|d| ((d.as_nanos() as u64) / 2).max(1_000_000))
+        .unwrap_or(2_000_000);
 
     let mut prev_pkt_seq: Option<u64> = None;
     let mut prev_pkt_tx_ns: Option<u64> = None;
     let mut prev_pkt_t_ns: u64 = 0;
     let mut prev_pkt_unix_ns: u64 = 0;
+    let mut prev_pkt_kernel_rx_ns: Option<u64> = None;
+    let mut prev_pkt_queue_delay_ns: u64 = 0;
+    let mut prev_pkt_socket_drop_delta: u64 = 0;
     let mut burst = BurstTrackerCore::new();
+    let mut burst_meta = BurstMeta::default();
 
     let started_at_unix_ns = unix_now_ns();
     let started_at_utc = format_utc_rfc3339(started_at_unix_ns);
@@ -398,7 +561,7 @@ pub fn run_sink_on_socket_with_stats(
             break;
         }
 
-        let (n, _peer) = match socket.recv_from(&mut buf) {
+        let meta = match recv_with_metadata(&socket, &mut buf) {
             Ok(v) => v,
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock
@@ -409,10 +572,42 @@ pub fn run_sink_on_socket_with_stats(
             }
             Err(e) => return Err(e),
         };
+        let n = meta.bytes_read;
 
+        // Capture userspace dequeue timestamp immediately after recvmsg returns.
         let now = Instant::now();
+        let userspace_rx_unix_ns = unix_now_ns();
         let t_ns = now.duration_since(start).as_nanos().min(u64::MAX as u128) as u64;
-        let pkt_unix_ns = started_at_unix_ns.saturating_add(t_ns);
+        let pkt_unix_ns = userspace_rx_unix_ns;
+
+        let kernel_rx_unix_ns = meta.kernel_rx_unix_ns;
+        let queue_delay_ns = kernel_rx_unix_ns.map(|k_ns| {
+            kernel_ts_packets = kernel_ts_packets.saturating_add(1);
+            let qd = rx_queue_delay_ns(k_ns, userspace_rx_unix_ns);
+            rx_queue_delay_hist.record_ns(qd);
+            if qd > max_rx_queue_delay_ns {
+                max_rx_queue_delay_ns = qd;
+            }
+            stats.update_max_rx_queue_delay(qd);
+            qd
+        });
+        let rx_queue_delay_us = queue_delay_ns.map(|d| d as f64 / 1000.0);
+
+        let socket_drop_delta = meta
+            .rx_socket_drops_raw
+            .map(|raw| drop_tracker.observe(raw))
+            .unwrap_or(0);
+        if socket_drop_delta > 0 {
+            stats
+                .rx_socket_drops
+                .store(drop_tracker.total_drops, Ordering::Relaxed);
+        }
+
+        let kernel_rx_gap_ns = match (last_kernel_rx_ns, kernel_rx_unix_ns) {
+            (Some(prev_k), Some(cur_k)) => Some(cur_k.saturating_sub(prev_k)),
+            _ => None,
+        };
+        let kernel_rx_gap_us = kernel_rx_gap_ns.map(|g| g as f64 / 1000.0);
 
         if let Some(expected) = opts.expect_bytes
             && n != expected
@@ -431,6 +626,7 @@ pub fn run_sink_on_socket_with_stats(
         let mut cur_seq: Option<u64> = None;
         let mut cur_tx_ns: Option<u64> = None;
         let mut cur_tx_gap_us: Option<f64> = None;
+        let mut missing_seq_count: u64 = 0;
 
         if let Some(hdr) = decoded {
             cur_seq = Some(hdr.seq);
@@ -441,13 +637,37 @@ pub fn run_sink_on_socket_with_stats(
 
             if let SeqOutcome::SessionReset { prev_highest_seq } = outcome {
                 if let Some(rec) = burst.flush() {
-                    emit_burst(rec, &event_tx, &mut expected_events, &mut event_send_failed);
+                    let b_meta = std::mem::take(&mut burst_meta);
+                    emit_burst(
+                        rec,
+                        b_meta,
+                        burst_thresh_for_classify,
+                        vm_delay_threshold_ns,
+                        &event_tx,
+                        &mut expected_events,
+                        &mut event_send_failed,
+                    );
+                } else {
+                    burst_meta = BurstMeta::default();
                 }
+                let reset_attr = classify_rx_event(
+                    None,
+                    queue_delay_ns.unwrap_or(0),
+                    socket_drop_delta,
+                    0,
+                    burst_thresh_for_classify,
+                    vm_delay_threshold_ns,
+                );
+                attribution_counts.record(reset_attr);
                 last_rx_time = Some(now);
+                last_kernel_rx_ns = kernel_rx_unix_ns;
                 prev_pkt_seq = cur_seq;
                 prev_pkt_tx_ns = cur_tx_ns;
                 prev_pkt_t_ns = t_ns;
                 prev_pkt_unix_ns = pkt_unix_ns;
+                prev_pkt_kernel_rx_ns = kernel_rx_unix_ns;
+                prev_pkt_queue_delay_ns = queue_delay_ns.unwrap_or(0);
+                prev_pkt_socket_drop_delta = socket_drop_delta;
                 if let Some(ref etx) = event_tx {
                     expected_events += 1;
                     if etx
@@ -455,6 +675,11 @@ pub fn run_sink_on_socket_with_stats(
                             kind: SinkEventKind::SessionReset,
                             t_ns,
                             unix_ns: pkt_unix_ns,
+                            kernel_rx_unix_ns,
+                            userspace_rx_unix_ns,
+                            rx_queue_delay_us,
+                            rx_socket_drops: socket_drop_delta,
+                            attribution: RxAttributionJson::from(reset_attr),
                             seq: Some(hdr.seq),
                             tx_ns: Some(hdr.tx_ns),
                             from_seq: Some(prev_highest_seq),
@@ -462,6 +687,7 @@ pub fn run_sink_on_socket_with_stats(
                             missing_count: None,
                             recovered_missing: None,
                             rx_gap_us: raw_rx_gap_us,
+                            kernel_rx_gap_us,
                             tx_gap_us: None,
                             burst_count: None,
                             burst_span_us: None,
@@ -483,6 +709,20 @@ pub fn run_sink_on_socket_with_stats(
                 cur_tx_gap_us = Some(tx_gap_ns as f64 / 1000.0);
             }
 
+            if let SeqOutcome::GapSkipped { gap, .. } = outcome {
+                missing_seq_count = gap;
+            }
+
+            let pkt_attr = classify_rx_event(
+                kernel_rx_gap_ns,
+                queue_delay_ns.unwrap_or(0),
+                socket_drop_delta,
+                missing_seq_count,
+                burst_thresh_for_classify,
+                vm_delay_threshold_ns,
+            );
+            let pkt_attr_json = RxAttributionJson::from(pkt_attr);
+
             match outcome {
                 SeqOutcome::FirstPacket | SeqOutcome::InOrder | SeqOutcome::SessionReset { .. } => {
                 }
@@ -499,6 +739,11 @@ pub fn run_sink_on_socket_with_stats(
                                 kind: SinkEventKind::MissingSeq,
                                 t_ns,
                                 unix_ns: pkt_unix_ns,
+                                kernel_rx_unix_ns,
+                                userspace_rx_unix_ns,
+                                rx_queue_delay_us,
+                                rx_socket_drops: socket_drop_delta,
+                                attribution: pkt_attr_json,
                                 seq: Some(hdr.seq),
                                 tx_ns: Some(hdr.tx_ns),
                                 from_seq: Some(from_seq),
@@ -506,6 +751,7 @@ pub fn run_sink_on_socket_with_stats(
                                 missing_count: Some(gap),
                                 recovered_missing: None,
                                 rx_gap_us: raw_rx_gap_us,
+                                kernel_rx_gap_us,
                                 tx_gap_us: cur_tx_gap_us,
                                 burst_count: None,
                                 burst_span_us: None,
@@ -531,6 +777,11 @@ pub fn run_sink_on_socket_with_stats(
                                 kind: SinkEventKind::LateRecovery,
                                 t_ns,
                                 unix_ns: pkt_unix_ns,
+                                kernel_rx_unix_ns,
+                                userspace_rx_unix_ns,
+                                rx_queue_delay_us,
+                                rx_socket_drops: socket_drop_delta,
+                                attribution: pkt_attr_json,
                                 seq: Some(hdr.seq),
                                 tx_ns: Some(hdr.tx_ns),
                                 from_seq: None,
@@ -538,6 +789,7 @@ pub fn run_sink_on_socket_with_stats(
                                 missing_count: None,
                                 recovered_missing: Some(recovered_missing),
                                 rx_gap_us: raw_rx_gap_us,
+                                kernel_rx_gap_us,
                                 tx_gap_us: None,
                                 burst_count: None,
                                 burst_span_us: None,
@@ -557,6 +809,16 @@ pub fn run_sink_on_socket_with_stats(
                 .invalid_magic
                 .store(seq_state.invalid_magic, Ordering::Relaxed);
         }
+
+        let pkt_attr = classify_rx_event(
+            kernel_rx_gap_ns,
+            queue_delay_ns.unwrap_or(0),
+            socket_drop_delta,
+            missing_seq_count,
+            burst_thresh_for_classify,
+            vm_delay_threshold_ns,
+        );
+        attribution_counts.record(pkt_attr);
 
         let mut cur_rx_gap_ns: Option<u64> = None;
         let mut cur_rx_gap_us: Option<f64> = None;
@@ -582,9 +844,40 @@ pub fn run_sink_on_socket_with_stats(
             }
         }
         last_rx_time = Some(now);
+        last_kernel_rx_ns = kernel_rx_unix_ns;
 
-        if let (Some(b_thresh), Some(gap_ns)) = (burst_gap_threshold_ns, cur_rx_gap_ns)
-            && let Some(rec) = burst.observe(
+        if let (Some(b_thresh), Some(gap_ns)) = (burst_gap_threshold_ns, cur_rx_gap_ns) {
+            let was_active = burst.active;
+            if gap_ns < b_thresh {
+                if !was_active {
+                    burst_meta = BurstMeta {
+                        first_kernel_rx_ns: prev_pkt_kernel_rx_ns,
+                        first_userspace_rx_ns: prev_pkt_unix_ns,
+                        has_kernel_ts: prev_pkt_kernel_rx_ns.is_some()
+                            || kernel_rx_unix_ns.is_some(),
+                        max_queue_delay_ns: prev_pkt_queue_delay_ns
+                            .max(queue_delay_ns.unwrap_or(0)),
+                        min_kernel_gap_ns: kernel_rx_gap_ns,
+                        socket_drops: prev_pkt_socket_drop_delta.saturating_add(socket_drop_delta),
+                    };
+                } else {
+                    burst_meta.has_kernel_ts =
+                        burst_meta.has_kernel_ts || kernel_rx_unix_ns.is_some();
+                    burst_meta.max_queue_delay_ns = burst_meta
+                        .max_queue_delay_ns
+                        .max(queue_delay_ns.unwrap_or(0));
+                    if let Some(kg) = kernel_rx_gap_ns {
+                        burst_meta.min_kernel_gap_ns = Some(
+                            burst_meta
+                                .min_kernel_gap_ns
+                                .map_or(kg, |cur_min| cur_min.min(kg)),
+                        );
+                    }
+                    burst_meta.socket_drops =
+                        burst_meta.socket_drops.saturating_add(socket_drop_delta);
+                }
+            }
+            if let Some(rec) = burst.observe(
                 gap_ns,
                 b_thresh,
                 prev_pkt_seq,
@@ -594,15 +887,29 @@ pub fn run_sink_on_socket_with_stats(
                 prev_pkt_unix_ns,
                 prev_pkt_tx_ns,
                 cur_tx_ns,
-            )
-        {
-            emit_burst(rec, &event_tx, &mut expected_events, &mut event_send_failed);
+            ) {
+                let b_meta = std::mem::take(&mut burst_meta);
+                emit_burst(
+                    rec,
+                    b_meta,
+                    burst_thresh_for_classify,
+                    vm_delay_threshold_ns,
+                    &event_tx,
+                    &mut expected_events,
+                    &mut event_send_failed,
+                );
+            } else if gap_ns >= b_thresh && was_active {
+                burst_meta = BurstMeta::default();
+            }
         }
 
         prev_pkt_seq = cur_seq;
         prev_pkt_tx_ns = cur_tx_ns;
         prev_pkt_t_ns = t_ns;
         prev_pkt_unix_ns = pkt_unix_ns;
+        prev_pkt_kernel_rx_ns = kernel_rx_unix_ns;
+        prev_pkt_queue_delay_ns = queue_delay_ns.unwrap_or(0);
+        prev_pkt_socket_drop_delta = socket_drop_delta;
 
         if is_rx_long_gap && let Some(ref etx) = event_tx {
             expected_events += 1;
@@ -611,6 +918,11 @@ pub fn run_sink_on_socket_with_stats(
                     kind: SinkEventKind::RxLongGap,
                     t_ns,
                     unix_ns: pkt_unix_ns,
+                    kernel_rx_unix_ns,
+                    userspace_rx_unix_ns,
+                    rx_queue_delay_us,
+                    rx_socket_drops: socket_drop_delta,
+                    attribution: RxAttributionJson::from(pkt_attr),
                     seq: cur_seq,
                     tx_ns: cur_tx_ns,
                     from_seq: None,
@@ -618,6 +930,7 @@ pub fn run_sink_on_socket_with_stats(
                     missing_count: None,
                     recovered_missing: None,
                     rx_gap_us: cur_rx_gap_us,
+                    kernel_rx_gap_us,
                     tx_gap_us: cur_tx_gap_us,
                     burst_count: None,
                     burst_span_us: None,
@@ -631,7 +944,16 @@ pub fn run_sink_on_socket_with_stats(
     }
 
     if let Some(rec) = burst.flush() {
-        emit_burst(rec, &event_tx, &mut expected_events, &mut event_send_failed);
+        let b_meta = std::mem::take(&mut burst_meta);
+        emit_burst(
+            rec,
+            b_meta,
+            burst_thresh_for_classify,
+            vm_delay_threshold_ns,
+            &event_tx,
+            &mut expected_events,
+            &mut event_send_failed,
+        );
     }
 
     drop(event_tx);
@@ -658,6 +980,12 @@ pub fn run_sink_on_socket_with_stats(
     let rx_gap_p50_us = rx_gap_hist.percentile_us(0.50, rx_gap_max_us);
     let rx_gap_p99_us = rx_gap_hist.percentile_us(0.99, rx_gap_max_us);
     let rx_gap_p999_us = rx_gap_hist.percentile_us(0.999, rx_gap_max_us);
+
+    let rx_queue_delay_max_us = max_rx_queue_delay_ns as f64 / 1000.0;
+    let rx_queue_delay_p50_us = rx_queue_delay_hist.percentile_us(0.50, rx_queue_delay_max_us);
+    let rx_queue_delay_p99_us = rx_queue_delay_hist.percentile_us(0.99, rx_queue_delay_max_us);
+    let rx_queue_delay_p999_us = rx_queue_delay_hist.percentile_us(0.999, rx_queue_delay_max_us);
+    let rx_socket_drops = drop_tracker.total_drops;
 
     let rx_long_gap_pct = if total_rx_gaps == 0 {
         0.0
@@ -707,6 +1035,8 @@ pub fn run_sink_on_socket_with_stats(
         ended_at_utc,
         ended_at_unix_ns,
         bind: local_addr,
+        kernel_ts_source: caps.kernel_ts_source,
+        kernel_ts_packets,
         qos_elevated,
         rx_cpu_pct,
         received,
@@ -722,6 +1052,12 @@ pub fn run_sink_on_socket_with_stats(
         rx_gap_p99_us,
         rx_gap_p999_us,
         rx_gap_max_us,
+        rx_queue_delay_p50_us,
+        rx_queue_delay_p99_us,
+        rx_queue_delay_p999_us,
+        rx_queue_delay_max_us,
+        rx_socket_drops,
+        attribution: attribution_counts,
         rx_long_gaps,
         rx_long_gap_pct,
         loss_pct,

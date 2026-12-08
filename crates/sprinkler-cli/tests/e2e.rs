@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use sprinkler::config::{ConfigOverrides, Dscp, load_raw_config, resolve_and_validate};
-use sprinkler::net::{create_tx_socket, read_socket_tos};
+use sprinkler::net::{KernelTsSource, create_tx_socket, read_socket_tos};
 use sprinkler::pacer::run_pacer;
 use sprinkler::sink::{SinkOptions, bind_sink_socket, run_sink_on_socket};
 use sprinkler::wire::encode_stamped;
+use sprinkler_core::rx_classify::{RxAttribution, RxDropTracker, classify_rx_event};
 
 fn run_loopback_case(interval_str: &str, expected_pps: f64) {
     let dir = TempDir::new().expect("tempdir");
@@ -895,4 +896,231 @@ fn sink_multi_session_resets_cleanly_between_runs() {
         .expect("missing_seq in run 2");
     assert_eq!(miss_ev["from_seq"].as_u64(), Some(5));
     assert_eq!(miss_ev["to_seq"].as_u64(), Some(5));
+}
+
+#[test]
+fn sink_kernel_rx_timestamps_and_wire_burst_attribution() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("kernel-ts-wire-burst.jsonl");
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_thread = Arc::clone(&sink_stop);
+    let log_path_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_millis(5)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 100.0,
+                event_log_path: Some(log_path_clone),
+                multi_session: false,
+            },
+            sink_stop_thread,
+        )
+    });
+
+    // Give the sink thread a moment to enter recvmsg so dequeue delay stays low.
+    thread::sleep(Duration::from_millis(15));
+
+    let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+    let mut pkt = [0u8; 41];
+
+    // Normal spaced packets seq 0, 1
+    encode_stamped(&mut pkt, 0, 0);
+    tx.send_to(&pkt, sink_addr).unwrap();
+    thread::sleep(Duration::from_millis(5));
+
+    encode_stamped(&mut pkt, 1, 5_000_000);
+    tx.send_to(&pkt, sink_addr).unwrap();
+    thread::sleep(Duration::from_millis(5));
+
+    // Skip seq 2, 3 -> send seq 4 (wire_loss with rx_socket_drops == 0)
+    encode_stamped(&mut pkt, 4, 20_000_000);
+    tx.send_to(&pkt, sink_addr).unwrap();
+
+    // Sleep 25 ms then send seq 5, 6, 7, 8 back-to-back (wire hold-and-release -> wire_burst)
+    thread::sleep(Duration::from_millis(25));
+    for s in 5..=8u64 {
+        encode_stamped(&mut pkt, s, s * 5_000_000);
+        tx.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    thread::sleep(Duration::from_millis(40));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink ok");
+
+    assert_eq!(summary.received, 7);
+    assert_eq!(summary.missing, 2);
+    assert_eq!(summary.rx_socket_drops, 0);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_ne!(
+            summary.kernel_ts_source,
+            KernelTsSource::Unavailable,
+            "kernel RX timestamps should be active on loopback"
+        );
+        assert_eq!(summary.kernel_ts_packets, summary.received);
+    }
+    assert!(summary.attribution.wire_loss >= 1);
+    assert!(summary.attribution.wire_burst >= 1);
+
+    let raw = fs::read_to_string(&event_log_path).expect("read event log");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+
+    let missing_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("missing_seq"))
+        .expect("missing_seq event");
+    assert_eq!(missing_ev["attribution"].as_str(), Some("wire_loss"));
+    assert_eq!(missing_ev["rx_socket_drops"].as_u64(), Some(0));
+    assert!(missing_ev["userspace_rx_unix_ns"].as_u64().unwrap_or(0) > 0);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert!(missing_ev["kernel_rx_unix_ns"].as_u64().unwrap_or(0) > 0);
+        assert!(missing_ev["rx_queue_delay_us"].as_f64().is_some());
+    }
+
+    let burst_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("rx_burst"))
+        .expect("rx_burst event");
+    assert_eq!(burst_ev["from_seq"].as_u64(), Some(5));
+    assert_eq!(burst_ev["to_seq"].as_u64(), Some(8));
+    assert_eq!(burst_ev["attribution"].as_str(), Some("wire_burst"));
+    assert_eq!(burst_ev["rx_socket_drops"].as_u64(), Some(0));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert!(burst_ev["kernel_rx_unix_ns"].as_u64().unwrap_or(0) > 0);
+        assert!(
+            burst_ev["rx_queue_delay_us"].as_f64().unwrap_or(99_999.0) < 2_500.0,
+            "wire burst should have low kernel-to-userspace queue delay: {burst_ev}"
+        );
+    }
+
+    let last = lines.last().unwrap();
+    assert_eq!(
+        last["summary"]["kernel_ts_packets"].as_u64(),
+        Some(summary.kernel_ts_packets)
+    );
+    assert_eq!(last["summary"]["rx_socket_drops"].as_u64(), Some(0));
+    assert!(
+        last["summary"]["attribution"]["wire_burst"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+}
+
+#[test]
+fn sink_vm_read_delay_attribution_on_loopback() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("vm-read-delay.jsonl");
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+    let mut pkt = [0u8; 41];
+
+    // Send 6 evenly-spaced packets BEFORE the sink starts reading so they genuinely sit
+    // in the kernel UDP receive buffer (simulating a VM scheduling / userspace read stall).
+    for s in 0..6u64 {
+        encode_stamped(&mut pkt, s, s * 5_000_000);
+        tx.send_to(&pkt, sink_addr).unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(25));
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_thread = Arc::clone(&sink_stop);
+    let log_path_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_millis(5)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 100.0,
+                event_log_path: Some(log_path_clone),
+                multi_session: false,
+            },
+            sink_stop_thread,
+        )
+    });
+
+    thread::sleep(Duration::from_millis(50));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink ok");
+
+    assert_eq!(summary.received, 6);
+    assert_eq!(summary.missing, 0);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(summary.kernel_ts_packets, 6);
+        assert!(
+            summary.rx_queue_delay_max_us >= 15_000.0,
+            "expected >= 15ms kernel queue delay, got {:.1}us",
+            summary.rx_queue_delay_max_us
+        );
+        assert!(
+            summary.attribution.vm_read_delay >= 4,
+            "expected >= 4 vm_read_delay packets, got {:?}",
+            summary.attribution
+        );
+
+        let raw = fs::read_to_string(&event_log_path).expect("read event log");
+        let lines: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+            .collect();
+        let burst_ev = lines
+            .iter()
+            .find(|v| v["event"].as_str() == Some("rx_burst"))
+            .expect("rx_burst event from draining queued packets");
+        assert_eq!(
+            burst_ev["attribution"].as_str(),
+            Some("vm_read_delay"),
+            "draining packets queued in kernel buffer must be attributed to vm_read_delay, not wire_burst: {burst_ev}"
+        );
+        assert!(
+            burst_ev["rx_queue_delay_us"].as_f64().unwrap_or(0.0) >= 15_000.0,
+            "burst event should report kernel dequeue delay: {burst_ev}"
+        );
+    }
+}
+
+#[test]
+fn rx_socket_drop_attribution_overrides_loss_and_delay() {
+    let mut tracker = RxDropTracker::new();
+    assert_eq!(tracker.observe(0), 0);
+    let delta = tracker.observe(4);
+    assert_eq!(delta, 4);
+    assert_eq!(tracker.total_drops, 4);
+
+    // Even with missing_seq_count > 0, high queue delay, and compressed kernel gap,
+    // a non-zero kernel socket drop delta must attribute to RxSocketDrop.
+    let attr = classify_rx_event(Some(50_000), 20_000_000, delta, 4, 1_250_000, 2_500_000);
+    assert_eq!(attr, RxAttribution::RxSocketDrop);
+
+    // Subsequent identical reading yields delta == 0; missing seqs now attribute to WireLoss.
+    let delta2 = tracker.observe(4);
+    assert_eq!(delta2, 0);
+    let attr2 = classify_rx_event(Some(50_000), 20_000_000, delta2, 2, 1_250_000, 2_500_000);
+    assert_eq!(attr2, RxAttribution::WireLoss);
 }
