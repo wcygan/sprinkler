@@ -9,6 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sprinkler_core::histogram::GapHistogram as CoreGapHistogram;
+pub use sprinkler_core::pacer::AdvanceOutcome;
+use sprinkler_core::pacer::{PacerScheduleCore, compute_wake_overshoot_ns, is_long_gap};
 
 use crate::config::{EffectiveConfig, MAX_PAYLOAD_BYTES, PayloadMode};
 use crate::net::create_tx_socket;
@@ -18,78 +21,29 @@ use crate::wire::encode_stamped;
 
 pub const SPARKLINE_LEN: usize = 128;
 
-const HIST_LEN: usize = 770;
-
-/// Fixed-size, zero-heap-allocation microsecond gap histogram for TX tail stats.
-///
-/// Bucket layout:
-/// - `0..500`:   `0..5,000 us` (`10 us` step — exact 10 us resolution for 500us..5ms intervals)
-/// - `500..650`: `5,000..20,000 us` (`100 us` step)
-/// - `650..730`: `20,000..100,000 us` (`1,000 us` = `1 ms` step)
-/// - `730..769`: `100,000..4,000,000 us` (`100,000 us` = `100 ms` step)
-/// - `769`:      `>= 4,000,000 us` (`>= 4 s`) overflow
-#[derive(Debug, Clone)]
+/// Fixed-size, zero-heap-allocation microsecond gap histogram backed by `sprinkler-core`.
+#[derive(Debug, Clone, Default)]
 pub struct GapHistogram {
-    buckets: [u64; HIST_LEN],
-    total: u64,
-}
-
-impl Default for GapHistogram {
-    fn default() -> Self {
-        Self {
-            buckets: [0u64; HIST_LEN],
-            total: 0,
-        }
-    }
+    inner: CoreGapHistogram,
 }
 
 impl GapHistogram {
     #[inline]
     pub fn record_ns(&mut self, gap_ns: u64) {
-        let us = gap_ns / 1_000;
-        let idx = if us < 5_000 {
-            (us / 10) as usize
-        } else if us < 20_000 {
-            500 + ((us - 5_000) / 100) as usize
-        } else if us < 100_000 {
-            650 + ((us - 20_000) / 1_000) as usize
-        } else if us < 4_000_000 {
-            730 + ((us - 100_000) / 100_000) as usize
-        } else {
-            HIST_LEN - 1
-        };
-        self.buckets[idx] += 1;
-        self.total += 1;
+        self.inner.record_ns(gap_ns);
     }
 
     /// Returns the upper bound (in microseconds) of the bucket containing percentile `p` (`0.0..=1.0`).
     pub fn percentile_us(&self, p: f64, exact_max_us: f64) -> f64 {
-        if self.total == 0 {
+        if self.inner.total == 0 {
             return 0.0;
         }
-        let target = ((self.total as f64) * p.clamp(0.0, 1.0)).ceil().max(1.0) as u64;
-        let mut seen = 0u64;
-        for (i, &count) in self.buckets.iter().enumerate() {
-            seen += count;
-            if seen >= target {
-                let upper = Self::bucket_upper_us(i);
-                return upper.min(exact_max_us);
-            }
-        }
-        exact_max_us
-    }
-
-    fn bucket_upper_us(idx: usize) -> f64 {
-        if idx < 500 {
-            ((idx + 1) * 10) as f64
-        } else if idx < 650 {
-            (5_000 + (idx - 500 + 1) * 100) as f64
-        } else if idx < 730 {
-            (20_000 + (idx - 650 + 1) * 1_000) as f64
-        } else if idx < HIST_LEN - 1 {
-            (100_000 + (idx - 730 + 1) * 100_000) as f64
-        } else {
-            f64::INFINITY
+        let target = ((self.inner.total as f64) * p.clamp(0.0, 1.0))
+            .ceil()
+            .max(1.0) as u64;
+        match self.inner.percentile_upper_us(target) {
+            Some(upper) => (upper as f64).min(exact_max_us),
+            None => exact_max_us,
         }
     }
 }
@@ -132,52 +86,37 @@ impl GapRing {
     }
 }
 
-/// Pure pacing schedule implementing the no-catch-up-burst slip policy.
+/// Pure pacing schedule implementing the no-catch-up-burst slip policy,
+/// delegating nanosecond slip math to `sprinkler-core`.
 #[derive(Debug, Clone)]
 pub struct PacerSchedule {
-    interval: Duration,
-    next_deadline: Instant,
-    slipped_slots: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdvanceOutcome {
-    Normal,
-    Slipped,
+    start: Instant,
+    core: PacerScheduleCore,
 }
 
 impl PacerSchedule {
     pub fn new(start: Instant, interval: Duration) -> Self {
+        let interval_ns = interval.as_nanos().min(u64::MAX as u128) as u64;
         Self {
-            interval,
-            next_deadline: start,
-            slipped_slots: 0,
+            start,
+            core: PacerScheduleCore::new(0, interval_ns),
         }
     }
 
     pub fn next_deadline(&self) -> Instant {
-        self.next_deadline
+        self.start + Duration::from_nanos(self.core.next_deadline_ns)
     }
 
     pub fn slipped_slots(&self) -> u64 {
-        self.slipped_slots
+        self.core.slipped_slots
     }
 
-    /// Advances the schedule after sending a packet at `now`.
-    ///
-    /// - Normal tick: `next_deadline += interval`.
-    /// - Slip policy: if `now > next_deadline + interval`, do NOT fire catch-up
-    ///   bursts; reset `next_deadline = now + interval` and record a slipped slot.
     pub fn advance(&mut self, now: Instant) -> AdvanceOutcome {
-        let normal_next = self.next_deadline + self.interval;
-        if now > normal_next {
-            self.next_deadline = now + self.interval;
-            self.slipped_slots += 1;
-            AdvanceOutcome::Slipped
-        } else {
-            self.next_deadline = normal_next;
-            AdvanceOutcome::Normal
-        }
+        let now_ns = now
+            .saturating_duration_since(self.start)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        self.core.advance(now_ns)
     }
 }
 
@@ -421,7 +360,8 @@ pub fn run_pacer_with_stats(
     let interval = cfg.interval;
     let spin_lead = cfg.spin_lead;
     let payload_mode = cfg.payload_mode;
-    let long_gap_threshold_ns = (interval.as_nanos() as f64) * cfg.long_gap_multiplier;
+    let long_gap_threshold_ns =
+        ((interval.as_nanos() as f64) * cfg.long_gap_multiplier).min(u64::MAX as f64) as u64;
 
     let started_at_unix_ns = unix_now_ns();
     let started_at_utc = format_utc_rfc3339(started_at_unix_ns);
@@ -491,17 +431,21 @@ pub fn run_pacer_with_stats(
             break;
         }
 
-        let wake_overshoot_ns = send_now
-            .saturating_duration_since(target_time)
+        let target_ns = target_time
+            .saturating_duration_since(start)
             .as_nanos()
             .min(u64::MAX as u128) as u64;
+        let tx_ns = send_now
+            .duration_since(start)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        let wake_overshoot_ns = compute_wake_overshoot_ns(tx_ns, target_ns);
         if wake_overshoot_ns > local_max_wake_overshoot_ns {
             local_max_wake_overshoot_ns = wake_overshoot_ns;
         }
 
-        let tx_ns = send_now.duration_since(start).as_nanos() as u64;
         if payload_mode == PayloadMode::Stamped {
-            encode_stamped(payload, seq, tx_ns);
+            let _ = encode_stamped(payload, seq, tx_ns);
         }
 
         let send_res = socket.send_to(payload, target);
@@ -527,7 +471,7 @@ pub fn run_pacer_with_stats(
                         local_max_gap_ns = gap_ns;
                         stats.update_max_gap(gap_ns);
                     }
-                    if (gap_ns as f64) > long_gap_threshold_ns {
+                    if is_long_gap(gap_ns, long_gap_threshold_ns) {
                         local_long_gaps += 1;
                         stats.long_gaps.store(local_long_gaps, Ordering::Relaxed);
                         if let Some(ref gtx) = gap_tx
@@ -606,7 +550,7 @@ pub fn run_pacer_with_stats(
         spin_lead_us: spin_lead.as_nanos() as f64 / 1000.0,
         qos_elevated,
         tx_cpu_pct,
-        long_gap_threshold_us: long_gap_threshold_ns / 1000.0,
+        long_gap_threshold_us: long_gap_threshold_ns as f64 / 1000.0,
         packets_sent: local_sent,
         bytes_sent: local_bytes,
         write_errors: local_errors,

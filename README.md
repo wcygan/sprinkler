@@ -1,6 +1,6 @@
 # `sprinkler`
 
-A lightweight, constant-cadence, **one-way UDP packet pacer** written in pure synchronous Rust (`std::thread` + `socket2` + `ratatui`), with companion [Lean 4](formal/) formal proofs for its core configuration, wire-encoding, pacing, and sink invariants.
+A lightweight, constant-cadence, **one-way UDP packet pacer** written in pure synchronous Rust (`std::thread` + `socket2` + `ratatui`), split into a `#![no_std]`, zero-dependency functional core (`crates/sprinkler-core`) formally verified in [Lean 4](formal/) directly from extracted Rust MIR via [Charon + Aeneas](https://github.com/AeneasVerif/aeneas), and a thin imperative CLI shell (`crates/sprinkler-cli`).
 
 Built for precision network latency diagnostics, DOCSIS/MAC grant-continuity testing, and reproducible one-way UDP pacing without async runtime jitter, hot-loop heap allocations, or return-path echo traffic.
 
@@ -11,7 +11,7 @@ Built for precision network latency diagnostics, DOCSIS/MAC grant-continuity tes
 - **Pure synchronous pacing, zero hot-loop allocations:** Runs on a dedicated OS thread with sleep + bounded spin-wait (`spin_lead = "auto"` is clamped to `≤ interval / 2`, so it never silently pure-spins a core) and stack-allocated `GapHistogram` percentiles (`p50` / `p99` / `p99.9`).
 - **Strictly one-way UDP + `DSCP CS1` bulk marking:** Never echoes traffic back toward the sender, verifies `IP_TOS` / `IPV6_TCLASS` socket readback, and defaults to `DSCP CS1` (`0x20`) so router queues (CAKE / FQ-CoDel) always prioritize interactive traffic ahead of `sprinkler`.
 - **Live `ratatui` TUI + uncapped UTC JSONL logs:** Renders a real-time dashboard on interactive TTYs (throughput, long-gap budget, health, and gap-jitter sparkline), or emits machine-readable `--json` summaries and uncapped UTC RFC 3339 `--gap-log` / `--event-log` streams (`wake_overshoot_us`, `send_us`, `missing_seq`, `late_recovery`, `rx_long_gap`, `rx_burst`, `session_reset`).
-- **Unprivileged macOS QoS elevation & per-thread CPU telemetry:** Automatically requests `QOS_CLASS_USER_INTERACTIVE` (`src/qos.rs`) on macOS so headless SSH or `launchd` sessions avoid background timer coalescing, and reports exact per-thread `tx_cpu_pct` / `rx_cpu_pct` via `CLOCK_THREAD_CPUTIME_ID`.
+- **Unprivileged macOS QoS elevation & per-thread CPU telemetry:** Automatically requests `QOS_CLASS_USER_INTERACTIVE` (`crates/sprinkler-cli/src/qos.rs`) on macOS so headless SSH or `launchd` sessions avoid background timer coalescing, and reports exact per-thread `tx_cpu_pct` / `rx_cpu_pct` via `CLOCK_THREAD_CPUTIME_ID`.
 - **Fail-closed safety guardrails:** Rejects intervals `< 200us`, wire bitrates above `max_wire_kbps`, `ttl < 8`, invalid payload lengths, and accidental infinite runs (`allow_infinite = false` by default) before opening any socket.
 
 ## Quickstart
@@ -68,13 +68,45 @@ In default `payload_mode = "stamped"` (`payload_bytes >= 20`, default `41 B` UDP
 
 See [`SPEC.md`](SPEC.md) for the full technical specification and configuration schema.
 
-## Formal Proofs (Lean 4)
+## Formal Verification (Charon + Aeneas → Lean 4)
 
-Core pure logic (`wire`, `config`, `pacer`, `sink`) has a companion machine-checked Lean 4 proof suite under [`formal/`](formal/) verifying stamped header round-trip, DSCP bit-shift encoding, safety guardrails, `auto` `spin_lead` clamping, no-catch-up-burst slip handling, uncapped gap-log exactness, and sink sequence/late-recovery conservation (`0` `sorry`s):
+The workspace separates pure logic from OS I/O:
+
+- **`crates/sprinkler-core`** (`#![no_std]`, zero dependencies): `wire`, `guardrails`, `pacer`, `histogram`, `sink` (with a fixed-capacity `[u64; 1024]` `MissingWindow` replacing `HashSet`), and `time` (Howard Hinnant's UTC calendar).
+- **`crates/sprinkler-cli`**: thin imperative shell handling CLI parsing, sockets, OS threads, QoS, JSONL logging, and the `ratatui` TUI.
+
+`./scripts/extract-aeneas.sh` extracts `crates/sprinkler-core` via Charon + Aeneas into `formal/SprinklerCore/{Types,Funs}.lean` with **zero external axioms**. Six Lean 4 proof modules under [`formal/SprinklerProofs/`](formal/SprinklerProofs/) prove invariants directly against the extracted Rust MIR with **zero `sorry`s** and **zero custom axioms**:
+
+| Module | Verified properties on extracted Rust MIR |
+| --- | --- |
+| `Guardrails.lean` | `validate_guardrails` panic-freedom + simultaneous soundness of all safety invariants; `dscp_to_tos`; `wire_packet_bytes`; `clamp_auto_spin_lead` |
+| `Wire.lean` | `write_u64_be` / `read_u64_be` byte-level framing; short-buffer rejection; full `decode_stamped(encode_stamped(buf, seq, tx_ns))` round-trip |
+| `Pacer.lean` | `PacerScheduleCore::advance` panic-freedom, normal cadence, and no-catch-up-burst slip policy; `compute_wake_overshoot_ns`; `is_long_gap` |
+| `Histogram.lean` | `bucket_index` `< 770` bounds, `record_ns` panic-freedom & count increment, `percentile_upper_us` bounds |
+| `Sink.lean` | `MissingWindow` `≤ 1024` capacity invariant, `on_invalid_magic` accounting, in-order progression, `--multi-session` reset, `BurstTrackerCore::flush` |
+| `Time.lean` | `civil_from_days` and `unix_ns_to_utc_parts` panic-freedom and valid calendar/wall-clock ranges for all `u64` timestamps |
+
+## Portable Dev Environment (`nix develop`)
+
+A [`flake.nix`](flake.nix) provides a reproducible cross-platform shell (`rustc`, `cargo`, `clippy`, `rustfmt`, `elan`/`lake`, and `sprinkler-fetch-aeneas`):
 
 ```bash
-cd formal && lake build
+# Enter the portable dev shell
+nix develop
+
+# Run Rust tests and Lean 4 proofs
+cargo test --workspace -- --test-threads=1
+(cd formal && lake build)
+
+# Re-extract crates/sprinkler-core -> formal/SprinklerCore/ (prebuilt Charon + Aeneas)
+sprinkler-fetch-aeneas
+./scripts/extract-aeneas.sh
+
+# Or build Charon + Aeneas from source via the pinned upstream flake
+nix develop .#aeneas --command ./scripts/extract-aeneas.sh
 ```
+
+You can also build the release binary directly with `nix build`.
 
 ## Platform & Good-Citizenship Notes
 

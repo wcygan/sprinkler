@@ -1,201 +1,121 @@
-import SprinklerProofs.Wire
-import SprinklerProofs.Config
+import Aeneas
+import SprinklerCore
 
 /-!
-# Synchronous Sink Sequence, Loss, Reorder, and End-to-End Verification (`src/sink.rs`)
+# Verified Sink State-Machine Proofs (against Aeneas-extracted `sprinkler_core::sink`)
 
-Formalizes:
-1. Sequence-number tracking (`received`, `missing`, `outOfOrder`, `invalidMagic`, `highestSeq`, `missingSeqs`).
-2. Zero-loss / zero-reorder theorem for consecutive in-order streams.
-3. Late-packet recovery conservation law (`received + missing` preserved when a missing packet arrives out of order).
-4. End-to-end stamped packet pipeline theorem combining `Config`, `Wire`, and `Sink` (including `invalidMagic` accounting).
+Proves panic-freedom, `MissingWindow` capacity bounds, `on_invalid_magic` accounting,
+in-order sequence progression, `--multi-session` reset behavior, and `BurstTrackerCore.flush`
+semantics directly on the Rust MIR extracted from `crates/sprinkler-core/src/sink.rs`.
 -/
 
-namespace Sprinkler.Sink
+open Aeneas Aeneas.Std Result
+open sprinkler_core
 
-structure SinkState where
-  received     : Nat
-  missing      : Nat
-  outOfOrder   : Nat
-  invalidMagic : Nat
-  highestSeq   : Option Nat
-  missingSeqs  : List Nat
-  deriving DecidableEq, Repr
+namespace SprinklerProofs.Sink
 
-def SinkState.init : SinkState :=
-  { received := 0, missing := 0, outOfOrder := 0, invalidMagic := 0, highestSeq := none, missingSeqs := [] }
+@[step]
+theorem missing_window_insert_spec (mw : sink.MissingWindow) (seq : Std.U64)
+    (hinv : mw.len.val ≤ 1024) :
+    sink.MissingWindow.insert mw seq ⦃ (inserted, mw') =>
+      mw'.len.val ≤ 1024 ∧
+      (inserted = true ↔ mw.len.val < 1024) ⦄ := by
+  unfold sink.MissingWindow.insert
+  simp only [sink.MISSING_WINDOW_CAP]
+  step*
 
-/-- Mirrors the stamped-packet sequence accounting in `sink::run_sink_on_socket`. -/
-def SinkState.onSeq (st : SinkState) (seq : Nat) : SinkState :=
-  match st.highestSeq with
-  | none =>
-    { st with
-      received := st.received + 1
-      highestSeq := some seq }
-  | some hi =>
-    if seq == hi + 1 then
-      { st with
-        received := st.received + 1
-        highestSeq := some seq }
-    else if seq > hi + 1 then
-      let gap := seq - hi - 1
-      let added := (List.range gap).map (fun k => hi + 1 + k)
-      { st with
-        received := st.received + 1
-        missing := st.missing + gap
-        highestSeq := some seq
-        missingSeqs := added ++ st.missingSeqs }
-    else
-      if seq ∈ st.missingSeqs then
-        { st with
-          received := st.received + 1
-          outOfOrder := st.outOfOrder + 1
-          missing := st.missing - 1
-          missingSeqs := st.missingSeqs.erase seq }
-      else
-        { st with
-          received := st.received + 1
-          outOfOrder := st.outOfOrder + 1 }
+@[step]
+theorem missing_window_clear_spec (mw : sink.MissingWindow) :
+    sink.MissingWindow.clear mw ⦃ mw' => mw'.len = 0#usize ⦄ := by
+  unfold sink.MissingWindow.clear
+  step*
 
-def SinkState.onSeqs (st : SinkState) : List Nat → SinkState
-  | [] => st
-  | s :: ss => (st.onSeq s).onSeqs ss
+theorem on_invalid_magic_spec (st : sink.SinkSeqState) :
+    sink.SinkSeqState.on_invalid_magic st ⦃ st' =>
+      st'.received = st.received.saturating_add 1#u64 ∧
+      st'.invalid_magic = st.invalid_magic.saturating_add 1#u64 ∧
+      st'.missing = st.missing ∧
+      st'.out_of_order = st.out_of_order ⦄ := by
+  unfold sink.SinkSeqState.on_invalid_magic
+  simp only [core.num.U64.saturating_add, lift]
+  step*
 
-/-- Generate `n` consecutive sequence numbers starting at `start`: `[start, start+1, ..., start+n-1]`. -/
-def consecutiveSeqs (start : Nat) : Nat → List Nat
-  | 0 => []
-  | n + 1 => start :: consecutiveSeqs (start + 1) n
+theorem on_stamped_first_packet (st : sink.SinkSeqState) (seq tx_ns : Std.U64)
+    (multi_session : Bool) (raw_rx_gap_ns : Option Std.U64)
+    (hnone : st.highest_seq = none) :
+    sink.SinkSeqState.on_stamped st seq tx_ns multi_session raw_rx_gap_ns ⦃ ((outcome, tx_gap), st') =>
+      outcome = .FirstPacket ∧
+      tx_gap = none ∧
+      st'.received = st.received.saturating_add 1#u64 ∧
+      st'.highest_seq = some seq ∧
+      st'.missing = st.missing ∧
+      st'.out_of_order = st.out_of_order ⦄ := by
+  unfold sink.SinkSeqState.on_stamped sink.should_reset_session
+  simp only [hnone, core.num.U64.saturating_add, lift]
+  cases multi_session <;> step*
 
-/-- Helper: feeding `n` consecutive sequence numbers starting at `hi + 1` into a state
-    whose `highestSeq = some hi` adds `n` to `received` with zero loss and zero reorders. -/
-theorem onSeqs_consecutive_from (st : SinkState) (hi n : Nat)
-    (hhi : st.highestSeq = some hi) :
-    let fin := st.onSeqs (consecutiveSeqs (hi + 1) n)
-    fin.received = st.received + n ∧
-    fin.missing = st.missing ∧
-    fin.outOfOrder = st.outOfOrder ∧
-    fin.highestSeq = some (hi + n) := by
-  induction n generalizing st hi with
-  | zero =>
-    simp [consecutiveSeqs, SinkState.onSeqs, hhi]
-  | succ k ih =>
-    simp only [consecutiveSeqs, SinkState.onSeqs]
-    have hstep : st.onSeq (hi + 1) =
-        { st with received := st.received + 1, highestSeq := some (hi + 1) } := by
-      unfold SinkState.onSeq
-      rw [hhi]
-      simp
-    rw [hstep]
-    have hsub := ih { st with received := st.received + 1, highestSeq := some (hi + 1) } (hi + 1) rfl
-    dsimp only at hsub
-    refine ⟨by omega, hsub.2.1, hsub.2.2.1, ?_⟩
-    rw [hsub.2.2.2]
-    congr 1
+theorem on_stamped_inorder (st : sink.SinkSeqState) (hi seq tx_ns : Std.U64)
+    (raw_rx_gap_ns : Option Std.U64)
+    (hhi : st.highest_seq = some hi)
+    (hlt : hi.val < 18446744073709551615)
+    (hnext : seq.val = hi.val + 1) :
+    sink.SinkSeqState.on_stamped st seq tx_ns false raw_rx_gap_ns ⦃ ((outcome, _), st') =>
+      outcome = .InOrder ∧
+      st'.received = st.received.saturating_add 1#u64 ∧
+      st'.highest_seq = some seq ∧
+      st'.missing = st.missing ∧
+      st'.out_of_order = st.out_of_order ⦄ := by
+  unfold sink.SinkSeqState.on_stamped sink.should_reset_session
+  simp only [hhi, Bool.false_eq_true, ↓reduceIte,
+    core.num.U64.saturating_add, core.num.U64.saturating_sub, lift]
+  have hlt' : hi < core.num.U64.MAX := by
+    unfold core.num.U64.MAX
+    change hi.val < U64.rMax % 2 ^ 64
+    have : U64.rMax = 18446744073709551615 := by decide
     omega
+  have hsat : UScalar.saturating_add hi 1#u64 = seq := by
+    apply UScalar.eq_of_val_eq
+    have h1 : (UScalar.saturating_add hi 1#u64).val = hi.val + 1 := by
+      simp only [UScalar.saturating_add, UScalar.val, BitVec.toNat_ofNat, UScalar.max] at hlt ⊢
+      have h2 : 2 ^ UScalarTy.U64.numBits = 18446744073709551616 := rfl
+      have h1v : (1#u64).bv.toNat = 1 := rfl
+      rw [h2, h1v]
+      omega
+    omega
+  simp only [hlt', hsat, ↓reduceIte]
+  cases st.last_tx_ns <;> step*
 
-/-- In-order zero-loss / zero-reorder theorem:
-    feeding `n + 1` consecutive packets `[start, ..., start + n]` into a fresh sink yields
-    `received = n + 1`, `missing = 0`, `outOfOrder = 0`, and `highestSeq = some (start + n)`. -/
-theorem sink_inorder_stream (start n : Nat) :
-    let fin := SinkState.init.onSeqs (consecutiveSeqs start (n + 1))
-    fin.received = n + 1 ∧
-    fin.missing = 0 ∧
-    fin.outOfOrder = 0 ∧
-    fin.highestSeq = some (start + n) := by
-  simp only [consecutiveSeqs, SinkState.onSeqs]
-  have hfirst : SinkState.init.onSeq start =
-      { received := 1, missing := 0, outOfOrder := 0, invalidMagic := 0, highestSeq := some start, missingSeqs := [] } := by
-    rfl
-  rw [hfirst]
-  have hrest := onSeqs_consecutive_from
-    { received := 1, missing := 0, outOfOrder := 0, invalidMagic := 0, highestSeq := some start, missingSeqs := [] }
-    start n rfl
-  dsimp only at hrest
-  refine ⟨by omega, hrest.2.1, hrest.2.2.1, hrest.2.2.2⟩
+theorem on_stamped_multi_session_reset (st : sink.SinkSeqState) (hi tx_ns : Std.U64)
+    (raw_rx_gap_ns : Option Std.U64)
+    (hhi : st.highest_seq = some hi)
+    (hge : hi.val ≥ 64) :
+    sink.SinkSeqState.on_stamped st 0#u64 tx_ns true raw_rx_gap_ns ⦃ ((outcome, tx_gap), st') =>
+      outcome = .SessionReset hi ∧
+      tx_gap = none ∧
+      st'.session_resets = st.session_resets.saturating_add 1#u64 ∧
+      st'.highest_seq = some 0#u64 ∧
+      st'.missing_window.len = 0#usize ∧
+      st'.out_of_order = st.out_of_order ⦄ := by
+  unfold sink.SinkSeqState.on_stamped sink.should_reset_session
+  simp only [hhi, ↓reduceIte, sink.SESSION_RESET_MIN_HI, sink.SESSION_RESET_IDLE_NS,
+    core.num.U64.saturating_add, core.option.Option.unwrap_or, lift]
+  have hge' : hi ≥ 64#u64 := by scalar_tac
+  cases raw_rx_gap_ns <;> simp only [hge', ↓reduceIte] <;> step*
 
-/-- Late-packet recovery conservation law:
-    when a previously skipped sequence number `s` arrives out of order (`s ≤ hi`, `s ∈ missingSeqs`),
-    `outOfOrder` increments by 1, `missing` decrements by 1, and `received + missing` is conserved. -/
-theorem sink_late_packet_conservation (st : SinkState) (hi seq : Nat)
-    (hhi : st.highestSeq = some hi)
-    (hle : seq ≤ hi)
-    (hmem : seq ∈ st.missingSeqs)
-    (hmiss_pos : 0 < st.missing) :
-    let st' := st.onSeq seq
-    st'.received = st.received + 1 ∧
-    st'.outOfOrder = st.outOfOrder + 1 ∧
-    st'.missing = st.missing - 1 ∧
-    st'.received + st'.missing = st.received + st.missing := by
-  unfold SinkState.onSeq
-  rw [hhi]
-  have hneq : (seq == hi + 1) = false := by
-    simp only [beq_eq_false_iff_ne]; omega
-  have hngt : ¬ (seq > hi + 1) := by omega
-  simp only [hneq, Bool.false_eq_true, ↓reduceIte, hngt, hmem, true_and]
-  omega
+theorem burst_tracker_flush_spec (bt : sink.BurstTrackerCore) :
+    sink.BurstTrackerCore.flush bt ⦃ (rec, bt') =>
+      bt'.active = false ∧
+      bt'.count = 0#u64 ∧
+      (rec.isSome = true ↔ bt.active = true ∧ bt.count.val ≥ 3) ⦄ := by
+  unfold sink.BurstTrackerCore.flush sink.BurstTrackerCore.new
+  cases hact : bt.active
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    step*
+  · simp only [↓reduceIte]
+    by_cases hc : bt.count ≥ 3#u64
+    · simp only [hc, ↓reduceIte]
+      step*
+    · simp only [hc, ↓reduceIte]
+      step*
 
-/-- Gap-skip conservation law:
-    when a packet arrives after a gap (`seq > hi + 1`), `received + missing` increases
-    by exactly `seq - hi` (1 received + `seq - hi - 1` newly missing). -/
-theorem sink_gap_skip_accounting (st : SinkState) (hi seq : Nat)
-    (hhi : st.highestSeq = some hi)
-    (hgap : seq > hi + 1) :
-    let st' := st.onSeq seq
-    st'.received = st.received + 1 ∧
-    st'.missing = st.missing + (seq - hi - 1) ∧
-    st'.received + st'.missing = st.received + st.missing + (seq - hi) ∧
-    st'.highestSeq = some seq := by
-  unfold SinkState.onSeq
-  rw [hhi]
-  have hneq : (seq == hi + 1) = false := by
-    simp only [beq_eq_false_iff_ne]; omega
-  simp only [hneq, Bool.false_eq_true, ↓reduceIte, hgap, true_and, and_true]
-  omega
-
-/-! ### End-to-End Pipeline Theorem (`Config` + `Wire` + `Sink`) -/
-
-/-- Process a raw UDP payload through `Wire.decodeStamped` and feed valid headers into `SinkState`,
-    mirroring `sink::run_sink_on_socket_with_stats` (`invalid_magic` increments on invalid headers). -/
-def processDatagram (st : SinkState) (payload : Array UInt8) : SinkState :=
-  match Sprinkler.Wire.decodeStamped payload with
-  | some hdr => st.onSeq hdr.seq.toNat
-  | none     => { st with received := st.received + 1, invalidMagic := st.invalidMagic + 1 }
-
-/-- Invalid stamped payloads always increment `invalidMagic` (enforced by `--expect-stamped` / `selftest`). -/
-theorem processDatagram_invalid_increments_magic (st : SinkState) (payload : Array UInt8)
-    (hnone : Sprinkler.Wire.decodeStamped payload = none) :
-    (processDatagram st payload).invalidMagic = st.invalidMagic + 1 ∧
-    (processDatagram st payload).received = st.received + 1 := by
-  unfold processDatagram
-  rw [hnone]
-  exact ⟨rfl, rfl⟩
-
-/-- End-to-end single-packet theorem: for any validated stamped configuration,
-    encoding a packet with `Wire.encodeStamped` produces a datagram of exact length `cfg.payloadBytes`
-    whose decoding always succeeds, increments `invalidMagic` by 0, and feeds `seq` cleanly into `SinkState`. -/
-theorem validated_stamped_datagram_roundtrip
-    (c cfg : Sprinkler.Config.CandidateConfig)
-    (hok : Sprinkler.Config.validateConfig c = .ok cfg)
-    (hmode : cfg.payloadMode = .stamped)
-    (seq txNs : UInt64) :
-    let buf := Array.replicate cfg.payloadBytes (0 : UInt8)
-    let pkt := Sprinkler.Wire.encodeStamped buf seq txNs
-    pkt.size = cfg.payloadBytes ∧
-    Sprinkler.Wire.decodeStamped pkt = some { seq, txNs } ∧
-    processDatagram SinkState.init pkt = SinkState.init.onSeq seq.toNat ∧
-    (processDatagram SinkState.init pkt).invalidMagic = 0 := by
-  have ⟨heq, hinv⟩ := Sprinkler.Config.validateConfig_sound c cfg hok
-  subst heq
-  have hlen : 20 ≤ cfg.payloadBytes := hinv.stamped_min_payload hmode
-  have hbuf : 20 ≤ (Array.replicate cfg.payloadBytes (0 : UInt8)).size := by
-    simpa using hlen
-  have hsz : (Sprinkler.Wire.encodeStamped (Array.replicate cfg.payloadBytes (0 : UInt8)) seq txNs).size =
-      cfg.payloadBytes := by
-    simp [Sprinkler.Wire.encodeStamped_size]
-  have hdec := Sprinkler.Wire.decode_encode_roundtrip
-    (Array.replicate cfg.payloadBytes (0 : UInt8)) seq txNs hbuf
-  refine ⟨hsz, hdec, ?_, ?_⟩
-  · unfold processDatagram; rw [hdec]
-  · unfold processDatagram; rw [hdec]; rfl
-
-end Sprinkler.Sink
+end SprinklerProofs.Sink

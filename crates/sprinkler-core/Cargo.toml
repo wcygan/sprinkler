@@ -1,0 +1,9 @@
+[package]
+name = "sprinkler-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure, no_std, Aeneas-verifiable core logic for sprinkler (wire codec, guardrails, pacer math, histogram, sink state machine, UTC calendar)"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aeneas)'] }
