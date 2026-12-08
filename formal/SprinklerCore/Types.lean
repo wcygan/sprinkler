@@ -20,6 +20,27 @@ set_option maxRecDepth 2048
 
 namespace sprinkler_core
 
+/-- [sprinkler_core::bimodal::HoldClass]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 15:0-22:1
+    Visibility: public -/
+@[discriminant isize]
+inductive bimodal.HoldClass where
+| TypeA : bimodal.HoldClass
+| BimodalVoid : bimodal.HoldClass
+| TypeB : bimodal.HoldClass
+
+/-- [sprinkler_core::bimodal::SawtoothVerifierCore]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 94:0-102:1
+    Visibility: public -/
+structure bimodal.SawtoothVerifierCore where
+  sample_count : Std.U64
+  lost_count : Std.U64
+  first_send_us : Std.U64
+  last_send_us : Std.U64
+  min_release_us : Std.U64
+  max_release_us : Std.U64
+  peak_delay_us : Std.U64
+
 /-- [sprinkler_core::correlate::AttributionClass]
     Source: 'crates/sprinkler-core/src/correlate.rs', lines 21:0-28:1
     Visibility: public -/

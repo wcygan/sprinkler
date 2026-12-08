@@ -1391,3 +1391,140 @@ fn correlate_py_synthetic_fault_injection_covers_all_six_classes() {
     assert_eq!(legacy["rx_missing_events"].as_u64(), Some(1));
     assert_eq!(legacy["rx_burst_count"].as_u64(), Some(1));
 }
+
+#[test]
+fn watch_ladder_loopback_e2e_bookmarks_only_non_duplicate_type_b() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = TempDir::new().expect("tempdir");
+    let out_path = dir.path().join("typeb-bookmarks.jsonl");
+
+    // Spin up a local HTTP/1.1 chunked mock server on 127.0.0.1:0 emitting authentic Ladder lines.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ladder server");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_stop = Arc::new(AtomicBool::new(false));
+    let server_stop_bg = Arc::clone(&server_stop);
+
+    let payload_body = concat!(
+        "b live-20261120-2300 20000 1795215600\n",
+        "v 100\n",
+        "h u 1795215700000 55 55000 chi,iowa,va f\n",
+        "h u 1795215707250 834 834511 chi,iowa,va f\n",
+        "h u 1795215711250 840 840000 chi,iowa,va p\n",
+        "r 1795215712 gw=1010 modem=3100\n",
+        ".\n"
+    );
+
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking listener");
+
+    let server_handle = thread::spawn(move || {
+        let mut served = 0u32;
+        while !server_stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut req_buf = [0u8; 512];
+                    let _ = conn.read(&mut req_buf);
+                    let headers = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/plain; charset=utf-8\r\n",
+                        "Transfer-Encoding: chunked\r\n",
+                        "\r\n"
+                    );
+                    let _ = conn.write_all(headers.as_bytes());
+                    let chunk_hdr = format!("{:x}\r\n", payload_body.len());
+                    let _ = conn.write_all(chunk_hdr.as_bytes());
+                    let _ = conn.write_all(payload_body.as_bytes());
+                    let _ = conn.write_all(b"\r\n0\r\n\r\n");
+                    let _ = conn.flush();
+                    served += 1;
+                    // Keep accepting reconnects cleanly until test signals stop.
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        served
+    });
+
+    let url = format!("http://{addr}/ladder/live");
+    let bin = env!("CARGO_BIN_EXE_sprinkler");
+    let child = Command::new(bin)
+        .args([
+            "watch-ladder",
+            "--url",
+            &url,
+            "--out",
+            out_path.to_str().unwrap(),
+            "--threshold-ms",
+            "250",
+            "--cooldown-secs",
+            "10",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sprinkler watch-ladder");
+
+    // Wait up to 3s for the bookmark to appear on disk (immediate flush + fsync).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(contents) = fs::read_to_string(&out_path)
+            && !contents.trim().is_empty()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Give it a brief moment to process any reconnect/duplicate lines, then send SIGINT.
+    thread::sleep(Duration::from_millis(200));
+    let _ = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    let output = child.wait_with_output().expect("wait watch-ladder");
+
+    server_stop.store(true, Ordering::Relaxed);
+    let served = server_handle.join().expect("join mock server");
+    assert!(served >= 1, "mock server should have served at least once");
+    assert!(
+        output.status.success(),
+        "watch-ladder should exit cleanly on SIGINT: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Re-read final bookmark file after graceful exit.
+    let raw = fs::read_to_string(&out_path).expect("read bookmarks file");
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid bookmark JSONL"))
+        .collect();
+
+    assert_eq!(
+        records.len(),
+        1,
+        "expected exactly 1 non-duplicate >=250ms bookmark, got: {records:?}"
+    );
+    let rec = &records[0];
+    assert_eq!(rec["unix_ns"].as_u64(), Some(1_795_215_707_250_000_000));
+    assert_eq!(rec["hold_class"].as_str(), Some("TypeB"));
+    assert_eq!(rec["peak_ms"].as_f64(), Some(834.511));
+    assert_eq!(rec["duration_ms"].as_f64(), Some(834.0));
+    assert_eq!(rec["settled"].as_bool(), Some(true));
+    assert_eq!(
+        rec["raw_line"].as_str(),
+        Some("h u 1795215707250 834 834511 chi,iowa,va f")
+    );
+    assert!(
+        rec["utc"].as_str().unwrap_or("").ends_with('Z'),
+        "utc must be RFC 3339 UTC: {:?}",
+        rec["utc"]
+    );
+}

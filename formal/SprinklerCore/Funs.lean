@@ -21,6 +21,175 @@ set_option maxRecDepth 2048
 
 namespace sprinkler_core
 
+/-- [sprinkler_core::bimodal::DEFAULT_VOID_LOW_US]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 8:0-8:45
+    Visibility: public -/
+@[global_simps, irreducible]
+def bimodal.DEFAULT_VOID_LOW_US : Std.U64 := 250000#u64
+
+/-- [sprinkler_core::bimodal::DEFAULT_TYPE_B_THRESHOLD_US]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 11:0-11:53
+    Visibility: public -/
+@[global_simps, irreducible]
+def bimodal.DEFAULT_TYPE_B_THRESHOLD_US : Std.U64 := 800000#u64
+
+/-- [sprinkler_core::bimodal::classify_hold_us]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 31:0-39:1
+    Visibility: public -/
+def bimodal.classify_hold_us
+  (peak_us : Std.U64) (type_b_threshold_us : Std.U64) (void_low_us : Std.U64) :
+  Result bimodal.HoldClass
+  := do
+  if peak_us >= type_b_threshold_us
+  then ok bimodal.HoldClass.TypeB
+  else
+    if peak_us >= void_low_us
+    then ok bimodal.HoldClass.BimodalVoid
+    else ok bimodal.HoldClass.TypeA
+
+/-- [sprinkler_core::bimodal::should_bookmark]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 49:0-66:1
+    Visibility: public -/
+def bimodal.should_bookmark
+  (event_unix_ns : Std.U64) (last_bookmark_unix_ns : Std.U64)
+  (cooldown_ns : Std.U64) (peak_us : Std.U64) (threshold_us : Std.U64) :
+  Result Bool
+  := do
+  if peak_us < threshold_us
+  then ok false
+  else
+    if last_bookmark_unix_ns = 0#u64
+    then ok true
+    else
+      if event_unix_ns < last_bookmark_unix_ns
+      then ok false
+      else
+        let i ← event_unix_ns - last_bookmark_unix_ns
+        ok (i >= cooldown_ns)
+
+/-- [sprinkler_core::bimodal::verify_sawtooth_pair_us]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 75:0-86:1
+    Visibility: public -/
+def bimodal.verify_sawtooth_pair_us
+  (send_a_us : Std.U64) (delay_a_us : Std.U64) (send_b_us : Std.U64)
+  (delay_b_us : Std.U64) (max_drain_window_us : Std.U64) :
+  Result Bool
+  := do
+  let ra ← lift (core.num.U64.saturating_add send_a_us delay_a_us)
+  let rb ← lift (core.num.U64.saturating_add send_b_us delay_b_us)
+  let diff ← if ra >= rb
+               then ra - rb
+               else rb - ra
+  ok (diff <= max_drain_window_us)
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::new]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 106:4-116:5
+    Visibility: public -/
+def bimodal.SawtoothVerifierCore.new
+  : Result bimodal.SawtoothVerifierCore := do
+  ok
+    {
+      sample_count := 0#u64,
+      lost_count := 0#u64,
+      first_send_us := 0#u64,
+      last_send_us := 0#u64,
+      min_release_us := 0#u64,
+      max_release_us := 0#u64,
+      peak_delay_us := 0#u64
+    }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::observe]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 120:4-147:5
+    Visibility: public -/
+def bimodal.SawtoothVerifierCore.observe
+  (self : bimodal.SawtoothVerifierCore) (send_us : Std.U64)
+  (delay_us : Std.U64) :
+  Result bimodal.SawtoothVerifierCore
+  := do
+  let release_us ← lift (core.num.U64.saturating_add send_us delay_us)
+  if self.sample_count = 0#u64
+  then
+    ok
+      {
+        self
+          with
+          sample_count := 1#u64,
+          first_send_us := send_us,
+          last_send_us := send_us,
+          min_release_us := release_us,
+          max_release_us := release_us,
+          peak_delay_us := delay_us
+      }
+  else
+    let i ←
+      if send_us < self.first_send_us
+      then ok send_us
+      else ok self.first_send_us
+    let i1 ←
+      if send_us > self.last_send_us
+      then ok send_us
+      else ok self.last_send_us
+    let i2 ←
+      if release_us < self.min_release_us
+      then ok release_us
+      else ok self.min_release_us
+    let i3 ←
+      if release_us > self.max_release_us
+      then ok release_us
+      else ok self.max_release_us
+    let i4 ←
+      if delay_us > self.peak_delay_us
+      then ok delay_us
+      else ok self.peak_delay_us
+    let i5 ← lift (core.num.U64.saturating_add self.sample_count 1#u64)
+    ok
+      {
+        self
+          with
+          sample_count := i5,
+          first_send_us := i,
+          last_send_us := i1,
+          min_release_us := i2,
+          max_release_us := i3,
+          peak_delay_us := i4
+      }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::observe_loss]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 151:4-153:5
+    Visibility: public -/
+def bimodal.SawtoothVerifierCore.observe_loss
+  (self : bimodal.SawtoothVerifierCore) :
+  Result bimodal.SawtoothVerifierCore
+  := do
+  let i ← lift (core.num.U64.saturating_add self.lost_count 1#u64)
+  ok { self with lost_count := i }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::drain_window_us]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 158:4-164:5
+    Visibility: public -/
+def bimodal.SawtoothVerifierCore.drain_window_us
+  (self : bimodal.SawtoothVerifierCore) : Result Std.U64 := do
+  if self.sample_count = 0#u64
+  then ok 0#u64
+  else ok (core.num.U64.saturating_sub self.max_release_us self.min_release_us)
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::is_zero_loss_sawtooth]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 169:4-173:5
+    Visibility: public -/
+def bimodal.SawtoothVerifierCore.is_zero_loss_sawtooth
+  (self : bimodal.SawtoothVerifierCore) (min_samples : Std.U64)
+  (max_drain_window_us : Std.U64) :
+  Result Bool
+  := do
+  if self.sample_count >= min_samples
+  then
+    if self.lost_count = 0#u64
+    then
+      let i ← bimodal.SawtoothVerifierCore.drain_window_us self
+      ok (i <= max_drain_window_us)
+    else ok false
+  else ok false
+
 /-- [sprinkler_core::correlate::classify_event]:
     Source: 'crates/sprinkler-core/src/correlate.rs', lines 62:0-79:1
     Visibility: public -/

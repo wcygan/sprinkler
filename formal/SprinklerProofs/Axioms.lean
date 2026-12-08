@@ -1,4 +1,5 @@
 import Lean
+import SprinklerProofs.Bimodal
 import SprinklerProofs.Correlate
 import SprinklerProofs.Guardrails
 import SprinklerProofs.Histogram
@@ -32,6 +33,17 @@ private def checkNoForbiddenAxioms (declName : Name) : CommandElabM Unit := do
 
 run_cmd do
   let theorems : List Name := [
+    `SprinklerProofs.Bimodal.classify_hold_partition,
+    `SprinklerProofs.Bimodal.classify_hold_never_panics,
+    `SprinklerProofs.Bimodal.should_bookmark_rejects_within_cooldown,
+    `SprinklerProofs.Bimodal.should_bookmark_rejects_below_threshold,
+    `SprinklerProofs.Bimodal.should_bookmark_accepts_after_cooldown,
+    `SprinklerProofs.Bimodal.should_bookmark_first_event,
+    `SprinklerProofs.Bimodal.should_bookmark_never_panics,
+    `SprinklerProofs.Bimodal.verify_sawtooth_pair_spec,
+    `SprinklerProofs.Bimodal.sawtooth_observe_bounds,
+    `SprinklerProofs.Bimodal.sawtooth_drain_window_spec,
+    `SprinklerProofs.Bimodal.is_zero_loss_sawtooth_sound,
     `SprinklerProofs.Correlate.classify_event_never_panics,
     `SprinklerProofs.Correlate.classify_rx_socket_drop_precedence,
     `SprinklerProofs.Correlate.classify_late_tx_precedence,
