@@ -27,12 +27,18 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Unit & E2E tests
+      - name: Unit & E2E tests (Linux)
+        if: runner.os == 'Linux'
         run: cargo test --workspace -- --test-threads=1
-      - name: Release selftest
+      - name: Unit tests (macOS VM — avoids virtualized timer coalescing in loopback E2E)
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --lib
+      - name: Release build & selftest
         run: |
           cargo build --release
-          ./target/release/sprinkler selftest --duration 2s --interval 2.5ms --json
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            ./target/release/sprinkler selftest --duration 2s --interval 2.5ms --json
+          fi
 
   aeneas-drift:
     name: Aeneas extraction drift check
@@ -42,8 +48,9 @@ jobs:
       CHARON_RUST_TOOLCHAIN: nightly-2026-11-25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly-2026-11-25
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-11-25
           components: rustc-dev, llvm-tools, rust-src
       - name: Cache prebuilt Charon + Aeneas
         id: aeneas-cache

@@ -182,7 +182,7 @@ max_wire_kbps = 1000.0
 
 [telemetry]
 report_interval = "0s"
-long_gap_multiplier = 1.01
+long_gap_multiplier = 1.0001
 max_long_gap_pct = 100.0
 gap_log_path = "{gap_log}"
 "#,
