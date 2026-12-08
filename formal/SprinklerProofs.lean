@@ -5,3 +5,4 @@ import SprinklerProofs.Pacer
 import SprinklerProofs.Sink
 import SprinklerProofs.Time
 import SprinklerProofs.Wire
+import SprinklerProofs.Axioms

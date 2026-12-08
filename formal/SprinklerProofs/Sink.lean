@@ -102,6 +102,7 @@ theorem on_stamped_multi_session_reset (st : sink.SinkSeqState) (hi tx_ns : Std.
   have hge' : hi ≥ 64#u64 := by scalar_tac
   cases raw_rx_gap_ns <;> simp only [hge', ↓reduceIte] <;> step*
 
+@[step]
 theorem burst_tracker_flush_spec (bt : sink.BurstTrackerCore) :
     sink.BurstTrackerCore.flush bt ⦃ (rec, bt') =>
       bt'.active = false ∧
@@ -117,5 +118,68 @@ theorem burst_tracker_flush_spec (bt : sink.BurstTrackerCore) :
       step*
     · simp only [hc, ↓reduceIte]
       step*
+
+/-- Complete transition specification for `BurstTrackerCore.observe`:
+    never panics, opens a new burst (`count = 2`) on the first compressed gap,
+    increments `count` on consecutive compressed gaps, and flushes cleanly when
+    a normal gap (`gap_ns ≥ threshold_ns`) ends an active burst. -/
+theorem burst_tracker_observe_spec
+    (bt : sink.BurstTrackerCore) (gap_ns threshold_ns : Std.U64)
+    (prev_seq cur_seq : Option Std.U64) (prev_t_ns cur_t_ns prev_unix_ns : Std.U64)
+    (prev_tx_ns cur_tx_ns : Option Std.U64) :
+    sink.BurstTrackerCore.observe bt gap_ns threshold_ns prev_seq cur_seq
+      prev_t_ns cur_t_ns prev_unix_ns prev_tx_ns cur_tx_ns ⦃ (rec, bt') =>
+      if gap_ns < threshold_ns then
+        rec = none ∧ bt'.active = true ∧
+        (if bt.active then bt'.count = bt.count.saturating_add 1#u64 else bt'.count = 2#u64)
+      else
+        bt'.active = false ∧
+        (rec.isSome = true ↔ bt.active = true ∧ bt.count.val ≥ 3) ⦄ := by
+  unfold sink.BurstTrackerCore.observe
+  simp only [core.num.U64.saturating_add, lift]
+  by_cases hlt : gap_ns < threshold_ns
+  · simp only [hlt, ↓reduceIte]
+    cases hact : bt.active <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> step*
+  · simp only [hlt, ↓reduceIte]
+    cases hact : bt.active <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> step*
+
+/-- Large gap-skip (`seq > hi + 1` with `gap > 1024`): skips inserting into `missing_window`
+    (preserving `st.missing_window` unchanged without overflowing capacity), advances
+    `highest_seq` to `seq`, increments `received` by 1 and `missing` by `gap`, and leaves
+    `out_of_order` unchanged. -/
+theorem on_stamped_large_gap_skip (st : sink.SinkSeqState) (hi seq tx_ns : Std.U64)
+    (raw_rx_gap_ns : Option Std.U64)
+    (hhi : st.highest_seq = some hi)
+    (hgap_gt : seq.val > hi.val + 1025) :
+    sink.SinkSeqState.on_stamped st seq tx_ns false raw_rx_gap_ns ⦃ ((outcome, _), st') =>
+      ∃ first last gap,
+        outcome = .GapSkipped first last gap ∧
+        first.val = hi.val + 1 ∧
+        last.val = seq.val - 1 ∧
+        gap.val = seq.val - hi.val - 1 ∧
+        st'.received = st.received.saturating_add 1#u64 ∧
+        st'.missing = st.missing.saturating_add gap ∧
+        st'.highest_seq = some seq ∧
+        st'.missing_window = st.missing_window ∧
+        st'.out_of_order = st.out_of_order ⦄ := by
+  unfold sink.SinkSeqState.on_stamped sink.should_reset_session
+  simp only [hhi, Bool.false_eq_true, ↓reduceIte, sink.MISSING_WINDOW_CAP,
+    core.num.U64.saturating_add, core.num.U64.saturating_sub, lift]
+  have hne : seq ≠ UScalar.saturating_add hi 1#u64 := by
+    intro heq
+    have hsat_val : (UScalar.saturating_add hi 1#u64).val ≤ hi.val + 1 := by
+      simp only [UScalar.saturating_add, UScalar.val, BitVec.toNat_ofNat, UScalar.max]
+      have h2 : 2 ^ UScalarTy.U64.numBits = 18446744073709551616 := rfl
+      have h1v : (1#u64).bv.toNat = 1 := rfl
+      rw [h2, h1v]
+      omega
+    have : seq.val = (UScalar.saturating_add hi 1#u64).val := congrArg UScalar.val heq
+    omega
+  have hgt : seq > hi := by scalar_tac
+  have hcap : (UScalar.cast UScalarTy.U64 1024#usize).val = 1024 := by
+    have h1024 : (1024#usize).val = 1024 := by scalar_tac
+    simp only [UScalar.cast, UScalar.val, BitVec.zeroExtend, BitVec.toNat_setWidth] at h1024 ⊢
+    rw [h1024]; rfl
+  cases st.last_tx_ns <;> step*
 
 end SprinklerProofs.Sink
