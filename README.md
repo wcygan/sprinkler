@@ -40,7 +40,9 @@ Core pure logic (`wire`, `config`, `pacer`, `sink`) has a companion Lean 4 proof
 - **Only target an IP/port you own or explicitly control.** A zero-server setup is an unused UDP port blocked by a cloud firewall/NSG (for example, Azure NSG default `DenyAllInBound` or `nftables drop`), verified once with `sprinkler probe --config sprinkler.toml` to confirm zero ICMP `Port Unreachable` replies.
 - **Avoid low-TTL dropping:** Never set small TTL values to drop packets inside an ISP's network (`ttl < 8` is rejected by configuration validation).
 - **Keep `dscp = "cs1"`** so local router queues (CAKE / FQ-CoDel) always place interactive traffic ahead of `sprinkler`.
+- **macOS timer-coalescing protection:** On macOS, `sprinkler` requests `QOS_CLASS_USER_INTERACTIVE` (`src/qos.rs`, unprivileged `<pthread/qos.h>` API) on the TX/RX thread so headless SSH or `launchd` sessions are not demoted into background timer-coalescing buckets (`--spin-lead 500us` achieves ~`12%` CPU at `1667us` and ~`1.3%` CPU at `2.5ms` with zero long gaps).
 - **Linux hosts pace best:** On Linux, `sprinkler` achieves sub-50 µs pacing precision with minimal CPU; optional `chrt -f 50` (or `CAP_SYS_NICE`) further eliminates scheduling jitter under heavy system load.
+- **Post-run event correlation:** Use `python3 tools/correlate.py --gap-log tx.jsonl --event-log rx.jsonl [--stalls stalls.csv]` (zero external dependencies) to classify events into host TX pauses, path drops (`missing_seq`), and zero-loss network holds (`rx_long_gap` + `rx_burst`).
 
 ## License
 

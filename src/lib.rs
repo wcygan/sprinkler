@@ -3,6 +3,7 @@ pub mod duration;
 pub mod net;
 pub mod pacer;
 pub mod probe;
+pub mod qos;
 pub mod selftest;
 pub mod sink;
 pub mod time;

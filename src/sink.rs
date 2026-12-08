@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::pacer::{GapHistogram, GapRing};
+use crate::qos::elevate_thread_qos;
 use crate::time::{format_utc_rfc3339, unix_now_ns};
 use crate::wire::decode_stamped;
 
@@ -340,6 +341,7 @@ pub fn run_sink_on_socket_with_stats(
     shutdown: Arc<AtomicBool>,
     stats: Arc<LiveSinkStats>,
 ) -> io::Result<SinkSummary> {
+    let _ = elevate_thread_qos();
     let local_addr = socket.local_addr()?;
     let event_logger = match &opts.event_log_path {
         Some(path) => Some(spawn_event_logger(path.clone())?),

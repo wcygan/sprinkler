@@ -20,12 +20,14 @@
 - `src/pacer.rs` — `PacerSchedule` slip policy, zero-alloc `GapHistogram`, atomic stats + `GapRing`, gap logger, dedicated TX loop
 - `src/probe.rs` — opt-in connected-UDP pre-flight check (`sprinkler probe`) for ICMP `Port Unreachable` / echo detection
 - `src/sink.rs` — synchronous `std::net::UdpSocket` test receiver with bounded-memory `GapHistogram`s, UTC window metadata, and optional uncapped `--event-log` JSONL (`missing_seq`, `late_recovery`, `rx_long_gap`, `rx_burst`)
+- `src/qos.rs` — best-effort macOS `QOS_CLASS_USER_INTERACTIVE` thread QoS hint (unprivileged, prevents headless SSH/`launchd` timer coalescing)
 - `src/selftest.rs` — one-command loopback verification (`127.0.0.1:0`)
 - `src/ui.rs` — ANSI-colored CLI output (TTY & `NO_COLOR` aware)
 - `src/tui.rs` — live `ratatui` dashboards for `run` and `sink`
 - `src/main.rs` — `clap` CLI (`run`, `check`, `probe`, `sink`, `selftest`) and `ctrlc` signal handling
 - `tests/e2e.rs` — loopback E2E, `IP_TOS` readback, uncapped gap log, cancellation, and two-process CLI tests
 - `formal/SprinklerProofs/` — Lean 4 (`v4.36.0`) proofs mirroring `Wire`, `Config`, `Pacer`, and `Sink`
+- `tools/correlate.py` — zero-dependency UTC correlation helper separating host TX pauses, path drops (`missing_seq`), and zero-loss holds (`rx_long_gap` + `rx_burst`) against optional external stall logs
 
 ## Keeping Lean Proofs in Sync
 

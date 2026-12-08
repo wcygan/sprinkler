@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::config::{EffectiveConfig, MAX_PAYLOAD_BYTES, PayloadMode};
 use crate::net::create_tx_socket;
+use crate::qos::elevate_thread_qos;
 use crate::time::{format_utc_rfc3339, unix_now_ns};
 use crate::wire::encode_stamped;
 
@@ -343,6 +344,7 @@ pub fn run_pacer_with_stats(
     stats: Arc<LiveStats>,
     enable_progress: bool,
 ) -> io::Result<RunSummary> {
+    let _ = elevate_thread_qos();
     let (socket, applied_tos) = create_tx_socket(cfg.bind_addr, cfg.dscp, cfg.ttl)?;
 
     let gap_logger = match &cfg.gap_log_path {
