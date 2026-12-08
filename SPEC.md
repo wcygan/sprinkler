@@ -218,8 +218,9 @@ Every change must pass:
 3. **Two-process CLI smoke test:**
    - Spawns compiled `sprinkler sink --bind 127.0.0.1:<port> --duration 4s --expect-interval 2.5ms --expect-bytes 41` and `sprinkler run --config <temp.toml> --duration 2s --strict` as separate OS processes and verifies both exit `0`.
    - Runs `sprinkler selftest --duration 3s` directly and verifies exit `0`.
-4. **Formal proofs (`cd formal && lake build`):**
-   - Machine-checked Lean 4 proofs (`formal/SprinklerProofs/{Wire,Config,Pacer,Sink}.lean`) covering big-endian header round-trip, DSCP encoding, config safety guardrails, `auto` `spin_lead` non-pure-spin clamping, no-catch-up-burst slip policy, uncapped gap-log exactness, sink sequence/recovery conservation laws, and invalid-magic accounting — with zero `sorry`s and zero custom axioms.
+4. **Formal verification (`./scripts/extract-aeneas.sh` + `cd formal && lake build`):**
+   - `crates/sprinkler-core` (`#![no_std]`, zero dependencies) is extracted directly from Rust MIR into `formal/SprinklerCore/{Types,Funs}.lean` via Charon + Aeneas with zero external axioms.
+   - Machine-checked Lean 4 proofs (`formal/SprinklerProofs/{Guardrails,Histogram,Pacer,Sink,Time,Wire}.lean`) verify big-endian header round-trip, DSCP encoding, guardrail panic-freedom and soundness, `auto` `spin_lead` clamping, no-catch-up-burst slip policy, `GapHistogram` bounds, `MissingWindow` capacity, `--multi-session` resets, `BurstTrackerCore::flush`, and UTC calendar ranges — with zero `sorry`s and zero custom axioms.
 
 ---
 
@@ -230,7 +231,7 @@ Every change must pass:
 - `ratatui` + `crossterm` for live interactive terminal dashboards (`run` / `sink`)
 - `clap` (`derive`) for CLI parsing
 - `serde` (`derive`) + `toml` + `serde_json` for `sprinkler.toml` and JSON/JSONL telemetry
-- Built-in duration parser (`src/duration.rs`) for fractional durations like `"2.5ms"`, `"1667us"`, `"2h"`
+- Built-in duration parser (`crates/sprinkler-cli/src/duration.rs`) for fractional durations like `"2.5ms"`, `"1667us"`, `"2h"`
 
 ---
 

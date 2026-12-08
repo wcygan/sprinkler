@@ -5,12 +5,16 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use sprinkler_core::guardrails::{
+    self as core_guardrails, GuardrailError, PayloadModeCore, RawGuardrails, SpinLeadModeCore,
+};
+
 use crate::duration::{format_duration, parse_duration};
 use crate::wire::HEADER_LEN;
 
-pub const HARD_MIN_INTERVAL: Duration = Duration::from_micros(200);
-pub const MAX_PAYLOAD_BYTES: usize = 1200;
-pub const MIN_TTL: u32 = 8;
+pub const HARD_MIN_INTERVAL: Duration = Duration::from_nanos(core_guardrails::HARD_MIN_INTERVAL_NS);
+pub const MAX_PAYLOAD_BYTES: usize = core_guardrails::MAX_PAYLOAD_BYTES;
+pub const MIN_TTL: u32 = core_guardrails::MIN_TTL;
 
 /// Platform-specific default spin lead when `spin_lead = "auto"`.
 pub fn auto_spin_lead() -> Duration {
@@ -103,7 +107,7 @@ impl Dscp {
 
     /// Returns the 8-bit IPv4 TOS / IPv6 TCLASS byte (`codepoint << 2`, ECN bits = 0).
     pub fn tos_byte(self) -> u8 {
-        self.0 << 2
+        core_guardrails::dscp_to_tos(self.0)
     }
 
     /// Hex string representation of the TOS byte, e.g. `"0x20"`.
@@ -187,13 +191,10 @@ impl SpinLeadSpec {
     pub fn resolved(self, interval: Duration) -> (Duration, bool) {
         match self {
             SpinLeadSpec::Auto => {
-                let base = auto_spin_lead();
-                let cap = interval / 2;
-                if base > cap {
-                    (cap, true)
-                } else {
-                    (base, false)
-                }
+                let base_ns = auto_spin_lead().as_nanos().min(u64::MAX as u128) as u64;
+                let interval_ns = interval.as_nanos().min(u64::MAX as u128) as u64;
+                let (ns, clamped) = core_guardrails::clamp_auto_spin_lead(base_ns, interval_ns);
+                (Duration::from_nanos(ns), clamped)
             }
             SpinLeadSpec::Explicit(d) => (d, false),
         }
@@ -554,11 +555,10 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// Computes IP+UDP wire packet size in bytes.
+/// Computes IP+UDP wire packet size in bytes via `sprinkler-core`.
 /// IPv4 header = 20 B, IPv6 header = 40 B, UDP header = 8 B.
 pub fn wire_packet_bytes(payload_bytes: usize, is_ipv6: bool) -> usize {
-    let ip_hdr = if is_ipv6 { 40 } else { 20 };
-    payload_bytes + ip_hdr + 8
+    core_guardrails::wire_packet_bytes(payload_bytes, is_ipv6)
 }
 
 /// Computes IP+UDP wire bitrate in kbps (decimal kilobits per second, 1000 bits/kb).
@@ -833,6 +833,49 @@ pub fn resolve_and_validate(
             ttl, MIN_TTL
         )));
     }
+
+    // Cross-check all core safety invariants through the Aeneas-verified validator.
+    let core_raw = RawGuardrails {
+        min_interval_ns: min_interval.as_nanos().min(u64::MAX as u128) as u64,
+        interval_ns: interval.as_nanos().min(u64::MAX as u128) as u64,
+        payload_bytes,
+        payload_mode: match raw.pacing.payload_mode {
+            PayloadMode::Stamped => PayloadModeCore::Stamped,
+            PayloadMode::Zero => PayloadModeCore::Zero,
+        },
+        is_ipv6,
+        spin_lead: match spin_lead_spec {
+            SpinLeadSpec::Auto => SpinLeadModeCore::Auto {
+                platform_default_ns: auto_spin_lead().as_nanos().min(u64::MAX as u128) as u64,
+            },
+            SpinLeadSpec::Explicit(d) => SpinLeadModeCore::Explicit {
+                ns: d.as_nanos().min(u64::MAX as u128) as u64,
+            },
+        },
+        duration_ns: duration.map(|d| d.as_nanos().min(u64::MAX as u128) as u64),
+        allow_infinite: raw.pacing.allow_infinite,
+        dscp_codepoint: dscp.codepoint(),
+        ttl: raw.network.ttl,
+    };
+    let core_valid = core_guardrails::validate_guardrails(core_raw).map_err(|err| {
+        let msg = match err {
+            GuardrailError::MinIntervalBelowHardFloor => "min_interval below hard floor",
+            GuardrailError::IntervalBelowMinInterval => "interval below min_interval",
+            GuardrailError::PayloadBytesOutOfRange => "payload_bytes out of range",
+            GuardrailError::StampedPayloadTooShort => "stamped payload too short",
+            GuardrailError::ExplicitSpinLeadExceedsInterval => {
+                "explicit spin_lead exceeds interval"
+            }
+            GuardrailError::InfiniteDurationNotAllowed => "infinite duration not allowed",
+            GuardrailError::ZeroDuration => "duration must be > 0",
+            GuardrailError::DscpOutOfRange => "dscp out of range",
+            GuardrailError::TtlOutOfRange => "ttl out of range",
+        };
+        ConfigError::Validation(msg.to_string())
+    })?;
+    debug_assert_eq!(core_valid.wire_bytes, wire_bytes);
+    debug_assert_eq!(core_valid.tos_byte, dscp.tos_byte());
+    debug_assert_eq!(core_valid.pure_spin, pure_spin);
 
     // 9. Validate telemetry
     let report_interval = parse_duration(&raw.telemetry.report_interval).map_err(|e| {

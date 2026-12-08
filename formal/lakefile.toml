@@ -1,6 +1,15 @@
 name = "sprinkler_proofs"
 version = "0.1.0"
-defaultTargets = ["SprinklerProofs"]
+defaultTargets = ["SprinklerCore", "SprinklerProofs"]
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/AeneasVerif/aeneas"
+rev = "0a8562fa5bf989a4ecfd7d89af51f6b70509142b"
+subDir = "backends/lean"
+
+[[lean_lib]]
+name = "SprinklerCore"
 
 [[lean_lib]]
 name = "SprinklerProofs"

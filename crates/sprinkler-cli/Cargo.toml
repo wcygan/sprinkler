@@ -1,0 +1,21 @@
+[package]
+name = "sprinkler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight, constant-cadence, one-way UDP packet pacer"
+readme = "../../README.md"
+
+[dependencies]
+sprinkler-core = { path = "../sprinkler-core" }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+ctrlc = { version = "3", features = ["termination"] }
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
