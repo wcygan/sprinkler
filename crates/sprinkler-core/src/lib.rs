@@ -12,5 +12,6 @@ pub mod histogram;
 pub mod pacer;
 pub mod rx_classify;
 pub mod sink;
+pub mod sweep;
 pub mod time;
 pub mod wire;

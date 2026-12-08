@@ -5,6 +5,7 @@ import SprinklerProofs.Histogram
 import SprinklerProofs.Pacer
 import SprinklerProofs.RxClassify
 import SprinklerProofs.Sink
+import SprinklerProofs.Sweep
 import SprinklerProofs.Time
 import SprinklerProofs.Wire
 
@@ -64,6 +65,13 @@ run_cmd do
     `SprinklerProofs.Sink.on_stamped_large_gap_skip,
     `SprinklerProofs.Sink.burst_tracker_flush_spec,
     `SprinklerProofs.Sink.burst_tracker_observe_spec,
+    `SprinklerProofs.Sweep.arm_for_block_spec,
+    `SprinklerProofs.Sweep.arm_for_block_pair_covers_both_arms,
+    `SprinklerProofs.Sweep.arm_for_block_alternates_adjacent_pairs,
+    `SprinklerProofs.Sweep.latin_square_arm_spec,
+    `SprinklerProofs.Sweep.latin_square_two_arms_eq_arm_for_block,
+    `SprinklerProofs.Sweep.validate_sweep_arm_preserves_guardrails,
+    `SprinklerProofs.Sweep.pacing_gate_passed_sound,
     `SprinklerProofs.Time.civil_from_days_valid_range,
     `SprinklerProofs.Time.unix_ns_to_utc_parts_valid,
     `SprinklerProofs.Wire.encode_decode_stamped_roundtrip,

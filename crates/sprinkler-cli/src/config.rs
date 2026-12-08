@@ -386,6 +386,35 @@ pub struct EffectiveConfig {
 }
 
 impl EffectiveConfig {
+    /// Converts this resolved configuration into a `sprinkler_core::guardrails::RawGuardrails`
+    /// template suitable for `sprinkler_core::sweep::validate_sweep_arm`.
+    pub fn to_core_raw_guardrails(&self) -> RawGuardrails {
+        RawGuardrails {
+            min_interval_ns: self.min_interval.as_nanos().min(u64::MAX as u128) as u64,
+            interval_ns: self.interval.as_nanos().min(u64::MAX as u128) as u64,
+            payload_bytes: self.payload_bytes,
+            payload_mode: match self.payload_mode {
+                PayloadMode::Stamped => PayloadModeCore::Stamped,
+                PayloadMode::Zero => PayloadModeCore::Zero,
+            },
+            is_ipv6: self.target_addr.is_ipv6(),
+            spin_lead: match self.spin_lead_spec {
+                SpinLeadSpec::Auto => SpinLeadModeCore::Auto {
+                    platform_default_ns: auto_spin_lead().as_nanos().min(u64::MAX as u128) as u64,
+                },
+                SpinLeadSpec::Explicit(d) => SpinLeadModeCore::Explicit {
+                    ns: d.as_nanos().min(u64::MAX as u128) as u64,
+                },
+            },
+            duration_ns: self
+                .duration
+                .map(|d| d.as_nanos().min(u64::MAX as u128) as u64),
+            allow_infinite: self.allow_infinite,
+            dscp_codepoint: self.dscp.codepoint(),
+            ttl: self.ttl,
+        }
+    }
+
     /// Human-readable summary used by `check` and `run --dry-run`.
     pub fn format_summary(&self) -> String {
         let src = self
