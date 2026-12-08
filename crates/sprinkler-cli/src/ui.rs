@@ -139,6 +139,11 @@ pub fn format_config_pretty(cfg: &EffectiveConfig, header: &str) -> String {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "disabled".to_string());
+    let tx_log = cfg
+        .tx_log_path
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "disabled".to_string());
     let family = if cfg.target_addr.is_ipv6() {
         "IPv6"
     } else {
@@ -199,11 +204,12 @@ pub fn format_config_pretty(cfg: &EffectiveConfig, header: &str) -> String {
         row(
             "telemetry",
             format!(
-                "report={}, long_gap={}x, max_long_gap={}%, gap_log={}",
+                "report={}, long_gap={}x, max_long_gap={}%, gap_log={}, tx_log={}",
                 format_duration(cfg.report_interval),
                 cfg.long_gap_multiplier,
                 cfg.max_long_gap_pct,
-                gap_log
+                gap_log,
+                tx_log
             ),
         ),
     ]
@@ -289,6 +295,12 @@ pub fn format_run_summary_pretty(s: &RunSummary, max_long_gap_pct: f64) -> Strin
     if let Some(entries) = s.gap_log_entries {
         lines.push(row(
             "gap_log",
+            format!("{} entries flushed", p.green(&entries.to_string())),
+        ));
+    }
+    if let Some(entries) = s.tx_log_entries {
+        lines.push(row(
+            "tx_log",
             format!("{} entries flushed", p.green(&entries.to_string())),
         ));
     }

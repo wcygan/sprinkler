@@ -1,4 +1,5 @@
 import Lean
+import SprinklerProofs.Correlate
 import SprinklerProofs.Guardrails
 import SprinklerProofs.Histogram
 import SprinklerProofs.Pacer
@@ -30,6 +31,19 @@ private def checkNoForbiddenAxioms (declName : Name) : CommandElabM Unit := do
 
 run_cmd do
   let theorems : List Name := [
+    `SprinklerProofs.Correlate.classify_event_never_panics,
+    `SprinklerProofs.Correlate.classify_rx_socket_drop_precedence,
+    `SprinklerProofs.Correlate.classify_late_tx_precedence,
+    `SprinklerProofs.Correlate.classify_vm_read_delay_precedence,
+    `SprinklerProofs.Correlate.classify_wire_loss_h4_precedence,
+    `SprinklerProofs.Correlate.classify_wire_burst_h3_precedence,
+    `SprinklerProofs.Correlate.classify_clean_sound,
+    `SprinklerProofs.Correlate.wire_attribution_sound,
+    `SprinklerProofs.Correlate.wire_and_host_disjoint,
+    `SprinklerProofs.Correlate.compute_send_late_us_spec,
+    `SprinklerProofs.Correlate.compute_gap_excess_us_spec,
+    `SprinklerProofs.Correlate.compute_burst_compression_us_spec,
+    `SprinklerProofs.Correlate.is_compressed_burst_sound,
     `SprinklerProofs.Guardrails.validate_guardrails_sound,
     `SprinklerProofs.Guardrails.dscp_to_tos_spec,
     `SprinklerProofs.Guardrails.clamp_auto_spin_lead_spec,
