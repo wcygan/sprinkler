@@ -1,15 +1,25 @@
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use clap::{Args, Parser, Subcommand};
-use tokio::sync::watch;
 
 use sprinkler::config::{ConfigOverrides, load_raw_config, resolve_and_validate};
 use sprinkler::duration::parse_duration;
-use sprinkler::pacer::run_pacer;
+use sprinkler::pacer::{LiveStats, run_pacer_with_stats};
 use sprinkler::selftest::run_selftest;
-use sprinkler::sink::{SinkOptions, run_sink};
+use sprinkler::sink::{
+    LiveSinkStats, SinkOptions, bind_sink_socket, run_sink_on_socket_with_stats,
+};
+use sprinkler::tui::{run_pacer_tui, run_sink_tui};
+use sprinkler::ui::{
+    format_config_pretty, format_run_summary_pretty, format_selftest_pretty,
+    format_sink_summary_pretty,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -28,7 +38,7 @@ enum Command {
     Run(RunArgs),
     /// Validate sprinkler.toml, print resolved effective config and exact wire bitrate.
     Check(CheckArgs),
-    /// Run the async Tokio UDP test receiver for local or LAN verification.
+    /// Run the synchronous UDP test receiver for local or LAN verification.
     Sink(SinkArgs),
     /// One-command, zero-network end-to-end local verification.
     Selftest(SelftestArgs),
@@ -66,6 +76,9 @@ struct RunArgs {
     /// Print final run summary as a single JSON object to stdout
     #[arg(long)]
     json: bool,
+    /// Disable the interactive ratatui dashboard even when attached to a TTY
+    #[arg(long)]
+    no_tui: bool,
 }
 
 #[derive(Debug, Args)]
@@ -116,6 +129,9 @@ struct SinkArgs {
     /// Emit structured summary JSON to stdout
     #[arg(long)]
     json: bool,
+    /// Disable the interactive ratatui dashboard even when attached to a TTY
+    #[arg(long)]
+    no_tui: bool,
 }
 
 #[derive(Debug, Args)]
@@ -140,42 +156,23 @@ struct SelftestArgs {
     json: bool,
 }
 
-fn spawn_signal_watcher() -> watch::Receiver<bool> {
-    let (tx, rx) = watch::channel(false);
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sigterm = signal(SignalKind::terminate()).ok();
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = async {
-                    if let Some(ref mut s) = sigterm {
-                        s.recv().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-        let _ = tx.send(true);
+fn install_signal_flag() -> Arc<AtomicBool> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let _ = ctrlc::set_handler(move || {
+        flag.store(true, Ordering::Relaxed);
     });
-    rx
+    shutdown
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
         Command::Check(args) => handle_check(args),
-        Command::Run(args) => handle_run(args).await,
-        Command::Sink(args) => handle_sink(args).await,
-        Command::Selftest(args) => handle_selftest(args).await,
+        Command::Run(args) => handle_run(args),
+        Command::Sink(args) => handle_sink(args),
+        Command::Selftest(args) => handle_selftest(args),
     }
 }
 
@@ -198,7 +195,7 @@ fn handle_check(args: CheckArgs) -> ExitCode {
     };
     match resolve_and_validate(raw, src, &overrides) {
         Ok(cfg) => {
-            println!("{}", cfg.format_summary());
+            println!("{}", format_config_pretty(&cfg, "VALID"));
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -208,7 +205,7 @@ fn handle_check(args: CheckArgs) -> ExitCode {
     }
 }
 
-async fn handle_run(args: RunArgs) -> ExitCode {
+fn handle_run(args: RunArgs) -> ExitCode {
     let (raw, src) = match load_raw_config(args.config.as_deref()) {
         Ok(v) => v,
         Err(e) => {
@@ -234,12 +231,54 @@ async fn handle_run(args: RunArgs) -> ExitCode {
     };
 
     if args.dry_run {
-        println!("{}", cfg.format_summary());
+        println!("{}", format_config_pretty(&cfg, "DRY-RUN"));
         return ExitCode::SUCCESS;
     }
 
-    let shutdown_rx = spawn_signal_watcher();
-    match run_pacer(cfg, shutdown_rx, true).await {
+    let shutdown = install_signal_flag();
+    let use_tui = !args.json && !args.no_tui && std::io::stdout().is_terminal();
+    let max_long_gap_pct = cfg.max_long_gap_pct;
+
+    let result = if use_tui {
+        let stats = Arc::new(LiveStats::default());
+        let done = Arc::new(AtomicBool::new(false));
+
+        let tx_cfg = cfg.clone();
+        let tx_shutdown = Arc::clone(&shutdown);
+        let tx_stats = Arc::clone(&stats);
+        let tx_done = Arc::clone(&done);
+
+        let tx_handle = match thread::Builder::new()
+            .name("sprinkler-tx".to_string())
+            .spawn(move || {
+                let res = run_pacer_with_stats(tx_cfg, tx_shutdown, tx_stats, false);
+                tx_done.store(true, Ordering::Relaxed);
+                res
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("error: failed to spawn TX thread: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+
+        if let Err(e) = run_pacer_tui(&cfg, stats, Arc::clone(&shutdown), done) {
+            eprintln!("warning: TUI exited early: {}", e);
+        }
+
+        match tx_handle.join() {
+            Ok(r) => r,
+            Err(_) => {
+                eprintln!("error: TX thread panicked");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let stats = Arc::new(LiveStats::default());
+        run_pacer_with_stats(cfg, shutdown, stats, true)
+    };
+
+    match result {
         Ok(summary) => {
             if args.json {
                 match serde_json::to_string(&summary) {
@@ -250,7 +289,7 @@ async fn handle_run(args: RunArgs) -> ExitCode {
                     }
                 }
             } else {
-                println!("{}", summary.format_human());
+                println!("{}", format_run_summary_pretty(&summary, max_long_gap_pct));
             }
 
             if args.strict && !summary.strict_passed {
@@ -270,7 +309,7 @@ async fn handle_run(args: RunArgs) -> ExitCode {
     }
 }
 
-async fn handle_sink(args: SinkArgs) -> ExitCode {
+fn handle_sink(args: SinkArgs) -> ExitCode {
     let duration = match args.duration {
         Some(ref s) => match parse_duration(s) {
             Ok(d) if !d.is_zero() => Some(d),
@@ -311,8 +350,57 @@ async fn handle_sink(args: SinkArgs) -> ExitCode {
         max_loss_pct: args.max_loss_pct,
     };
 
-    let shutdown_rx = spawn_signal_watcher();
-    match run_sink(opts, shutdown_rx).await {
+    let (socket, _) = match bind_sink_socket(opts.bind) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: failed to bind sink socket {}: {}", opts.bind, e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let shutdown = install_signal_flag();
+    let use_tui = !args.json && !args.no_tui && std::io::stdout().is_terminal();
+
+    let result = if use_tui {
+        let stats = Arc::new(LiveSinkStats::default());
+        let done = Arc::new(AtomicBool::new(false));
+
+        let rx_opts = opts.clone();
+        let rx_shutdown = Arc::clone(&shutdown);
+        let rx_stats = Arc::clone(&stats);
+        let rx_done = Arc::clone(&done);
+
+        let rx_handle = match thread::Builder::new()
+            .name("sprinkler-sink".to_string())
+            .spawn(move || {
+                let res = run_sink_on_socket_with_stats(socket, rx_opts, rx_shutdown, rx_stats);
+                rx_done.store(true, Ordering::Relaxed);
+                res
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("error: failed to spawn sink thread: {}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+
+        if let Err(e) = run_sink_tui(&opts, stats, Arc::clone(&shutdown), done) {
+            eprintln!("warning: TUI exited early: {}", e);
+        }
+
+        match rx_handle.join() {
+            Ok(r) => r,
+            Err(_) => {
+                eprintln!("error: sink thread panicked");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let stats = Arc::new(LiveSinkStats::default());
+        run_sink_on_socket_with_stats(socket, opts, shutdown, stats)
+    };
+
+    match result {
         Ok(summary) => {
             if args.json {
                 match serde_json::to_string(&summary) {
@@ -323,7 +411,7 @@ async fn handle_sink(args: SinkArgs) -> ExitCode {
                     }
                 }
             } else {
-                println!("{}", summary.format_human());
+                println!("{}", format_sink_summary_pretty(&summary));
             }
             if summary.passed {
                 ExitCode::SUCCESS
@@ -338,7 +426,7 @@ async fn handle_sink(args: SinkArgs) -> ExitCode {
     }
 }
 
-async fn handle_selftest(args: SelftestArgs) -> ExitCode {
+fn handle_selftest(args: SelftestArgs) -> ExitCode {
     let overrides = ConfigOverrides {
         interval: args.interval,
         payload_bytes: args.payload_bytes,
@@ -346,7 +434,7 @@ async fn handle_selftest(args: SelftestArgs) -> ExitCode {
         ..Default::default()
     };
 
-    match run_selftest(args.config.as_deref(), &args.duration, &overrides).await {
+    match run_selftest(args.config.as_deref(), &args.duration, &overrides) {
         Ok(report) => {
             if args.json {
                 match serde_json::to_string(&report) {
@@ -357,7 +445,7 @@ async fn handle_selftest(args: SelftestArgs) -> ExitCode {
                     }
                 }
             } else {
-                println!("{}", report.format_human());
+                println!("{}", format_selftest_pretty(&report));
             }
             if report.passed {
                 ExitCode::SUCCESS

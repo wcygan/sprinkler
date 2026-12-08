@@ -1,7 +1,7 @@
 # `sprinkler` Specification
 
 **Status:** Draft v0.1  
-**Language / Runtime:** Rust (Edition 2024, `rustc` ≥ 1.85) + [`tokio`](https://docs.rs/tokio/latest/tokio/)  
+**Language / Runtime:** Rust (Edition 2024, `rustc` ≥ 1.85), pure synchronous `std::thread` + `std::net::UdpSocket` + [`ratatui`](https://ratatui.rs/)  
 **License:** MIT / Apache-2.0 (open source)
 
 ---
@@ -13,7 +13,7 @@
 ### Why it exists
 - **Shared-medium upstream keepalive:** On shared-access networks (such as DOCSIS cable uplinks experiencing contention-request starvation or aggressive idle/power-save transitions), keeping a tiny, steady upstream trickle can prevent an idle transmit queue from repeatedly falling back into high-latency media acquisition.
 - **Zero GC pauses & zero return traffic:** Unlike garbage-collected runtimes or echo-based tools (`ping`, `irtt`), `sprinkler` allocates zero heap memory in its send loop and transmits strictly **one-way UDP** so return/downstream traffic is untouched.
-- **Built-in local verification:** Includes an async Tokio UDP receiver (`sprinkler sink`) and one-command loopback verification (`sprinkler selftest`) so pacing precision, packet sizes, DSCP tagging, and gap statistics can be verified end-to-end locally before touching a real network.
+- **Built-in local verification:** Includes a synchronous UDP receiver (`sprinkler sink`) and one-command loopback verification (`sprinkler selftest`) so pacing precision, packet sizes, DSCP tagging, and gap statistics can be verified end-to-end locally before touching a real network.
 
 ### Non-goals
 - **Not a load/stress generator or flood tool.** Hard safety guardrails cap packet rate and wire bitrate to prevent accidental abuse.
@@ -21,22 +21,22 @@
 
 ---
 
-## 2. Architecture (`tokio` + Precision Pacer)
+## 2. Architecture (Pure Synchronous Threads + Precision Pacer + `ratatui` TUI)
 
 ```text
                        ┌─────────────────────────────────────────────┐
-  sprinkler.toml ─────►│            Tokio Async Runtime              │
+  sprinkler.toml ─────►│          Main / UI Thread (sync)            │
   CLI overrides        │  • Config validation & DNS resolution       │
-                       │  • Duration timer & SIGINT/SIGTERM handling │
-                       │  • Live stderr progress ticker (optional)   │
-                       │  • Built-in `sink` / `selftest` UDP recv    │
+                       │  • SIGINT/SIGTERM handler (ctrlc)           │
+                       │  • Live ratatui TUI (TTY) or stderr ticker  │
+                       │  • Styled ANSI summaries / --json output    │
                        └──────────────┬───────────────▲──────────────┘
                                       │               │
-                        watch::Receiver<bool>   Atomic stats +
-                        (graceful shutdown)     gap log stream
-                                      │               │
+                         Arc<AtomicBool>        Lock-free AtomicU64
+                         (graceful shutdown)    + sparkline ring +
+                                      │         uncapped gap log
                        ┌──────────────▼───────────────┴──────────────┐
-                       │  Dedicated TX Thread (spawn_blocking)       │
+                       │  Dedicated TX Thread (std::thread)          │
                        │  • Unconnected UdpSocket + DSCP (socket2)   │
                        │  • Monotonic Instant hybrid sleep + spin    │
                        │  • Zero allocations in hot send loop        │
@@ -48,10 +48,8 @@
                        or local `sprinkler sink` on 127.0.0.1)
 ```
 
-### Why `spawn_blocking` for the TX loop instead of `tokio::time::interval`?
-Tokio’s async timer wheel operates at **1 ms tick granularity**, which quantizes fractional intervals (e.g., `1.667 ms` or `2.5 ms`) into uneven bursts and interacts with OS timer coalescing (especially macOS XNU timer coalescing on sleeps > 1 ms).
-
-`sprinkler` uses **`tokio`** where async I/O and orchestration excel—lifecycle, graceful signals, timeouts, live reporting, and the async `tokio::net::UdpSocket` receiver for `sink` and `selftest`—while isolating the hot UDP transmit loop on a dedicated OS thread via `tokio::task::spawn_blocking`:
+### Why pure synchronous `std::thread` instead of an async runtime (`tokio`)?
+Async timer wheels (such as Tokio's 1 ms tick wheel) quantize fractional intervals (e.g., `1.667 ms` or `2.5 ms`) into uneven bursts and interact with OS timer coalescing. Because `sprinkler` only manages 2–3 long-lived tasks (one TX loop, one optional UI/reporter or RX loop, one optional gap-log writer), pure synchronous `std::thread` + `std::net::UdpSocket` eliminates async runtime overhead and worker-thread contention while keeping the binary small and simple:
 
 1. **Hybrid sleep + spin pacing:** For each scheduled `next_deadline: Instant`:
    - If `remaining > spin_lead`, sleep coarsely for `remaining - spin_lead` (`std::thread::sleep`).
@@ -162,22 +160,24 @@ Runs the one-way UDP pacer using `sprinkler.toml` (plus optional CLI overrides).
 - `--dry-run`: validates config, resolves target address, prints exact `pps`, IP+UDP `kbps`, DSCP hex, and resolved `spin_lead`, then exits `0` without sending.
 - `--strict`: exits non-zero if `long_gap_pct > max_long_gap_pct` or `write_errors > 0`.
 - `--json`: prints final run summary as a single JSON object to `stdout` (progress lines always go to `stderr`).
+- `--no-tui`: disables the interactive `ratatui` live dashboard even when attached to a TTY.
 
 ### `sprinkler check`
 Validates `sprinkler.toml`, prints the resolved effective configuration and exact wire bitrate, and exits `0` on valid config or `2` on validation error.
 
 ### `sprinkler sink`
-Async `tokio::net::UdpSocket` test receiver for local or LAN verification.
+Synchronous `std::net::UdpSocket` test receiver for local or LAN verification (with optional live `ratatui` dashboard on interactive TTYs).
 - `--bind <ADDR>` (default `127.0.0.1:54321`)
 - `--duration <DUR>` (optional auto-stop; otherwise runs until `SIGINT`/`SIGTERM`)
 - `--expect-interval <DUR>`, `--expect-bytes <N>`, `--max-long-gap-pct <F>`, `--max-loss-pct <F>`
 - `--json`: emit structured summary JSON (`received`, `missing`, `out_of_order`, `size_mismatches`, `tx_gap_{p50,p99,max}_us`, `rx_gap_{p50,p99,max}_us`, `rx_long_gap_pct`, `passed`).
+- `--no-tui`: disables the interactive `ratatui` live dashboard.
 - Exits `0` if all expectations pass, non-zero otherwise.
 
 ### `sprinkler selftest`
 One-command, zero-network **end-to-end local verification**:
 - Reads `sprinkler.toml` (if present, or uses built-in defaults), clones `[pacing]`, `[network]`, and `[telemetry]` while overriding `[target].address` to an ephemeral loopback `sprinkler sink` bound on `127.0.0.1:0` and `duration` to `--duration` (default `3s`).
-- Runs the real Tokio runtime + `spawn_blocking` TX pacer + async UDP sink concurrently.
+- Runs the dedicated TX pacer thread and loopback UDP sink thread concurrently.
 - Asserts:
   1. `received > 0` and within expected count window for `duration / interval`
   2. `missing == 0`, `out_of_order == 0`, `size_mismatches == 0`, `write_errors == 0`
@@ -210,11 +210,12 @@ Every change must pass:
 
 ## 7. Dependencies (Minimal Crate Footprint)
 
-- `tokio` (`rt-multi-thread`, `macros`, `net`, `time`, `signal`, `sync`)
 - `socket2` (cross-platform DSCP `IP_TOS` / `IPV6_TCLASS` without hand-rolled `unsafe`)
+- `ctrlc` (`termination` feature for `SIGINT`/`SIGTERM` graceful shutdown)
+- `ratatui` + `crossterm` for live interactive terminal dashboards (`run` / `sink`)
 - `clap` (`derive`) for CLI parsing
 - `serde` (`derive`) + `toml` + `serde_json` for `sprinkler.toml` and JSON/JSONL telemetry
-- `humantime` (or small built-in parser) for durations like `"2.5ms"`, `"1667us"`, `"2h"`
+- Built-in duration parser (`src/duration.rs`) for fractional durations like `"2.5ms"`, `"1667us"`, `"2h"`
 
 ---
 

@@ -1,10 +1,12 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::watch;
 
 use crate::config::{
     ConfigError, ConfigOverrides, PayloadMode, load_raw_config, resolve_and_validate,
@@ -92,20 +94,17 @@ impl From<io::Error> for SelftestError {
     }
 }
 
-/// Runs the one-command zero-network end-to-end local verification.
-pub async fn run_selftest(
+/// Runs the one-command zero-network end-to-end local verification on dedicated OS threads.
+pub fn run_selftest(
     config_path: Option<&Path>,
     duration_str: &str,
     extra_overrides: &ConfigOverrides,
 ) -> Result<SelftestReport, SelftestError> {
     let (mut raw, src_path) = load_raw_config(config_path)?;
-
-    // Selftest requires stamped payloads to verify missing/out-of-order sequences.
     raw.pacing.payload_mode = PayloadMode::Stamped;
 
-    // Bind ephemeral loopback sink on 127.0.0.1:0.
     let loopback_bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let (sink_socket, sink_addr) = bind_sink_socket(loopback_bind).await?;
+    let (sink_socket, sink_addr) = bind_sink_socket(loopback_bind)?;
 
     let mut overrides = extra_overrides.clone();
     overrides.target = Some(sink_addr.to_string());
@@ -125,21 +124,23 @@ pub async fn run_selftest(
         max_loss_pct: 0.0,
     };
 
-    let (sink_stop_tx, sink_stop_rx) = watch::channel(false);
-    let sink_handle = tokio::spawn(run_sink_on_socket(sink_socket, sink_opts, sink_stop_rx));
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_thread = Arc::clone(&sink_stop);
+    let sink_handle = thread::Builder::new()
+        .name("sprinkler-selftest-sink".to_string())
+        .spawn(move || run_sink_on_socket(sink_socket, sink_opts, sink_stop_thread))?;
 
-    let (_pacer_stop_tx, pacer_stop_rx) = watch::channel(false);
+    let pacer_stop = Arc::new(AtomicBool::new(false));
     let t0 = Instant::now();
-    let sender_summary = run_pacer(cfg.clone(), pacer_stop_rx, false).await?;
+    let sender_summary = run_pacer(cfg.clone(), pacer_stop, false)?;
     let pacer_wall = t0.elapsed();
 
-    // Give loopback kernel buffer a short drain window for the last in-flight packet.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let _ = sink_stop_tx.send(true);
+    thread::sleep(Duration::from_millis(50));
+    sink_stop.store(true, Ordering::Relaxed);
 
     let receiver_summary = sink_handle
-        .await
-        .map_err(|e| io::Error::other(format!("sink task join error: {}", e)))??;
+        .join()
+        .map_err(|_| io::Error::other("sink thread panicked"))??;
 
     let expected_packets = (duration.as_secs_f64() / cfg.interval.as_secs_f64()).round() as u64;
     let min_expected = ((expected_packets as f64) * 0.90).floor().max(1.0) as u64;
@@ -155,7 +156,6 @@ pub async fn run_selftest(
 
     let mut failures = Vec::new();
 
-    // 1. received > 0 and within expected count window for duration / interval
     if receiver_summary.received == 0 {
         failures.push("receiver got 0 packets".to_string());
     } else if receiver_summary.received < min_expected || receiver_summary.received > max_expected {
@@ -165,7 +165,6 @@ pub async fn run_selftest(
         ));
     }
 
-    // 2. missing == 0, out_of_order == 0, size_mismatches == 0, write_errors == 0
     if receiver_summary.missing != 0 {
         failures.push(format!("missing packets: {}", receiver_summary.missing));
     }
@@ -185,7 +184,6 @@ pub async fn run_selftest(
         failures.push(format!("write errors: {}", sender_summary.write_errors));
     }
 
-    // 3. Sender long_gap_pct <= max_long_gap_pct and receiver rx_long_gap_pct <= max_long_gap_pct
     if sender_summary.long_gap_pct > cfg.max_long_gap_pct {
         failures.push(format!(
             "sender long_gap_pct {:.3}% > max_long_gap_pct {:.3}%",
@@ -199,7 +197,6 @@ pub async fn run_selftest(
         ));
     }
 
-    // 4. DSCP socket option applied cleanly
     if !dscp_verified {
         failures.push(format!(
             "DSCP mismatch: requested {}, socket readback {}",
@@ -207,7 +204,6 @@ pub async fn run_selftest(
         ));
     }
 
-    // 5. Clean shutdown within 200ms of duration
     if overshoot_ms > 200.0 {
         failures.push(format!(
             "shutdown exceeded 200ms tolerance: overshoot={:.1}ms",

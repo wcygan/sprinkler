@@ -1,0 +1,6 @@
+name = "sprinkler_proofs"
+version = "0.1.0"
+defaultTargets = ["SprinklerProofs"]
+
+[[lean_lib]]
+name = "SprinklerProofs"

@@ -1,6 +1,6 @@
 # `sprinkler`
 
-A lightweight, constant-cadence, **one-way UDP packet pacer** written in Rust (`tokio` + dedicated `spawn_blocking` hybrid sleep/spin TX thread).
+A lightweight, constant-cadence, **one-way UDP packet pacer** written in pure synchronous Rust (`std::thread` + `socket2` + `ratatui`).
 
 ## Quickstart
 
@@ -18,17 +18,17 @@ sprinkler check --config sprinkler.toml
 # Dry-run without sending
 sprinkler run --config sprinkler.toml --dry-run
 
-# Run against a local test receiver in another terminal
+# Run against a local test receiver in another terminal (live ratatui TUI on TTYs)
 sprinkler sink --bind 127.0.0.1:54321 --expect-interval 2.5ms --expect-bytes 41
 sprinkler run --config sprinkler.toml --duration 10s --strict
 ```
 
 ## Subcommands
 
-- `sprinkler run`: Runs the one-way UDP pacer using `sprinkler.toml` (plus CLI overrides `--target`, `--interval`, `--payload-bytes`, `--duration`, `--dscp`, `--gap-log`, `--dry-run`, `--strict`, `--json`).
+- `sprinkler run`: Runs the one-way UDP pacer using `sprinkler.toml` (plus CLI overrides `--target`, `--interval`, `--payload-bytes`, `--duration`, `--dscp`, `--gap-log`, `--dry-run`, `--strict`, `--json`, `--no-tui`). Opens a live `ratatui` dashboard with a gap-jitter sparkline on interactive TTYs.
 - `sprinkler check`: Validates `sprinkler.toml` and prints the resolved effective configuration and exact IP+UDP wire bitrate. Exits `0` on valid config, `2` on validation error.
-- `sprinkler sink`: Async Tokio UDP receiver for local or LAN verification (`--bind`, `--duration`, `--expect-interval`, `--expect-bytes`, `--max-long-gap-pct`, `--max-loss-pct`, `--json`).
-- `sprinkler selftest`: Runs the full TX pacer + async UDP sink concurrently on `127.0.0.1:0`, asserting packet count, zero loss/reorders/size mismatches, sender & receiver gap budgets, DSCP socket readback, and clean shutdown within 200 ms.
+- `sprinkler sink`: Synchronous UDP receiver for local or LAN verification (`--bind`, `--duration`, `--expect-interval`, `--expect-bytes`, `--max-long-gap-pct`, `--max-loss-pct`, `--json`, `--no-tui`).
+- `sprinkler selftest`: Runs the TX pacer and UDP sink concurrently on `127.0.0.1:0`, asserting packet count, zero loss/reorders/size mismatches, sender & receiver gap budgets, DSCP socket readback, and clean shutdown within 200 ms.
 
 ## Deployment & Good-Citizenship Notes
 

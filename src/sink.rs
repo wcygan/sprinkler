@@ -1,13 +1,45 @@
 use std::collections::HashSet;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::net::UdpSocket;
-use tokio::sync::watch;
 
+use crate::pacer::GapRing;
 use crate::wire::decode_stamped;
+
+/// Lock-free live counters updated by the sink RX thread for live TUI dashboards.
+#[derive(Debug, Default)]
+pub struct LiveSinkStats {
+    pub received: AtomicU64,
+    pub missing: AtomicU64,
+    pub out_of_order: AtomicU64,
+    pub size_mismatches: AtomicU64,
+    pub rx_long_gaps: AtomicU64,
+    pub max_rx_gap_ns: AtomicU64,
+    pub last_rx_gap_ns: AtomicU64,
+    pub recent_rx_gaps_us: GapRing,
+}
+
+impl LiveSinkStats {
+    #[inline]
+    pub fn update_max_rx_gap(&self, gap_ns: u64) {
+        let mut current = self.max_rx_gap_ns.load(Ordering::Relaxed);
+        while gap_ns > current {
+            match self.max_rx_gap_ns.compare_exchange_weak(
+                current,
+                gap_ns,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SinkOptions {
@@ -87,19 +119,21 @@ impl SinkSummary {
     }
 }
 
-/// Binds an async Tokio `UdpSocket` for `sink` and returns `(socket, local_addr)`.
-pub async fn bind_sink_socket(bind: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)> {
-    let socket = UdpSocket::bind(bind).await?;
+/// Binds a synchronous `std::net::UdpSocket` for `sink` with a short read timeout
+/// so shutdown signals and finite durations terminate promptly.
+pub fn bind_sink_socket(bind: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)> {
+    let socket = UdpSocket::bind(bind)?;
+    socket.set_read_timeout(Some(Duration::from_millis(20)))?;
     let local = socket.local_addr()?;
     Ok((socket, local))
 }
 
-/// Runs the async UDP sink on an already-bound `UdpSocket` until `shutdown_rx` becomes `true`
-/// or `opts.duration` elapses.
-pub async fn run_sink_on_socket(
+/// Runs the synchronous UDP sink on an already-bound `UdpSocket`, updating `stats` lock-free.
+pub fn run_sink_on_socket_with_stats(
     socket: UdpSocket,
     opts: SinkOptions,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown: Arc<AtomicBool>,
+    stats: Arc<LiveSinkStats>,
 ) -> io::Result<SinkSummary> {
     let local_addr = socket.local_addr()?;
     let mut buf = [0u8; 2048];
@@ -123,64 +157,55 @@ pub async fn run_sink_on_socket(
         .expect_interval
         .map(|d| (d.as_nanos() as f64 / 1000.0) * opts.long_gap_multiplier);
 
-    let deadline = opts.duration.map(|d| tokio::time::Instant::now() + d);
+    let deadline = opts.duration.map(|d| Instant::now() + d);
 
     loop {
-        if *shutdown_rx.borrow() {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
             break;
         }
 
-        let recv_result = match deadline {
-            Some(dl) => {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    _ = tokio::time::sleep_until(dl) => {
-                        break;
-                    }
-                    res = socket.recv_from(&mut buf) => res,
-                }
-            }
-            None => {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    res = socket.recv_from(&mut buf) => res,
-                }
-            }
-        };
-
-        let (n, _peer) = match recv_result {
+        let (n, _peer) = match socket.recv_from(&mut buf) {
             Ok(v) => v,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
             Err(e) => return Err(e),
         };
 
         let now = Instant::now();
         received += 1;
+        stats.received.store(received, Ordering::Relaxed);
 
         if let Some(expected) = opts.expect_bytes
             && n != expected
         {
             size_mismatches += 1;
+            stats
+                .size_mismatches
+                .store(size_mismatches, Ordering::Relaxed);
         }
 
         if let Some(prev_rx) = last_rx_time {
-            let rx_gap_us = now.duration_since(prev_rx).as_nanos() as f64 / 1000.0;
+            let rx_gap_ns = now.duration_since(prev_rx).as_nanos() as u64;
+            let rx_gap_us = rx_gap_ns as f64 / 1000.0;
+            stats.last_rx_gap_ns.store(rx_gap_ns, Ordering::Relaxed);
+            stats.update_max_rx_gap(rx_gap_ns);
+            stats.recent_rx_gaps_us.push(rx_gap_ns / 1000);
             rx_gaps_us.push(rx_gap_us);
             if let Some(thresh) = rx_long_gap_threshold_us
                 && rx_gap_us > thresh
             {
                 rx_long_gaps += 1;
+                stats.rx_long_gaps.store(rx_long_gaps, Ordering::Relaxed);
             }
         }
         last_rx_time = Some(now);
@@ -202,8 +227,7 @@ pub async fn run_sink_on_socket(
                     } else if hdr.seq > hi + 1 {
                         let gap = hdr.seq - hi - 1;
                         missing += gap;
-                        // Track individual missing seqs up to a reasonable bound so late packets
-                        // can be reclassified from missing to out_of_order.
+                        stats.missing.store(missing, Ordering::Relaxed);
                         if gap <= 1024 && missing_seqs.len() < 10_000 {
                             for s in (hi + 1)..hdr.seq {
                                 missing_seqs.insert(s);
@@ -217,8 +241,10 @@ pub async fn run_sink_on_socket(
                         last_tx_ns = Some(hdr.tx_ns);
                     } else {
                         out_of_order += 1;
+                        stats.out_of_order.store(out_of_order, Ordering::Relaxed);
                         if missing_seqs.remove(&hdr.seq) {
                             missing = missing.saturating_sub(1);
+                            stats.missing.store(missing, Ordering::Relaxed);
                         }
                     }
                 }
@@ -289,13 +315,18 @@ pub async fn run_sink_on_socket(
     })
 }
 
-/// Convenience wrapper that binds `opts.bind` and runs the sink.
-pub async fn run_sink(
+pub fn run_sink_on_socket(
+    socket: UdpSocket,
     opts: SinkOptions,
-    shutdown_rx: watch::Receiver<bool>,
+    shutdown: Arc<AtomicBool>,
 ) -> io::Result<SinkSummary> {
-    let (socket, _) = bind_sink_socket(opts.bind).await?;
-    run_sink_on_socket(socket, opts, shutdown_rx).await
+    let stats = Arc::new(LiveSinkStats::default());
+    run_sink_on_socket_with_stats(socket, opts, shutdown, stats)
+}
+
+pub fn run_sink(opts: SinkOptions, shutdown: Arc<AtomicBool>) -> io::Result<SinkSummary> {
+    let (socket, _) = bind_sink_socket(opts.bind)?;
+    run_sink_on_socket(socket, opts, shutdown)
 }
 
 fn percentiles(values: &mut [f64]) -> (f64, f64, f64) {
