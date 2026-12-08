@@ -10,4 +10,5 @@ pub mod sweep;
 pub mod time;
 pub mod tui;
 pub mod ui;
+pub mod watch_ladder;
 pub mod wire;

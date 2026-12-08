@@ -24,6 +24,10 @@ use sprinkler::ui::{
     format_config_pretty, format_probe_pretty, format_run_summary_pretty, format_selftest_pretty,
     format_sink_summary_pretty,
 };
+use sprinkler::watch_ladder::{
+    DEFAULT_COOLDOWN_SECS, DEFAULT_LADDER_URL, DEFAULT_THRESHOLD_MS, WatchLadderOptions,
+    format_watch_summary_pretty, run_watch_ladder,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -50,6 +54,8 @@ enum Command {
     Selftest(SelftestArgs),
     /// Run a controlled, counterbalanced multi-block sweep experiment (spacing, payload, or DSCP).
     Sweep(SweepArgs),
+    /// Passively watch Ladder's HTTP live stream and bookmark Type B / >=threshold holds.
+    WatchLadder(WatchLadderArgs),
 }
 
 #[derive(Debug, Args)]
@@ -326,6 +332,28 @@ struct SweepArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct WatchLadderArgs {
+    /// Passive read-only Ladder live-stream URL
+    #[arg(long, default_value = DEFAULT_LADDER_URL)]
+    url: String,
+    /// Output JSONL bookmark file (appended with immediate flush + fsync)
+    #[arg(long)]
+    out: PathBuf,
+    /// Minimum hold peak in milliseconds to bookmark
+    #[arg(long, default_value_t = DEFAULT_THRESHOLD_MS)]
+    threshold_ms: f64,
+    /// Minimum deduplication cooldown in seconds between bookmarks
+    #[arg(long, default_value_t = DEFAULT_COOLDOWN_SECS)]
+    cooldown_secs: u64,
+    /// Also bookmark download ('d') holds in addition to upload ('u') holds
+    #[arg(long)]
+    include_download: bool,
+    /// Emit structured JSON summary to stdout on exit
+    #[arg(long)]
+    json: bool,
+}
+
 fn write_stdout_line(s: &str) {
     let mut out = io::stdout().lock();
     if let Err(e) = writeln!(out, "{s}")
@@ -354,6 +382,7 @@ fn main() -> ExitCode {
         Command::Sink(args) => handle_sink(args),
         Command::Selftest(args) => handle_selftest(args),
         Command::Sweep(args) => handle_sweep(args),
+        Command::WatchLadder(args) => handle_watch_ladder(args),
     }
 }
 
@@ -899,6 +928,43 @@ fn handle_sweep(args: SweepArgs) -> ExitCode {
         }
         Err(e) => {
             eprintln!("error: sweep failed: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn handle_watch_ladder(args: WatchLadderArgs) -> ExitCode {
+    if !args.threshold_ms.is_finite() || args.threshold_ms < 0.0 {
+        eprintln!("error: --threshold-ms must be finite and >= 0");
+        return ExitCode::from(2);
+    }
+    let opts = WatchLadderOptions {
+        url: args.url,
+        out_path: args.out,
+        threshold_ms: args.threshold_ms,
+        cooldown_secs: args.cooldown_secs,
+        include_download: args.include_download,
+        ..Default::default()
+    };
+    let shutdown = install_signal_flag();
+
+    match run_watch_ladder(opts, shutdown) {
+        Ok(summary) => {
+            if args.json {
+                match serde_json::to_string(&summary) {
+                    Ok(line) => write_stdout_line(&line),
+                    Err(e) => {
+                        eprintln!("error: failed to serialize watch-ladder JSON: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                write_stdout_line(&format_watch_summary_pretty(&summary));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: watch-ladder failed: {}", e);
             ExitCode::FAILURE
         }
     }

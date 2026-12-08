@@ -1,4 +1,5 @@
 import SprinklerCore
+import SprinklerProofs.Bimodal
 import SprinklerProofs.Correlate
 import SprinklerProofs.Guardrails
 import SprinklerProofs.Histogram
