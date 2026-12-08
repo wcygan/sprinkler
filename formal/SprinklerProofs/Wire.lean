@@ -30,7 +30,45 @@ private theorem bv64_be_roundtrip (bv : BitVec 64) :
      (b5.setWidth 64 <<< 16) |||
      (b6.setWidth 64 <<< 8) |||
      b7.setWidth 64) = bv := by
-  bv_decide
+  ext i hi
+  simp only [BitVec.getElem_or, BitVec.getElem_shiftLeft, BitVec.getElem_setWidth,
+    BitVec.getLsbD_setWidth, BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight]
+  have h255 : ∀ k : Nat, k < 8 → (255#64).getLsbD k = true := by decide
+  have hlsb : bv.getLsbD i = bv[i] := BitVec.getLsbD_eq_getElem hi
+  by_cases h8 : i < 8
+  · simp [h8, h255 i h8, hlsb, show i < 16 by omega, show i < 24 by omega,
+      show i < 32 by omega, show i < 40 by omega, show i < 48 by omega, show i < 56 by omega]
+  · by_cases h16 : i < 16
+    · simp [h8, h16, h255 (i - 8) (by omega), hlsb, show i - 8 < 8 by omega,
+        show i < 24 by omega, show i < 32 by omega, show i < 40 by omega,
+        show i < 48 by omega, show i < 56 by omega, show 8 + (i - 8) = i by omega]
+    · by_cases h24 : i < 24
+      · simp [h8, h16, h24, h255 (i - 16) (by omega), hlsb, show i - 16 < 8 by omega,
+          show i < 32 by omega, show i < 40 by omega, show i < 48 by omega, show i < 56 by omega,
+          show ¬(i - 8 < 8) by omega, show 16 + (i - 16) = i by omega]
+      · by_cases h32 : i < 32
+        · simp [h8, h16, h24, h32, h255 (i - 24) (by omega), hlsb, show i - 24 < 8 by omega,
+            show i < 40 by omega, show i < 48 by omega, show i < 56 by omega,
+            show ¬(i - 8 < 8) by omega, show ¬(i - 16 < 8) by omega, show 24 + (i - 24) = i by omega]
+        · by_cases h40 : i < 40
+          · simp [h8, h16, h24, h32, h40, h255 (i - 32) (by omega), hlsb, show i - 32 < 8 by omega,
+              show i < 48 by omega, show i < 56 by omega, show ¬(i - 8 < 8) by omega,
+              show ¬(i - 16 < 8) by omega, show ¬(i - 24 < 8) by omega, show 32 + (i - 32) = i by omega]
+          · by_cases h48 : i < 48
+            · simp [h8, h16, h24, h32, h40, h48, h255 (i - 40) (by omega), hlsb,
+                show i - 40 < 8 by omega, show i < 56 by omega, show ¬(i - 8 < 8) by omega,
+                show ¬(i - 16 < 8) by omega, show ¬(i - 24 < 8) by omega, show ¬(i - 32 < 8) by omega,
+                show 40 + (i - 40) = i by omega]
+            · by_cases h56 : i < 56
+              · simp [h8, h16, h24, h32, h40, h48, h56, h255 (i - 48) (by omega), hlsb,
+                  show i - 48 < 8 by omega, show ¬(i - 8 < 8) by omega, show ¬(i - 16 < 8) by omega,
+                  show ¬(i - 24 < 8) by omega, show ¬(i - 32 < 8) by omega, show ¬(i - 40 < 8) by omega,
+                  show 48 + (i - 48) = i by omega]
+              · simp [h8, h16, h24, h32, h40, h48, h56, h255 (i - 56) (by omega), hlsb,
+                  show i - 56 < 8 by omega, show ¬(i - 8 < 8) by omega, show ¬(i - 16 < 8) by omega,
+                  show ¬(i - 24 < 8) by omega, show ¬(i - 32 < 8) by omega,
+                  show ¬(i - 40 < 8) by omega, show ¬(i - 48 < 8) by omega,
+                  show 56 + (i - 56) = i by omega]
 
 private theorem u8_cast_and_255_bv (x : Std.U64) :
     (UScalar.cast .U8 (x &&& 255#u64)).bv = (x.bv &&& 255#64).setWidth 8 := by
@@ -106,6 +144,49 @@ theorem decode_stamped_short_returns_none (buf : Slice Std.U8) (hshort : buf.len
   unfold wire.decode_stamped
   simp only [wire.HEADER_LEN]
   step*
+
+/-- Any buffer with length `≥ 20` whose first 4 bytes do not match `"SPRK"`
+    is rejected cleanly with `none` (and never panics). -/
+theorem decode_stamped_bad_magic_returns_none (buf : Slice Std.U8)
+    (hlen : 20 ≤ buf.length)
+    (hbad : buf.val[0]! ≠ 83#u8 ∨ buf.val[1]! ≠ 80#u8 ∨ buf.val[2]! ≠ 82#u8 ∨ buf.val[3]! ≠ 75#u8) :
+    wire.decode_stamped buf ⦃ res => res = none ⦄ := by
+  unfold wire.decode_stamped
+  simp only [wire.HEADER_LEN]
+  have hnotlt : ¬ (Slice.len buf < 20#usize) := by scalar_tac
+  simp only [hnotlt, ↓reduceIte]
+  step as ⟨i1, hi1⟩
+  have hi1_eq : i1 = buf.val[0]! := by rw [hi1, slice_getElem_eq buf 0 (by omega)]
+  by_cases h0 : i1 = 83#u8
+  · simp only [h0, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    step as ⟨i2, hi2⟩
+    have hi2_eq : i2 = buf.val[1]! := by rw [hi2, slice_getElem_eq buf 1 (by omega)]
+    by_cases h1 : i2 = 80#u8
+    · simp only [h1, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      step as ⟨i3, hi3⟩
+      have hi3_eq : i3 = buf.val[2]! := by rw [hi3, slice_getElem_eq buf 2 (by omega)]
+      by_cases h2 : i3 = 82#u8
+      · simp only [h2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+        step as ⟨i4, hi4⟩
+        have hi4_eq : i4 = buf.val[3]! := by rw [hi4, slice_getElem_eq buf 3 (by omega)]
+        have h3 : (i4 != 75#u8) = true := by
+          rw [bne_iff_ne]
+          rcases hbad with hb | hb | hb | hb
+          · exact absurd (hi1_eq.symm.trans h0) hb
+          · exact absurd (hi2_eq.symm.trans h1) hb
+          · exact absurd (hi3_eq.symm.trans h2) hb
+          · rw [hi4_eq]; exact hb
+        simp only [h3, ↓reduceIte]
+        step*
+      · have h2b : (i3 != 82#u8) = true := bne_iff_ne.mpr h2
+        simp only [h2b, ↓reduceIte]
+        step*
+    · have h1b : (i2 != 80#u8) = true := bne_iff_ne.mpr h1
+      simp only [h1b, ↓reduceIte]
+      step*
+  · have h0b : (i1 != 83#u8) = true := bne_iff_ne.mpr h0
+    simp only [h0b, ↓reduceIte]
+    step*
 
 /-- End-to-end byte-level wire round-trip theorem on real Rust MIR:
     for ANY buffer with `buf.length ≥ 20` and ANY `seq, tx_ns : U64`,
