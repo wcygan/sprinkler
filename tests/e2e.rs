@@ -62,6 +62,7 @@ max_long_gap_pct = 1.0
         max_long_gap_pct: 1.0,
         max_loss_pct: 0.0,
         event_log_path: None,
+        multi_session: false,
     };
 
     let sink_stop = Arc::new(AtomicBool::new(false));
@@ -711,6 +712,7 @@ fn sink_event_log_captures_missing_seq_late_recovery_and_rx_long_gap() {
                 max_long_gap_pct: 100.0,
                 max_loss_pct: 100.0,
                 event_log_path: Some(log_path_clone),
+                multi_session: false,
             },
             sink_stop_thread,
         )
@@ -808,4 +810,89 @@ fn sink_event_log_captures_missing_seq_late_recovery_and_rx_long_gap() {
     let last = lines.last().unwrap();
     assert_eq!(last["summary"]["received"].as_u64(), Some(8));
     assert_eq!(last["summary"]["missing"].as_u64(), Some(2));
+}
+
+#[test]
+fn sink_multi_session_resets_cleanly_between_runs() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("multi-events.jsonl");
+
+    let (sink_sock, sink_addr) = bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind");
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_thread = Arc::clone(&sink_stop);
+
+    let log_path_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_millis(2)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 3.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 100.0,
+                event_log_path: Some(log_path_clone),
+                multi_session: true,
+            },
+            sink_stop_thread,
+        )
+    });
+
+    let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+    let mut pkt = [0u8; 41];
+
+    // Run 1: seq 0..=80 (>= 64 triggers clean session reset on next seq == 0)
+    for s in 0..=80u64 {
+        encode_stamped(&mut pkt, s, s * 2_000_000);
+        tx.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    // Pause > 20 ms between blocks (would falsely log rx_long_gap if not reset!)
+    thread::sleep(Duration::from_millis(25));
+
+    // Run 2: fresh sender starting at seq 0, skipping seq 5
+    for s in [0u64, 1, 2, 3, 4, 6, 7] {
+        encode_stamped(&mut pkt, s, s * 2_000_000);
+        tx.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    thread::sleep(Duration::from_millis(40));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink ok");
+
+    assert_eq!(summary.received, 88);
+    assert_eq!(summary.session_resets, 1);
+    assert_eq!(
+        summary.out_of_order, 0,
+        "new session must not look out-of-order"
+    );
+    assert_eq!(
+        summary.missing, 1,
+        "must still detect seq 5 missing in run 2"
+    );
+    assert_eq!(
+        summary.rx_long_gaps, 0,
+        "inter-session pause must not count as rx_long_gap"
+    );
+
+    let raw = fs::read_to_string(&event_log_path).expect("read event log");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    let reset_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("session_reset"))
+        .expect("session_reset event");
+    assert_eq!(reset_ev["seq"].as_u64(), Some(0));
+    assert_eq!(reset_ev["from_seq"].as_u64(), Some(80));
+    let miss_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("missing_seq"))
+        .expect("missing_seq in run 2");
+    assert_eq!(miss_ev["from_seq"].as_u64(), Some(5));
+    assert_eq!(miss_ev["to_seq"].as_u64(), Some(5));
 }

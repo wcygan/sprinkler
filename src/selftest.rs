@@ -127,6 +127,7 @@ pub fn run_selftest(
         max_long_gap_pct: cfg.max_long_gap_pct,
         max_loss_pct: 0.0,
         event_log_path: None,
+        multi_session: false,
     };
 
     let sink_stop = Arc::new(AtomicBool::new(false));

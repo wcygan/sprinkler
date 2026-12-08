@@ -59,6 +59,7 @@ pub struct SinkOptions {
     pub max_long_gap_pct: f64,
     pub max_loss_pct: f64,
     pub event_log_path: Option<PathBuf>,
+    pub multi_session: bool,
 }
 
 impl Default for SinkOptions {
@@ -73,6 +74,7 @@ impl Default for SinkOptions {
             max_long_gap_pct: 1.0,
             max_loss_pct: 0.0,
             event_log_path: None,
+            multi_session: false,
         }
     }
 }
@@ -80,6 +82,7 @@ impl Default for SinkOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SinkEventKind {
+    SessionReset,
     MissingSeq,
     LateRecovery,
     RxLongGap,
@@ -161,6 +164,7 @@ pub struct SinkSummary {
     pub rx_long_gaps: u64,
     pub rx_long_gap_pct: f64,
     pub loss_pct: f64,
+    pub session_resets: u64,
     pub event_log_entries: Option<u64>,
     pub passed: bool,
     pub failures: Vec<String>,
@@ -226,28 +230,45 @@ fn spawn_event_logger(path: PathBuf) -> io::Result<EventLoggerHandle> {
         .spawn(move || -> io::Result<u64> {
             let mut writer = BufWriter::new(file);
             let mut count: u64 = 0;
-            while let Ok(raw) = rx.recv() {
-                let rec = SinkEventRecord {
-                    event: raw.kind,
-                    t_ns: raw.t_ns,
-                    unix_ns: raw.unix_ns,
-                    utc: format_utc_rfc3339(raw.unix_ns),
-                    seq: raw.seq,
-                    tx_ns: raw.tx_ns,
-                    from_seq: raw.from_seq,
-                    to_seq: raw.to_seq,
-                    missing_count: raw.missing_count,
-                    recovered_missing: raw.recovered_missing,
-                    rx_gap_us: raw.rx_gap_us,
-                    tx_gap_us: raw.tx_gap_us,
-                    burst_count: raw.burst_count,
-                    burst_span_us: raw.burst_span_us,
-                    tx_span_us: raw.tx_span_us,
-                };
-                serde_json::to_writer(&mut writer, &rec)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                writer.write_all(b"\n")?;
-                count += 1;
+            let mut dirty = false;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(raw) => {
+                        let rec = SinkEventRecord {
+                            event: raw.kind,
+                            t_ns: raw.t_ns,
+                            unix_ns: raw.unix_ns,
+                            utc: format_utc_rfc3339(raw.unix_ns),
+                            seq: raw.seq,
+                            tx_ns: raw.tx_ns,
+                            from_seq: raw.from_seq,
+                            to_seq: raw.to_seq,
+                            missing_count: raw.missing_count,
+                            recovered_missing: raw.recovered_missing,
+                            rx_gap_us: raw.rx_gap_us,
+                            tx_gap_us: raw.tx_gap_us,
+                            burst_count: raw.burst_count,
+                            burst_span_us: raw.burst_span_us,
+                            tx_span_us: raw.tx_span_us,
+                        };
+                        serde_json::to_writer(&mut writer, &rec)
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                        writer.write_all(b"\n")?;
+                        count += 1;
+                        dirty = true;
+                        if raw.kind == SinkEventKind::SessionReset {
+                            writer.flush()?;
+                            dirty = false;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if dirty {
+                            writer.flush()?;
+                            dirty = false;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
             if let Ok(summary) = summary_rx.recv() {
                 let line = SinkEventSummaryLine { summary: &summary };
@@ -373,6 +394,7 @@ pub fn run_sink_on_socket_with_stats(
     let mut max_rx_gap_ns: u64 = 0;
     let mut total_rx_gaps: u64 = 0;
     let mut rx_long_gaps: u64 = 0;
+    let mut session_resets: u64 = 0;
     let mut expected_events: u64 = 0;
     let mut event_send_failed = false;
 
@@ -433,11 +455,65 @@ pub fn run_sink_on_socket_with_stats(
                 .store(size_mismatches, Ordering::Relaxed);
         }
 
+        let decoded = decode_stamped(&buf[..n]);
+        let raw_rx_gap_ns = last_rx_time
+            .map(|prev_rx| now.duration_since(prev_rx).as_nanos().min(u64::MAX as u128) as u64);
+        let raw_rx_gap_us = raw_rx_gap_ns.map(|g| g as f64 / 1000.0);
+
+        let is_session_reset = opts.multi_session
+            && matches!(
+                (decoded, highest_seq),
+                (Some(hdr), Some(hi))
+                    if (hdr.seq == 0 && (hi >= 64 || raw_rx_gap_ns.is_some_and(|g| g >= 2_000_000_000)))
+                        || (raw_rx_gap_ns.is_some_and(|g| g >= 2_000_000_000)
+                            && hdr.seq < hi
+                            && last_tx_ns.is_some_and(|pt| hdr.tx_ns < pt))
+            );
+
+        if is_session_reset && let (Some(hdr), Some(hi)) = (decoded, highest_seq) {
+            if burst.active {
+                burst.flush(&event_tx, &mut expected_events, &mut event_send_failed);
+            }
+            session_resets += 1;
+            highest_seq = Some(hdr.seq);
+            missing_seqs.clear();
+            last_tx_ns = Some(hdr.tx_ns);
+            last_rx_time = Some(now);
+            prev_pkt_seq = Some(hdr.seq);
+            prev_pkt_tx_ns = Some(hdr.tx_ns);
+            prev_pkt_t_ns = t_ns;
+            prev_pkt_unix_ns = pkt_unix_ns;
+            if let Some(ref etx) = event_tx {
+                expected_events += 1;
+                if etx
+                    .send(SinkEventRaw {
+                        kind: SinkEventKind::SessionReset,
+                        t_ns,
+                        unix_ns: pkt_unix_ns,
+                        seq: Some(hdr.seq),
+                        tx_ns: Some(hdr.tx_ns),
+                        from_seq: Some(hi),
+                        to_seq: None,
+                        missing_count: None,
+                        recovered_missing: None,
+                        rx_gap_us: raw_rx_gap_us,
+                        tx_gap_us: None,
+                        burst_count: None,
+                        burst_span_us: None,
+                        tx_span_us: None,
+                    })
+                    .is_err()
+                {
+                    event_send_failed = true;
+                }
+            }
+            continue;
+        }
+
         let mut cur_rx_gap_ns: Option<u64> = None;
         let mut cur_rx_gap_us: Option<f64> = None;
         let mut is_rx_long_gap = false;
-        if let Some(prev_rx) = last_rx_time {
-            let rx_gap_ns = now.duration_since(prev_rx).as_nanos().min(u64::MAX as u128) as u64;
+        if let Some(rx_gap_ns) = raw_rx_gap_ns {
             let rx_gap_us = rx_gap_ns as f64 / 1000.0;
             cur_rx_gap_ns = Some(rx_gap_ns);
             cur_rx_gap_us = Some(rx_gap_us);
@@ -463,7 +539,7 @@ pub fn run_sink_on_socket_with_stats(
         let mut cur_tx_ns: Option<u64> = None;
         let mut cur_tx_gap_us: Option<f64> = None;
 
-        if let Some(hdr) = decode_stamped(&buf[..n]) {
+        if let Some(hdr) = decoded {
             cur_seq = Some(hdr.seq);
             cur_tx_ns = Some(hdr.tx_ns);
             match highest_seq {
@@ -711,6 +787,7 @@ pub fn run_sink_on_socket_with_stats(
         rx_long_gaps,
         rx_long_gap_pct,
         loss_pct,
+        session_resets,
         event_log_entries: None,
         passed: failures.is_empty(),
         failures,

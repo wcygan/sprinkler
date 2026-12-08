@@ -211,9 +211,12 @@ struct SinkArgs {
     /// Maximum allowed packet loss percentage
     #[arg(long, default_value_t = 0.0)]
     max_loss_pct: f64,
-    /// Optional uncapped JSONL event log recording missing_seq, late_recovery, and rx_long_gap events with UTC timestamps
+    /// Optional uncapped JSONL event log recording missing_seq, late_recovery, rx_long_gap, rx_burst, and session_reset events with UTC timestamps
     #[arg(long)]
     event_log: Option<PathBuf>,
+    /// Reset per-stream sequence tracking when a new sender run begins (for long-lived multi-block sinks)
+    #[arg(long)]
+    multi_session: bool,
     /// Emit structured summary JSON to stdout
     #[arg(long)]
     json: bool,
@@ -564,6 +567,7 @@ fn handle_sink(args: SinkArgs) -> ExitCode {
         max_long_gap_pct: args.max_long_gap_pct,
         max_loss_pct: args.max_loss_pct,
         event_log_path: args.event_log,
+        multi_session: args.multi_session,
     };
 
     let (socket, _) = match bind_sink_socket(opts.bind) {
