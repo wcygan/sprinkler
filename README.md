@@ -6,6 +6,8 @@ Built for precision network latency diagnostics, DOCSIS/MAC grant-continuity tes
 
 ![sprinkler live terminal dashboard](docs/tui-preview.png)
 
+![sprinkler network topology](docs/topology.webp)
+
 ## Highlights
 
 - **Pure synchronous pacing, zero hot-loop allocations:** Runs on a dedicated OS thread with sleep + bounded spin-wait (`spin_lead = "auto"` is clamped to `≤ interval / 2`, so it never silently pure-spins a core) and stack-allocated `GapHistogram` percentiles (`p50` / `p99` / `p99.9`).
