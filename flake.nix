@@ -53,7 +53,7 @@
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "sprinkler" ];
-          cargoTestFlags = [ "--workspace" "--" "--test-threads=1" ];
+          cargoTestFlags = [ "--workspace" "--lib" ];
         };
 
         # Fast, portable shell for building, testing, and verifying Lean 4 proofs.
