@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -16,9 +17,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Use macos-15-intel to avoid GitHub-hosted macOS arm64 runner capacity timeouts;
+        # sprinkler has no target_arch-specific code, so Intel macOS covers all macOS cfgs.
+        os: [ubuntu-latest, macos-15-intel]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -47,14 +50,14 @@ jobs:
       AENEAS_TAG: nightly-2026.12.08-0a8562f
       CHARON_RUST_TOOLCHAIN: nightly-2026-11-25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-11-25
           components: rustc-dev, llvm-tools, rust-src
       - name: Cache prebuilt Charon + Aeneas
         id: aeneas-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/sprinkler/aeneas/${{ env.AENEAS_TAG }}
           key: aeneas-linux-x86_64-${{ env.AENEAS_TAG }}
@@ -74,14 +77,14 @@ jobs:
     name: Lean 4 formal proofs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install elan
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
             | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Cache formal/.lake
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: formal/.lake
           key: lean-lake-${{ hashFiles('formal/lean-toolchain', 'formal/lakefile.toml', 'formal/lake-manifest.json') }}
@@ -103,9 +106,11 @@ jobs:
     name: Nix build & devShell
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
+        with:
+          use-flakehub: false
       - name: Build package via flake
         run: nix build --no-link
       - name: Smoke-test nix develop shell
