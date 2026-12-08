@@ -106,6 +106,24 @@ structure pacer.PacerScheduleCore where
   next_deadline_ns : Std.U64
   slipped_slots : Std.U64
 
+/-- [sprinkler_core::rx_classify::RxDropTracker]
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 18:0-21:1
+    Visibility: public -/
+structure rx_classify.RxDropTracker where
+  last_raw_drops : Std.U64
+  total_drops : Std.U64
+
+/-- [sprinkler_core::rx_classify::RxAttribution]
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 52:0-68:1
+    Visibility: public -/
+@[discriminant isize]
+inductive rx_classify.RxAttribution where
+| OnTime : rx_classify.RxAttribution
+| WireBurst : rx_classify.RxAttribution
+| VmReadDelay : rx_classify.RxAttribution
+| RxSocketDrop : rx_classify.RxAttribution
+| WireLoss : rx_classify.RxAttribution
+
 /-- [sprinkler_core::sink::MissingWindow]
     Source: 'crates/sprinkler-core/src/sink.rs', lines 13:0-16:1
     Visibility: public -/

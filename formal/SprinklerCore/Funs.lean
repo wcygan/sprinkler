@@ -871,6 +871,83 @@ def pacer.is_long_gap
   (gap_ns : Std.U64) (threshold_ns : Std.U64) : Result Bool := do
   ok (gap_ns > threshold_ns)
 
+/-- [sprinkler_core::rx_classify::rx_queue_delay_ns]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 12:0-14:1
+    Visibility: public -/
+def rx_classify.rx_queue_delay_ns
+  (kernel_rx_ns : Std.U64) (userspace_rx_ns : Std.U64) : Result Std.U64 := do
+  ok (core.num.U64.saturating_sub userspace_rx_ns kernel_rx_ns)
+
+/-- [sprinkler_core::rx_classify::{sprinkler_core::rx_classify::RxDropTracker}::new]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 24:4-29:5
+    Visibility: public -/
+def rx_classify.RxDropTracker.new : Result rx_classify.RxDropTracker := do
+  ok { last_raw_drops := 0#u64, total_drops := 0#u64 }
+
+/-- [sprinkler_core::rx_classify::{sprinkler_core::rx_classify::RxDropTracker}::observe]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 34:4-41:5
+    Visibility: public -/
+def rx_classify.RxDropTracker.observe
+  (self : rx_classify.RxDropTracker) (raw_drops : Std.U64) :
+  Result (Std.U64 × rx_classify.RxDropTracker)
+  := do
+  let delta ←
+    lift (core.num.U64.saturating_sub raw_drops self.last_raw_drops)
+  if raw_drops > self.last_raw_drops
+  then
+    let i ← lift (core.num.U64.saturating_add self.total_drops delta)
+    ok (delta, { last_raw_drops := raw_drops, total_drops := i })
+  else ok (delta, self)
+
+/-- [sprinkler_core::rx_classify::{impl core::default::Default for sprinkler_core::rx_classify::RxDropTracker}::default]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 45:4-47:5
+    Visibility: public -/
+def rx_classify.RxDropTracker.Insts.CoreDefaultDefault.default
+  : Result rx_classify.RxDropTracker := do
+  rx_classify.RxDropTracker.new
+
+/-- Trait implementation: [sprinkler_core::rx_classify::{impl core::default::Default for sprinkler_core::rx_classify::RxDropTracker}]
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 44:0-48:1 -/
+@[reducible]
+def rx_classify.RxDropTracker.Insts.CoreDefaultDefault : core.default.Default
+  rx_classify.RxDropTracker := {
+  default := rx_classify.RxDropTracker.Insts.CoreDefaultDefault.default
+}
+
+/-- [sprinkler_core::rx_classify::classify_rx_event]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 80:0-103:1
+    Visibility: public -/
+def rx_classify.classify_rx_event
+  (kernel_rx_gap_ns : Option Std.U64) (queue_delay_ns : Std.U64)
+  (socket_drop_delta : Std.U64) (missing_seq_count : Std.U64)
+  (burst_gap_threshold_ns : Std.U64) (vm_delay_threshold_ns : Std.U64) :
+  Result rx_classify.RxAttribution
+  := do
+  if socket_drop_delta > 0#u64
+  then ok rx_classify.RxAttribution.RxSocketDrop
+  else
+    if missing_seq_count > 0#u64
+    then ok rx_classify.RxAttribution.WireLoss
+    else
+      if vm_delay_threshold_ns > 0#u64
+      then
+        if queue_delay_ns >= vm_delay_threshold_ns
+        then ok rx_classify.RxAttribution.VmReadDelay
+        else
+          match kernel_rx_gap_ns with
+          | none => ok rx_classify.RxAttribution.OnTime
+          | some k_gap =>
+            if k_gap < burst_gap_threshold_ns
+            then ok rx_classify.RxAttribution.WireBurst
+            else ok rx_classify.RxAttribution.OnTime
+      else
+        match kernel_rx_gap_ns with
+        | none => ok rx_classify.RxAttribution.OnTime
+        | some k_gap =>
+          if k_gap < burst_gap_threshold_ns
+          then ok rx_classify.RxAttribution.WireBurst
+          else ok rx_classify.RxAttribution.OnTime
+
 /-- [sprinkler_core::sink::MISSING_WINDOW_CAP]
     Source: 'crates/sprinkler-core/src/sink.rs', lines 7:0-7:43
     Visibility: public -/

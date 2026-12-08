@@ -2,6 +2,7 @@ import SprinklerCore
 import SprinklerProofs.Guardrails
 import SprinklerProofs.Histogram
 import SprinklerProofs.Pacer
+import SprinklerProofs.RxClassify
 import SprinklerProofs.Sink
 import SprinklerProofs.Time
 import SprinklerProofs.Wire

@@ -352,6 +352,31 @@ pub fn format_sink_summary_pretty(s: &SinkSummary) -> String {
                 p.pct_color(s.rx_long_gap_pct, 1.0, &rxl_text),
             ),
         ),
+        row(
+            "rx_queue_us",
+            format!(
+                "p50={:.1}  p99={:.1}  p999={:.1}  max={:.1}  src={} ({}/{})  drops={}",
+                s.rx_queue_delay_p50_us,
+                s.rx_queue_delay_p99_us,
+                s.rx_queue_delay_p999_us,
+                s.rx_queue_delay_max_us,
+                p.cyan(s.kernel_ts_source.as_str()),
+                s.kernel_ts_packets,
+                s.received,
+                p.zero_or_red(s.rx_socket_drops, &s.rx_socket_drops.to_string()),
+            ),
+        ),
+        row(
+            "attribution",
+            format!(
+                "on_time={}  wire_burst={}  vm_read_delay={}  rx_socket_drop={}  wire_loss={}",
+                s.attribution.on_time,
+                s.attribution.wire_burst,
+                s.attribution.vm_read_delay,
+                s.attribution.rx_socket_drop,
+                s.attribution.wire_loss,
+            ),
+        ),
     ];
 
     if let Some(entries) = s.event_log_entries {

@@ -2,6 +2,7 @@ import Lean
 import SprinklerProofs.Guardrails
 import SprinklerProofs.Histogram
 import SprinklerProofs.Pacer
+import SprinklerProofs.RxClassify
 import SprinklerProofs.Sink
 import SprinklerProofs.Time
 import SprinklerProofs.Wire
@@ -38,6 +39,9 @@ run_cmd do
     `SprinklerProofs.Pacer.advance_normal,
     `SprinklerProofs.Pacer.advance_slipped_no_catchup_burst,
     `SprinklerProofs.Pacer.advance_never_panics,
+    `SprinklerProofs.RxClassify.rx_queue_delay_ns_spec,
+    `SprinklerProofs.RxClassify.rx_drop_tracker_observe_spec,
+    `SprinklerProofs.RxClassify.classify_rx_event_precedence,
     `SprinklerProofs.Sink.missing_window_insert_spec,
     `SprinklerProofs.Sink.on_invalid_magic_spec,
     `SprinklerProofs.Sink.on_stamped_first_packet,
