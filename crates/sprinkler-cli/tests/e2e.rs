@@ -1124,3 +1124,270 @@ fn rx_socket_drop_attribution_overrides_loss_and_delay() {
     let attr2 = classify_rx_event(Some(50_000), 20_000_000, delta2, 2, 1_250_000, 2_500_000);
     assert_eq!(attr2, RxAttribution::WireLoss);
 }
+
+#[test]
+fn tx_log_streams_every_packet_and_correlates_with_sink_loopback() {
+    let dir = TempDir::new().expect("tempdir");
+    let tx_log_path = dir.path().join("tx.jsonl");
+    let rx_log_path = dir.path().join("rx.jsonl");
+
+    // Pick an ephemeral free loopback UDP port.
+    let probe_sock = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral");
+    let sink_addr = probe_sock.local_addr().expect("local_addr");
+    drop(probe_sock);
+
+    let bin = env!("CARGO_BIN_EXE_sprinkler");
+    let sink_child = Command::new(bin)
+        .args([
+            "sink",
+            "--bind",
+            &sink_addr.to_string(),
+            "--duration",
+            "3s",
+            "--expect-interval",
+            "2.5ms",
+            "--expect-bytes",
+            "41",
+            "--expect-stamped",
+            "--event-log",
+            rx_log_path.to_str().unwrap(),
+            "--no-tui",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sprinkler sink");
+
+    // Give sink a moment to bind.
+    thread::sleep(Duration::from_millis(150));
+
+    let run_out = Command::new(bin)
+        .args([
+            "run",
+            "--target",
+            &sink_addr.to_string(),
+            "--bind",
+            "127.0.0.1:0",
+            "--interval",
+            "2.5ms",
+            "--payload-bytes",
+            "41",
+            "--payload-mode",
+            "stamped",
+            "--duration",
+            "1.5s",
+            "--dscp",
+            "cs1",
+            "--report-interval",
+            "0s",
+            "--tx-log",
+            tx_log_path.to_str().unwrap(),
+            "--no-tui",
+            "--json",
+        ])
+        .output()
+        .expect("run sprinkler run");
+    assert!(
+        run_out.status.success(),
+        "sprinkler run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let sink_out = sink_child.wait_with_output().expect("wait sink");
+    assert!(
+        sink_out.status.success(),
+        "sprinkler sink failed: {}",
+        String::from_utf8_lossy(&sink_out.stderr)
+    );
+
+    let run_summary: serde_json::Value =
+        serde_json::from_slice(&run_out.stdout).expect("parse run json");
+    let packets_sent = run_summary["packets_sent"].as_u64().expect("packets_sent");
+    let session_id = run_summary["session_id"].as_u64().expect("session_id");
+    assert!(
+        packets_sent >= 400,
+        "expected >= 400 packets, got {packets_sent}"
+    );
+    assert_eq!(run_summary["tx_log_entries"].as_u64(), Some(packets_sent));
+
+    let tx_raw = fs::read_to_string(&tx_log_path).expect("read tx log");
+    let tx_lines: Vec<serde_json::Value> = tx_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid tx jsonl"))
+        .collect();
+    assert_eq!(tx_lines.len() as u64, packets_sent + 1);
+
+    // Check first and last packet records + trailing summary.
+    for (idx, rec) in tx_lines[..packets_sent as usize].iter().enumerate() {
+        assert_eq!(rec["seq"].as_u64(), Some(idx as u64));
+        assert_eq!(rec["session_id"].as_u64(), Some(session_id));
+        assert!(rec["scheduled_unix_ns"].as_u64().unwrap_or(0) > 1_700_000_000_000_000_000);
+        assert!(rec["actual_unix_ns"].as_u64().unwrap_or(0) > 1_700_000_000_000_000_000);
+        assert!(rec.get("send_late_us").is_some());
+        assert_eq!(rec["payload_bytes"].as_u64(), Some(41));
+        assert_eq!(rec["dscp"].as_u64(), Some(8)); // CS1
+    }
+    assert_eq!(
+        tx_lines.last().unwrap()["summary"]["packets_sent"].as_u64(),
+        Some(packets_sent)
+    );
+
+    // Run tools/correlate.py in sequence-matched JSON and Markdown modes.
+    let correlate_py = format!("{}/../../tools/correlate.py", env!("CARGO_MANIFEST_DIR"));
+    let corr_json_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--tx-log",
+            tx_log_path.to_str().unwrap(),
+            "--rx-log",
+            rx_log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py --json");
+    assert!(
+        corr_json_out.status.success(),
+        "correlate.py --json failed: {}",
+        String::from_utf8_lossy(&corr_json_out.stderr)
+    );
+    let corr: serde_json::Value =
+        serde_json::from_slice(&corr_json_out.stdout).expect("parse correlate json");
+    assert_eq!(corr["mode"].as_str(), Some("sequence_matched"));
+    assert_eq!(corr["tx_records_loaded"].as_u64(), Some(packets_sent));
+    assert_eq!(corr["unmatched_rx_events"].as_u64(), Some(0));
+
+    let corr_md_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--tx-log",
+            tx_log_path.to_str().unwrap(),
+            "--rx-log",
+            rx_log_path.to_str().unwrap(),
+            "--markdown",
+        ])
+        .output()
+        .expect("run correlate.py --markdown");
+    assert!(
+        corr_md_out.status.success(),
+        "correlate.py --markdown failed: {}",
+        String::from_utf8_lossy(&corr_md_out.stderr)
+    );
+    let md = String::from_utf8_lossy(&corr_md_out.stdout);
+    assert!(md.contains("WireBurstH3") && md.contains("WireLossH4") && md.contains("RxSocketDrop"));
+}
+
+#[test]
+fn correlate_py_synthetic_fault_injection_covers_all_six_classes() {
+    let dir = TempDir::new().expect("tempdir");
+    let tx_log_path = dir.path().join("synth-tx.jsonl");
+    let rx_log_path = dir.path().join("synth-rx.jsonl");
+
+    let sid: u64 = 1_765_200_000_000_000_000;
+    let interval_ns: u64 = 2_500_000;
+
+    // Emit 70 TX records; inject a LateTx slip on seq 20 (send_late_us = 8500).
+    let mut tx_lines = Vec::new();
+    for seq in 0..70u64 {
+        let sched = sid + seq * interval_ns;
+        let late_us = if seq == 20 { 8_500 } else { 20 };
+        let actual = sched + late_us * 1_000;
+        tx_lines.push(format!(
+            r#"{{"seq":{seq},"session_id":{sid},"scheduled_unix_ns":{sched},"actual_unix_ns":{actual},"send_late_us":{late_us},"payload_bytes":41,"dscp":8}}"#
+        ));
+    }
+    tx_lines.push(format!(
+        r#"{{"summary":{{"session_id":{sid},"interval_us":2500.0,"packets_sent":70}}}}"#
+    ));
+    fs::write(&tx_log_path, tx_lines.join("\n") + "\n").expect("write synth tx");
+
+    // Inject RX events covering all 6 attribution classes:
+    // 1. Clean (seq 10)
+    // 2. LateTx (seq 20 -> matches TX send_late_us=8500)
+    // 3. VmReadDelay (seq 30 -> kernel_rx_unix_ns 9ms before unix_ns)
+    // 4. RxSocketDrop (seq 40 -> so_rxq_ovfl=2 overrides missing_seq & rx_gap)
+    // 5. WireBurstH3 (seq 45 -> compressed burst, 0% loss, clean TX & VM)
+    // 6. WireLossH4 (missing_seq 50..=51 + following rx_long_gap at seq 52)
+    let rx_lines = [
+        format!(
+            r#"{{"event":"rx_packet","session_id":{sid},"seq":10,"unix_ns":{},"rx_delta_us":2510,"utc":"2026-12-08T12:00:00.025000000Z"}}"#,
+            sid + 10 * interval_ns
+        ),
+        format!(
+            r#"{{"event":"rx_long_gap","session_id":{sid},"seq":20,"unix_ns":{},"rx_gap_us":11000.0,"tx_gap_us":11000.0,"utc":"2026-12-08T12:00:00.058500000Z"}}"#,
+            sid + 20 * interval_ns + 8_500_000
+        ),
+        format!(
+            r#"{{"event":"rx_long_gap","session_id":{sid},"seq":30,"unix_ns":{},"kernel_rx_unix_ns":{},"rx_gap_us":11500.0,"tx_gap_us":2500.0,"utc":"2026-12-08T12:00:00.084000000Z"}}"#,
+            sid + 30 * interval_ns + 9_000_000,
+            sid + 30 * interval_ns
+        ),
+        format!(
+            r#"{{"event":"rx_long_gap","session_id":{sid},"seq":40,"unix_ns":{},"rx_gap_us":15000.0,"missing_seq":2,"so_rxq_ovfl":2,"utc":"2026-12-08T12:00:00.100000000Z"}}"#,
+            sid + 40 * interval_ns
+        ),
+        format!(
+            r#"{{"event":"rx_burst","seq":45,"from_seq":42,"to_seq":46,"burst_count":5,"tx_span_us":12500.0,"burst_span_us":800.0,"unix_ns":{},"utc":"2026-12-08T12:00:00.112500000Z"}}"#,
+            sid + 45 * interval_ns
+        ),
+        format!(
+            r#"{{"event":"missing_seq","from_seq":50,"to_seq":51,"missing_count":2,"unix_ns":{},"utc":"2026-12-08T12:00:00.130000000Z"}}"#,
+            sid + 52 * interval_ns
+        ),
+        format!(
+            r#"{{"event":"rx_long_gap","seq":52,"unix_ns":{},"rx_gap_us":7500.0,"tx_gap_us":7500.0,"utc":"2026-12-08T12:00:00.130000000Z"}}"#,
+            sid + 52 * interval_ns
+        ),
+    ];
+    fs::write(&rx_log_path, rx_lines.join("\n") + "\n").expect("write synth rx");
+
+    let correlate_py = format!("{}/../../tools/correlate.py", env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--tx-log",
+            tx_log_path.to_str().unwrap(),
+            "--rx-log",
+            rx_log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py synthetic");
+    assert!(
+        out.status.success(),
+        "correlate.py failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let res: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert_eq!(res["mode"].as_str(), Some("sequence_matched"));
+    assert_eq!(res["matched_by_seq"].as_u64(), Some(7));
+    assert_eq!(res["unmatched_rx_events"].as_u64(), Some(0));
+
+    let counts = &res["attribution_counts"];
+    assert_eq!(counts["Clean"].as_u64(), Some(1));
+    assert_eq!(counts["LateTx"].as_u64(), Some(1));
+    assert_eq!(counts["VmReadDelay"].as_u64(), Some(1));
+    assert_eq!(counts["RxSocketDrop"].as_u64(), Some(1));
+    assert_eq!(counts["WireBurstH3"].as_u64(), Some(1));
+    assert_eq!(counts["WireLossH4"].as_u64(), Some(2));
+
+    // Also verify backwards-compatible legacy UTC mode (--rx-events alias).
+    let legacy_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--rx-events",
+            rx_log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py legacy");
+    assert!(
+        legacy_out.status.success(),
+        "correlate.py legacy failed: {}",
+        String::from_utf8_lossy(&legacy_out.stderr)
+    );
+    let legacy: serde_json::Value =
+        serde_json::from_slice(&legacy_out.stdout).expect("legacy json");
+    assert_eq!(legacy["rx_missing_events"].as_u64(), Some(1));
+    assert_eq!(legacy["rx_burst_count"].as_u64(), Some(1));
+}

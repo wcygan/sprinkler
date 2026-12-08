@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sprinkler_core::correlate::compute_send_late_us;
 use sprinkler_core::histogram::GapHistogram as CoreGapHistogram;
 pub use sprinkler_core::pacer::AdvanceOutcome;
 use sprinkler_core::pacer::{PacerScheduleCore, compute_wake_overshoot_ns, is_long_gap};
@@ -173,8 +174,21 @@ pub struct GapRecord {
     pub send_us: f64,
 }
 
+/// Zero-allocation per-packet send record passed from the TX hot loop to the background TX logger.
+#[derive(Debug, Clone, Copy)]
+struct TxRecordRaw {
+    seq: u64,
+    session_id: u64,
+    scheduled_unix_ns: u64,
+    actual_unix_ns: u64,
+    send_late_us: u64,
+    payload_bytes: u16,
+    dscp: u8,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunSummary {
+    pub session_id: u64,
     pub started_at_utc: String,
     pub started_at_unix_ns: u64,
     pub ended_at_utc: String,
@@ -205,6 +219,7 @@ pub struct RunSummary {
     pub actual_pps: f64,
     pub actual_wire_kbps: f64,
     pub gap_log_entries: Option<u64>,
+    pub tx_log_entries: Option<u64>,
     pub strict_passed: bool,
 }
 
@@ -284,6 +299,55 @@ fn spawn_gap_logger(path: PathBuf) -> io::Result<GapLoggerHandle> {
     })
 }
 
+const TX_LOG_CHANNEL_CAPACITY: usize = 65_536;
+
+struct TxLoggerHandle {
+    tx: mpsc::SyncSender<TxRecordRaw>,
+    summary_tx: mpsc::SyncSender<RunSummary>,
+    join: thread::JoinHandle<io::Result<u64>>,
+}
+
+fn spawn_tx_logger(path: PathBuf) -> io::Result<TxLoggerHandle> {
+    let file = File::create(&path)?;
+    let (tx, rx) = mpsc::sync_channel::<TxRecordRaw>(TX_LOG_CHANNEL_CAPACITY);
+    let (summary_tx, summary_rx) = mpsc::sync_channel::<RunSummary>(1);
+
+    let join = thread::Builder::new()
+        .name("sprinkler-tx-log".to_string())
+        .spawn(move || -> io::Result<u64> {
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            let mut count: u64 = 0;
+            while let Ok(raw) = rx.recv() {
+                writeln!(
+                    writer,
+                    "{{\"seq\":{},\"session_id\":{},\"scheduled_unix_ns\":{},\"actual_unix_ns\":{},\"send_late_us\":{},\"payload_bytes\":{},\"dscp\":{}}}",
+                    raw.seq,
+                    raw.session_id,
+                    raw.scheduled_unix_ns,
+                    raw.actual_unix_ns,
+                    raw.send_late_us,
+                    raw.payload_bytes,
+                    raw.dscp,
+                )?;
+                count += 1;
+            }
+            if let Ok(summary) = summary_rx.recv() {
+                let line = GapLogSummaryLine { summary: &summary };
+                serde_json::to_writer(&mut writer, &line)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                writer.write_all(b"\n")?;
+            }
+            writer.flush()?;
+            Ok(count)
+        })?;
+
+    Ok(TxLoggerHandle {
+        tx,
+        summary_tx,
+        join,
+    })
+}
+
 /// Runs the dedicated TX pacer on the current (or dedicated) OS thread, updating `stats`
 /// lock-free and stopping cleanly on `shutdown` or `cfg.duration`.
 pub fn run_pacer_with_stats(
@@ -297,6 +361,10 @@ pub fn run_pacer_with_stats(
 
     let gap_logger = match &cfg.gap_log_path {
         Some(path) => Some(spawn_gap_logger(path.clone())?),
+        None => None,
+    };
+    let tx_logger = match &cfg.tx_log_path {
+        Some(path) => Some(spawn_tx_logger(path.clone())?),
         None => None,
     };
 
@@ -353,6 +421,10 @@ pub fn run_pacer_with_stats(
         Some(h) => (Some(h.tx), Some(h.summary_tx), Some(h.join)),
         None => (None, None, None),
     };
+    let (tx_log_tx, tx_summary_tx, tx_join) = match tx_logger {
+        Some(h) => (Some(h.tx), Some(h.summary_tx), Some(h.join)),
+        None => (None, None, None),
+    };
 
     let mut buf = [0u8; MAX_PAYLOAD_BYTES];
     let payload = &mut buf[..cfg.payload_bytes];
@@ -364,7 +436,9 @@ pub fn run_pacer_with_stats(
         ((interval.as_nanos() as f64) * cfg.long_gap_multiplier).min(u64::MAX as f64) as u64;
 
     let started_at_unix_ns = unix_now_ns();
+    let session_id = started_at_unix_ns;
     let started_at_utc = format_utc_rfc3339(started_at_unix_ns);
+    let dscp_codepoint = cfg.dscp.codepoint();
     let cpu_start_ns = thread_cpu_time_ns();
     let start = Instant::now();
     let stop_at = cfg.duration.map(|d| start + d);
@@ -380,6 +454,7 @@ pub fn run_pacer_with_stats(
     let mut local_max_wake_overshoot_ns: u64 = 0;
     let mut gap_hist = GapHistogram::default();
     let mut gap_send_failed = false;
+    let mut tx_log_dropped: u64 = 0;
 
     'send_loop: loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -462,6 +537,26 @@ pub fn run_pacer_with_stats(
                 stats.packets_sent.store(local_sent, Ordering::Relaxed);
                 stats.bytes_sent.store(local_bytes, Ordering::Relaxed);
 
+                if let Some(ref ttx) = tx_log_tx {
+                    let scheduled_unix_ns = started_at_unix_ns.saturating_add(target_ns);
+                    let actual_unix_ns = started_at_unix_ns.saturating_add(tx_ns);
+                    let send_late_us = compute_send_late_us(actual_unix_ns, scheduled_unix_ns);
+                    if ttx
+                        .try_send(TxRecordRaw {
+                            seq,
+                            session_id,
+                            scheduled_unix_ns,
+                            actual_unix_ns,
+                            send_late_us,
+                            payload_bytes: n.min(u16::MAX as usize) as u16,
+                            dscp: dscp_codepoint,
+                        })
+                        .is_err()
+                    {
+                        tx_log_dropped = tx_log_dropped.saturating_add(1);
+                    }
+                }
+
                 if let Some(prev) = prev_tx_ns {
                     let gap_ns = tx_ns.saturating_sub(prev);
                     gap_hist.record_ns(gap_ns);
@@ -507,6 +602,7 @@ pub fn run_pacer_with_stats(
     }
 
     drop(gap_tx);
+    drop(tx_log_tx);
     progress_done.store(true, Ordering::Relaxed);
     if let Some(h) = progress_handle {
         let _ = h.join();
@@ -536,6 +632,7 @@ pub fn run_pacer_with_stats(
     let strict_passed = long_gap_pct <= cfg.max_long_gap_pct && local_errors == 0;
 
     let mut summary = RunSummary {
+        session_id,
         started_at_utc,
         started_at_unix_ns,
         ended_at_utc,
@@ -566,6 +663,7 @@ pub fn run_pacer_with_stats(
         actual_pps,
         actual_wire_kbps,
         gap_log_entries: None,
+        tx_log_entries: None,
         strict_passed,
     };
 
@@ -581,6 +679,20 @@ pub fn run_pacer_with_stats(
             )));
         }
         summary.gap_log_entries = Some(logged_entries);
+    }
+
+    if let (Some(stx), Some(join)) = (tx_summary_tx, tx_join) {
+        let _ = stx.send(summary.clone());
+        let logged_entries = join
+            .join()
+            .map_err(|_| io::Error::other("tx logger thread panicked"))??;
+        if tx_log_dropped > 0 || logged_entries != summary.packets_sent {
+            return Err(io::Error::other(format!(
+                "tx log count mismatch: logged {} entries (dropped {}) but summary recorded {} packets sent",
+                logged_entries, tx_log_dropped, summary.packets_sent
+            )));
+        }
+        summary.tx_log_entries = Some(logged_entries);
     }
 
     Ok(summary)

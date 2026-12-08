@@ -27,3 +27,4 @@ report_interval = "10s"
 long_gap_multiplier = 2.0
 max_long_gap_pct = 1.0
 # gap_log_path = "sprinkler-gaps.jsonl"  # Uncapped JSONL gap log with UTC RFC 3339 timestamps + final summary
+# tx_log_path = "sprinkler-tx.jsonl"     # Optional per-packet TX send-record JSONL for sequence-matched correlation

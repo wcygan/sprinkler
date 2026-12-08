@@ -289,6 +289,7 @@ pub struct RawTelemetry {
     #[serde(default = "default_max_long_gap_pct")]
     pub max_long_gap_pct: f64,
     pub gap_log_path: Option<PathBuf>,
+    pub tx_log_path: Option<PathBuf>,
 }
 
 impl Default for RawTelemetry {
@@ -298,6 +299,7 @@ impl Default for RawTelemetry {
             long_gap_multiplier: default_long_gap_multiplier(),
             max_long_gap_pct: default_max_long_gap_pct(),
             gap_log_path: None,
+            tx_log_path: None,
         }
     }
 }
@@ -350,6 +352,7 @@ pub struct ConfigOverrides {
     pub long_gap_multiplier: Option<f64>,
     pub max_long_gap_pct: Option<f64>,
     pub gap_log: Option<PathBuf>,
+    pub tx_log: Option<PathBuf>,
 }
 
 /// Validated, resolved runtime configuration.
@@ -376,6 +379,7 @@ pub struct EffectiveConfig {
     pub long_gap_multiplier: f64,
     pub max_long_gap_pct: f64,
     pub gap_log_path: Option<PathBuf>,
+    pub tx_log_path: Option<PathBuf>,
     pub wire_bytes: usize,
     pub pps: f64,
     pub wire_kbps: f64,
@@ -415,6 +419,11 @@ impl EffectiveConfig {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "disabled".to_string());
+        let tx_log = self
+            .tx_log_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "disabled".to_string());
         let family = if self.target_addr.is_ipv6() {
             "IPv6"
         } else {
@@ -432,7 +441,7 @@ impl EffectiveConfig {
              dscp:            {dscp}\n\
              ttl:             {ttl_str}\n\
              safety:          min_interval={min_interval}, max_wire_kbps={max_wire_kbps:.1}\n\
-             telemetry:       report_interval={report_interval}, long_gap_multiplier={lgm}x, max_long_gap_pct={mlgp}%, gap_log={gap_log}",
+             telemetry:       report_interval={report_interval}, long_gap_multiplier={lgm}x, max_long_gap_pct={mlgp}%, gap_log={gap_log}, tx_log={tx_log}",
             target_raw = self.target_raw,
             target_addr = self.target_addr,
             bind_addr = self.bind_addr,
@@ -481,6 +490,7 @@ impl EffectiveConfig {
             long_gap_multiplier: self.long_gap_multiplier,
             max_long_gap_pct: self.max_long_gap_pct,
             gap_log_path: self.gap_log_path.as_ref().map(|p| p.display().to_string()),
+            tx_log_path: self.tx_log_path.as_ref().map(|p| p.display().to_string()),
         }
     }
 }
@@ -515,6 +525,7 @@ pub struct EffectiveConfigSummary {
     pub long_gap_multiplier: f64,
     pub max_long_gap_pct: f64,
     pub gap_log_path: Option<String>,
+    pub tx_log_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -691,6 +702,9 @@ pub fn resolve_and_validate(
     }
     if let Some(ref gap_log) = overrides.gap_log {
         raw.telemetry.gap_log_path = Some(gap_log.clone());
+    }
+    if let Some(ref tx_log) = overrides.tx_log {
+        raw.telemetry.tx_log_path = Some(tx_log.clone());
     }
 
     // 2. Parse & validate target address
@@ -917,6 +931,7 @@ pub fn resolve_and_validate(
         long_gap_multiplier: raw.telemetry.long_gap_multiplier,
         max_long_gap_pct: raw.telemetry.max_long_gap_pct,
         gap_log_path: raw.telemetry.gap_log_path,
+        tx_log_path: raw.telemetry.tx_log_path,
         wire_bytes,
         pps,
         wire_kbps,
@@ -987,6 +1002,7 @@ max_long_gap_pct = 1.0
             duration: Some("5s".to_string()),
             dscp: Some("le".to_string()),
             gap_log: Some(PathBuf::from("gaps.jsonl")),
+            tx_log: Some(PathBuf::from("tx.jsonl")),
             ..Default::default()
         };
         let cfg = resolve_and_validate(raw, None, &overrides).unwrap();
@@ -997,6 +1013,7 @@ max_long_gap_pct = 1.0
         assert_eq!(cfg.dscp, Dscp::LE);
         assert_eq!(cfg.dscp.tos_byte(), 0x04);
         assert_eq!(cfg.gap_log_path, Some(PathBuf::from("gaps.jsonl")));
+        assert_eq!(cfg.tx_log_path, Some(PathBuf::from("tx.jsonl")));
     }
 
     #[test]

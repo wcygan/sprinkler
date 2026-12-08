@@ -6,6 +6,7 @@
     clippy::manual_range_contains
 )]
 
+pub mod correlate;
 pub mod guardrails;
 pub mod histogram;
 pub mod pacer;

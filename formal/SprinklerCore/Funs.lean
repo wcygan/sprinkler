@@ -21,6 +21,95 @@ set_option maxRecDepth 2048
 
 namespace sprinkler_core
 
+/-- [sprinkler_core::correlate::classify_event]:
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 62:0-79:1
+    Visibility: public -/
+def correlate.classify_event
+  (sample : correlate.CorrelateSample)
+  (thresholds : correlate.CorrelateThresholds) :
+  Result correlate.AttributionClass
+  := do
+  if sample.rx_socket_drops > 0#u64
+  then ok correlate.AttributionClass.RxSocketDrop
+  else
+    if sample.send_late_us > thresholds.tx_late_threshold_us
+    then ok correlate.AttributionClass.LateTx
+    else
+      if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
+      then ok correlate.AttributionClass.VmReadDelay
+      else
+        if sample.missing_seq > 0#u64
+        then ok correlate.AttributionClass.WireLossH4
+        else
+          if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+          then ok correlate.AttributionClass.WireBurstH3
+          else ok correlate.AttributionClass.Clean
+
+/-- [sprinkler_core::correlate::compute_send_late_us]:
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 84:0-86:1
+    Visibility: public -/
+def correlate.compute_send_late_us
+  (actual_ns : Std.U64) (scheduled_ns : Std.U64) : Result Std.U64 := do
+  let i ← lift (core.num.U64.saturating_sub actual_ns scheduled_ns)
+  i / 1000#u64
+
+/-- [sprinkler_core::correlate::compute_gap_excess_us]:
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 90:0-92:1
+    Visibility: public -/
+def correlate.compute_gap_excess_us
+  (rx_delta_us : Std.U64) (expected_interval_us : Std.U64) :
+  Result Std.U64
+  := do
+  ok (core.num.U64.saturating_sub rx_delta_us expected_interval_us)
+
+/-- [sprinkler_core::correlate::compute_burst_compression_us]:
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 96:0-98:1
+    Visibility: public -/
+def correlate.compute_burst_compression_us
+  (tx_span_us : Std.U64) (rx_span_us : Std.U64) : Result Std.U64 := do
+  ok (core.num.U64.saturating_sub tx_span_us rx_span_us)
+
+/-- [sprinkler_core::correlate::is_compressed_burst]:
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 103:0-111:1
+    Visibility: public -/
+def correlate.is_compressed_burst
+  (tx_span_us : Std.U64) (rx_span_us : Std.U64) (packet_count : Std.U64) :
+  Result Bool
+  := do
+  if packet_count < 3#u64
+  then ok false
+  else
+    if tx_span_us <= rx_span_us
+    then ok false
+    else let i ← tx_span_us / 4#u64
+         ok (rx_span_us <= i)
+
+/-- [sprinkler_core::correlate::is_wire_attributed]:
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 115:0-124:1
+    Visibility: public -/
+def correlate.is_wire_attributed
+  («class» : correlate.AttributionClass) : Result Bool := do
+  match «class» with
+  | correlate.AttributionClass.Clean => ok false
+  | correlate.AttributionClass.LateTx => ok false
+  | correlate.AttributionClass.VmReadDelay => ok false
+  | correlate.AttributionClass.RxSocketDrop => ok false
+  | correlate.AttributionClass.WireBurstH3 => ok true
+  | correlate.AttributionClass.WireLossH4 => ok true
+
+/-- [sprinkler_core::correlate::is_host_attributed]:
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 129:0-138:1
+    Visibility: public -/
+def correlate.is_host_attributed
+  («class» : correlate.AttributionClass) : Result Bool := do
+  match «class» with
+  | correlate.AttributionClass.Clean => ok false
+  | correlate.AttributionClass.LateTx => ok true
+  | correlate.AttributionClass.VmReadDelay => ok true
+  | correlate.AttributionClass.RxSocketDrop => ok true
+  | correlate.AttributionClass.WireBurstH3 => ok false
+  | correlate.AttributionClass.WireLossH4 => ok false
+
 /-- [sprinkler_core::guardrails::HARD_MIN_INTERVAL_NS]
     Source: 'crates/sprinkler-core/src/guardrails.rs', lines 6:0-6:46
     Visibility: public -/

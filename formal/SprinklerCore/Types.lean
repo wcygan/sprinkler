@@ -20,6 +20,37 @@ set_option maxRecDepth 2048
 
 namespace sprinkler_core
 
+/-- [sprinkler_core::correlate::AttributionClass]
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 21:0-28:1
+    Visibility: public -/
+@[discriminant isize]
+inductive correlate.AttributionClass where
+| Clean : correlate.AttributionClass
+| LateTx : correlate.AttributionClass
+| VmReadDelay : correlate.AttributionClass
+| RxSocketDrop : correlate.AttributionClass
+| WireBurstH3 : correlate.AttributionClass
+| WireLossH4 : correlate.AttributionClass
+
+/-- [sprinkler_core::correlate::CorrelateThresholds]
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 32:0-43:1
+    Visibility: public -/
+structure correlate.CorrelateThresholds where
+  expected_interval_us : Std.U64
+  tx_late_threshold_us : Std.U64
+  rx_gap_threshold_us : Std.U64
+  vm_queue_threshold_us : Std.U64
+
+/-- [sprinkler_core::correlate::CorrelateSample]
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 47:0-58:1
+    Visibility: public -/
+structure correlate.CorrelateSample where
+  send_late_us : Std.U64
+  rx_delta_us : Std.U64
+  rx_queue_delay_us : Std.U64
+  missing_seq : Std.U64
+  rx_socket_drops : Std.U64
+
 /-- [sprinkler_core::guardrails::PayloadModeCore]
     Source: 'crates/sprinkler-core/src/guardrails.rs', lines 13:0-16:1
     Visibility: public -/

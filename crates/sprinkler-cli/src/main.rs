@@ -94,6 +94,9 @@ struct ConfigOverrideArgs {
     /// Override [telemetry].gap_log_path
     #[arg(long)]
     gap_log: Option<PathBuf>,
+    /// Override [telemetry].tx_log_path (per-packet TX send-record JSONL)
+    #[arg(long)]
+    tx_log: Option<PathBuf>,
 }
 
 impl ConfigOverrideArgs {
@@ -117,6 +120,7 @@ impl ConfigOverrideArgs {
             long_gap_multiplier: self.long_gap_multiplier,
             max_long_gap_pct: self.max_long_gap_pct,
             gap_log: self.gap_log.clone(),
+            tx_log: self.tx_log.clone(),
         })
     }
 }
