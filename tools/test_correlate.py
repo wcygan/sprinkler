@@ -25,11 +25,13 @@ def _make_tx_records(
     base_ns: int = 1_765_300_000_000_000_000,
     interval_ns: int = 2_500_000,
     late_by_seq: dict[int, int] | None = None,
+    actual_offset_ns_by_seq: dict[int, int] | None = None,
 ) -> list[dict]:
     late_map = late_by_seq or {}
+    offset_map = actual_offset_ns_by_seq or {}
     out = []
     for seq in seqs:
-        sched = base_ns + seq * interval_ns
+        sched = base_ns + seq * interval_ns + offset_map.get(seq, 0)
         late_us = late_map.get(seq, 20)
         out.append(
             {
@@ -48,6 +50,7 @@ def _make_tx_records(
 class TestClassifyEventMirror(unittest.TestCase):
     def setUp(self) -> None:
         self.th = dict(
+            expected_interval_us=2_500,
             tx_late_threshold_us=2_500,
             rx_gap_threshold_us=5_000,
             vm_queue_threshold_us=2_500,
@@ -56,30 +59,152 @@ class TestClassifyEventMirror(unittest.TestCase):
     def _clean_kwargs(self) -> dict:
         return dict(
             send_late_us=20,
+            tx_delta_us=2_500,
+            tx_delta_known=True,
             rx_delta_us=2_500,
             rx_queue_delay_us=50,
             missing_seq=0,
+            unconfirmed_missing_seq=0,
             recovered_seq=0,
             rx_socket_drops=0,
             rx_clock_step=False,
             tx_matched=True,
-            verified_wire_timing=False,
+            verified_kernel_burst=False,
+            verified_kernel_gap=False,
+            app_burst_observed=False,
             **self.th,
         )
 
-    def test_all_ten_classes_and_disjoint_partition(self) -> None:
+    def test_pure_gap_and_hold_helpers(self) -> None:
+        self.assertEqual(correlate.compute_added_rx_gap_us(50_000, 2_500), 47_500)
+        self.assertEqual(correlate.compute_added_rx_gap_us(50_000, 50_000), 0)
+        self.assertEqual(correlate.compute_added_rx_gap_us(2_000, 5_000), 0)
+
+        self.assertEqual(correlate.added_gap_threshold_us(2_500, 5_000), 2_500)
+        self.assertEqual(correlate.added_gap_threshold_us(5_000, 2_500), 0)
+
+        self.assertFalse(correlate.is_sender_gap(5_000, 2_500, 2_500))
+        self.assertTrue(correlate.is_sender_gap(5_001, 2_500, 2_500))
+        self.assertTrue(correlate.is_sender_gap(50_000, 2_500, 2_500))
+
+        self.assertTrue(correlate.has_confirmed_added_rx_gap(50_000, 2_500, 2_500, 5_000))
+        self.assertFalse(correlate.has_confirmed_added_rx_gap(50_000, 50_000, 2_500, 5_000))
+        self.assertFalse(correlate.has_confirmed_added_rx_gap(5_100, 4_500, 2_500, 5_000))
+        self.assertTrue(correlate.has_confirmed_added_rx_gap(7_001, 4_500, 2_500, 5_000))
+
+        # has_verified_path_hold requires tx_delta_known
+        self.assertFalse(
+            correlate.has_verified_path_hold(False, True, True, 50_000, 2_500, 2_500, 5_000)
+        )
+        self.assertTrue(
+            correlate.has_verified_path_hold(True, True, False, 0, 2_500, 2_500, 5_000)
+        )
+        self.assertTrue(
+            correlate.has_verified_path_hold(True, False, True, 50_000, 2_500, 2_500, 5_000)
+        )
+        self.assertFalse(
+            correlate.has_verified_path_hold(True, False, True, 5_100, 4_500, 2_500, 5_000)
+        )
+
+    def test_all_twelve_classes_and_disjoint_partition(self) -> None:
         base = self._clean_kwargs()
         cases = [
             ("Clean", {}),
-            ("RxSocketDrop", dict(rx_socket_drops=1, rx_clock_step=True, send_late_us=9_000, missing_seq=2)),
-            ("ClockStep", dict(rx_clock_step=True, send_late_us=9_000, rx_queue_delay_us=9_000, missing_seq=2)),
-            ("LateTx", dict(send_late_us=9_000, rx_queue_delay_us=9_000, missing_seq=2, verified_wire_timing=True)),
-            ("VmReadDelay", dict(rx_queue_delay_us=9_000, missing_seq=2, verified_wire_timing=True)),
-            ("UnmatchedTx", dict(tx_matched=False, rx_delta_us=50_000, verified_wire_timing=True)),
-            ("WireLossH4", dict(missing_seq=2, recovered_seq=1, rx_delta_us=50_000, verified_wire_timing=True)),
-            ("RecoveredReorder", dict(recovered_seq=1, rx_delta_us=50_000, verified_wire_timing=False)),
-            ("WireBurstH3", dict(rx_delta_us=50_000, verified_wire_timing=True)),
-            ("UnverifiedRxGap", dict(rx_delta_us=50_000, verified_wire_timing=False)),
+            (
+                "RxSocketDrop",
+                dict(
+                    rx_socket_drops=1,
+                    rx_clock_step=True,
+                    send_late_us=9_000,
+                    tx_delta_us=50_000,
+                    missing_seq=2,
+                ),
+            ),
+            (
+                "ClockStep",
+                dict(
+                    rx_clock_step=True,
+                    send_late_us=9_000,
+                    tx_delta_us=50_000,
+                    rx_queue_delay_us=9_000,
+                    missing_seq=2,
+                ),
+            ),
+            (
+                "LateTx",
+                dict(
+                    send_late_us=9_000,
+                    tx_delta_us=50_000,
+                    rx_queue_delay_us=9_000,
+                    missing_seq=2,
+                    verified_kernel_burst=True,
+                ),
+            ),
+            (
+                "SenderGap",
+                dict(
+                    tx_delta_us=50_000,
+                    rx_delta_us=50_000,
+                    rx_queue_delay_us=9_000,
+                    missing_seq=2,
+                    verified_kernel_gap=True,
+                ),
+            ),
+            (
+                "VmReadDelay",
+                dict(
+                    rx_queue_delay_us=9_000,
+                    missing_seq=2,
+                    unconfirmed_missing_seq=1,
+                    verified_kernel_burst=True,
+                ),
+            ),
+            (
+                "UnmatchedTx",
+                dict(
+                    tx_matched=False,
+                    rx_delta_us=50_000,
+                    verified_kernel_gap=True,
+                ),
+            ),
+            (
+                "ConfirmedSendLoss",
+                dict(
+                    missing_seq=2,
+                    recovered_seq=1,
+                    rx_delta_us=50_000,
+                    verified_kernel_burst=True,
+                ),
+            ),
+            (
+                "VerifiedPathHold",
+                dict(
+                    rx_delta_us=50_000,
+                    verified_kernel_gap=True,
+                    recovered_seq=1,
+                ),
+            ),
+            (
+                "RecoveredReorder",
+                dict(
+                    recovered_seq=1,
+                    rx_delta_us=50_000,
+                    app_burst_observed=True,
+                ),
+            ),
+            (
+                "AppObservedBurst",
+                dict(
+                    app_burst_observed=True,
+                    rx_delta_us=50_000,
+                ),
+            ),
+            (
+                "UnverifiedRxGap",
+                dict(
+                    rx_delta_us=50_000,
+                ),
+            ),
         ]
         seen = set()
         for expected, overrides in cases:
@@ -90,7 +215,7 @@ class TestClassifyEventMirror(unittest.TestCase):
             seen.add(got)
 
         self.assertEqual(seen, set(correlate.ATTRIBUTION_CLASSES))
-        self.assertEqual(len(correlate.ATTRIBUTION_CLASSES), 10)
+        self.assertEqual(len(correlate.ATTRIBUTION_CLASSES), 12)
 
         for cls in correlate.ATTRIBUTION_CLASSES:
             flags = (
@@ -103,20 +228,34 @@ class TestClassifyEventMirror(unittest.TestCase):
             else:
                 self.assertEqual(flags, 1, f"class {cls} broke disjoint partition")
 
-    def test_unmatched_tx_never_triggers_late_tx_or_wire_classes(self) -> None:
+    def test_unmatched_tx_partial_missing_and_borderline_added_gap(self) -> None:
         base = self._clean_kwargs()
-        # Even with high send_late_us, unmatched TX cannot claim LateTx or WireLossH4.
+
+        # Unmatched TX cannot claim LateTx, SenderGap, ConfirmedSendLoss, or VerifiedPathHold.
         cls = correlate.classify_event(
             **{
                 **base,
                 "tx_matched": False,
                 "send_late_us": 50_000,
+                "tx_delta_us": 50_000,
                 "missing_seq": 2,
                 "rx_delta_us": 50_000,
-                "verified_wire_timing": True,
+                "verified_kernel_burst": True,
+                "verified_kernel_gap": True,
             }
         )
         self.assertEqual(cls, "UnmatchedTx")
+
+        # Partial TX coverage on missing hole (unconfirmed_missing_seq > 0) beats ConfirmedSendLoss.
+        cls_partial = correlate.classify_event(
+            **{
+                **base,
+                "tx_matched": True,
+                "missing_seq": 1,
+                "unconfirmed_missing_seq": 1,
+            }
+        )
+        self.assertEqual(cls_partial, "UnmatchedTx")
 
         # VmReadDelay still beats UnmatchedTx because RX host stall is observed locally.
         cls_vm = correlate.classify_event(
@@ -129,26 +268,38 @@ class TestClassifyEventMirror(unittest.TestCase):
         )
         self.assertEqual(cls_vm, "VmReadDelay")
 
-        # Recovered hole with verified compressed burst -> WireBurstH3; with small delta -> RecoveredReorder.
-        cls_burst = correlate.classify_event(
+        # Borderline tx_delta=4500, rx_delta=5100 (added 600 <= 2500) -> UnverifiedRxGap, NOT VerifiedPathHold.
+        cls_borderline = correlate.classify_event(
             **{
                 **base,
-                "recovered_seq": 1,
-                "rx_delta_us": 20_000,
-                "verified_wire_timing": True,
+                "tx_delta_us": 4_500,
+                "tx_delta_known": True,
+                "rx_delta_us": 5_100,
+                "verified_kernel_gap": True,
             }
         )
-        self.assertEqual(cls_burst, "WireBurstH3")
+        self.assertEqual(cls_borderline, "UnverifiedRxGap")
 
-        cls_small = correlate.classify_event(
+        # Recovered hole with verified kernel burst -> VerifiedPathHold; with app-only burst -> RecoveredReorder.
+        cls_kburst = correlate.classify_event(
             **{
                 **base,
                 "recovered_seq": 1,
-                "rx_delta_us": 2_500,
-                "verified_wire_timing": True,
+                "rx_delta_us": 0,
+                "verified_kernel_burst": True,
             }
         )
-        self.assertEqual(cls_small, "RecoveredReorder")
+        self.assertEqual(cls_kburst, "VerifiedPathHold")
+
+        cls_app_recov = correlate.classify_event(
+            **{
+                **base,
+                "recovered_seq": 1,
+                "rx_delta_us": 0,
+                "app_burst_observed": True,
+            }
+        )
+        self.assertEqual(cls_app_recov, "RecoveredReorder")
 
 
 class TestAdversarialRepros(unittest.TestCase):
@@ -157,7 +308,7 @@ class TestAdversarialRepros(unittest.TestCase):
         self.base_ns = 1_765_300_000_000_000_000
         self.interval_ns = 2_500_000
 
-    def test_repro1_clock_step_never_becomes_wire_burst_or_zero_loss_hold(self) -> None:
+    def test_repro1_clock_step_never_becomes_verified_path_hold(self) -> None:
         tx_records = _make_tx_records(self.sid, list(range(20)), base_ns=self.base_ns)
         ev_ns = self.base_ns + 10 * self.interval_ns
         rx_records = [
@@ -179,17 +330,18 @@ class TestAdversarialRepros(unittest.TestCase):
 
         seq_res = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_records, None)
         self.assertEqual(seq_res["attribution_counts"]["ClockStep"], 1)
-        self.assertEqual(seq_res["attribution_counts"]["WireBurstH3"], 0)
+        self.assertEqual(seq_res["attribution_counts"]["VerifiedPathHold"], 0)
         self.assertEqual(seq_res["attribution_counts"]["UnverifiedRxGap"], 0)
         self.assertTrue(seq_res["events"][0]["rx_clock_step"])
+        self.assertFalse(seq_res["events"][0]["verified_kernel_gap"])
         self.assertFalse(seq_res["events"][0]["verified_wire_timing"])
 
         utc_res = correlate.analyze([], {"interval_us": 2500.0}, rx_records, None, stalls, None, 250.0)
         self.assertEqual(utc_res["rx_long_gap_breakdown"]["clock_step"], 1)
-        self.assertEqual(utc_res["rx_long_gap_breakdown"]["zero_loss_network_hold"], 0)
+        self.assertEqual(utc_res["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"], 0)
         self.assertEqual(utc_res["rx_long_gap_breakdown"]["unverified_rx_gap"], 0)
         self.assertEqual(utc_res["stall_classifications"]["clock_step_artifact"], 1)
-        self.assertEqual(utc_res["stall_classifications"]["zero_loss_hold_or_burst"], 0)
+        self.assertEqual(utc_res["stall_classifications"]["kernel_verified_hold_or_burst_association"], 0)
         self.assertEqual(utc_res["stalls"][0]["classification"], "clock_step_artifact")
 
     def test_repro1_backward_dequeue_timestamps_detect_clock_step_without_label(self) -> None:
@@ -214,11 +366,11 @@ class TestAdversarialRepros(unittest.TestCase):
 
         seq_res = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_records, None)
         self.assertEqual(seq_res["attribution_counts"]["ClockStep"], 1)
-        self.assertEqual(seq_res["attribution_counts"]["WireBurstH3"], 0)
+        self.assertEqual(seq_res["attribution_counts"]["VerifiedPathHold"], 0)
 
         utc_res = correlate.analyze([], {"interval_us": 2500.0}, rx_records, None, stalls, None, 250.0)
         self.assertEqual(utc_res["rx_long_gap_breakdown"]["clock_step"], 1)
-        self.assertEqual(utc_res["rx_long_gap_breakdown"]["zero_loss_network_hold"], 0)
+        self.assertEqual(utc_res["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"], 0)
         self.assertEqual(utc_res["stalls"][0]["classification"], "clock_step_artifact")
 
     def test_repro2_bare_app_rx_gap_without_kernel_or_burst_is_unverified(self) -> None:
@@ -256,17 +408,17 @@ class TestAdversarialRepros(unittest.TestCase):
 
         seq_res = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_records, None)
         self.assertEqual(seq_res["attribution_counts"]["UnverifiedRxGap"], 2)
-        self.assertEqual(seq_res["attribution_counts"]["WireBurstH3"], 0)
-        self.assertFalse(seq_res["events"][0]["verified_wire_timing"])
-        self.assertFalse(seq_res["events"][1]["verified_wire_timing"])
+        self.assertEqual(seq_res["attribution_counts"]["VerifiedPathHold"], 0)
+        self.assertFalse(seq_res["events"][0]["verified_kernel_gap"])
+        self.assertFalse(seq_res["events"][1]["verified_kernel_gap"])
 
         utc_res = correlate.analyze([], {"interval_us": 2500.0}, rx_records, None, stalls, None, 250.0)
         self.assertEqual(utc_res["rx_long_gap_breakdown"]["unverified_rx_gap"], 2)
-        self.assertEqual(utc_res["rx_long_gap_breakdown"]["zero_loss_network_hold"], 0)
-        self.assertEqual(utc_res["stall_classifications"]["unverified_rx_gap"], 1)
-        self.assertEqual(utc_res["stall_classifications"]["zero_loss_hold_or_burst"], 0)
+        self.assertEqual(utc_res["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"], 0)
+        self.assertEqual(utc_res["stall_classifications"]["unverified_rx_gap_association"], 1)
+        self.assertEqual(utc_res["stall_classifications"]["kernel_verified_hold_or_burst_association"], 0)
 
-    def test_repro3_unmatched_tx_blocks_wire_burst_and_wire_loss(self) -> None:
+    def test_repro3_unmatched_tx_blocks_verified_path_hold_and_confirmed_send_loss(self) -> None:
         # TX log only has seq 0..4 in session 101; RX reports anomalies on seq 50..55 and wrong session 202.
         tx_records = _make_tx_records(self.sid, list(range(5)), base_ns=self.base_ns)
         ev_ns = self.base_ns + 50 * self.interval_ns
@@ -284,12 +436,14 @@ class TestAdversarialRepros(unittest.TestCase):
             {
                 "event": "rx_burst",
                 "wire_session_id": self.sid,
-                "seq": 52,
+                "seq": 51,
                 "from_seq": 51,
                 "to_seq": 55,
                 "burst_count": 5,
                 "tx_span_us": 10_000.0,
                 "burst_span_us": 500.0,
+                "kernel_burst_span_us": 500.0,
+                "kernel_ts_count": 5,
                 "unix_ns": ev_ns + 5_000_000,
                 "rx_socket_drops": 0,
             },
@@ -317,10 +471,12 @@ class TestAdversarialRepros(unittest.TestCase):
         seq_res = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_records, None)
         self.assertEqual(seq_res["unmatched_rx_events"], 4)
         self.assertEqual(seq_res["attribution_counts"]["UnmatchedTx"], 4)
-        self.assertEqual(seq_res["attribution_counts"]["WireBurstH3"], 0)
-        self.assertEqual(seq_res["attribution_counts"]["WireLossH4"], 0)
+        self.assertEqual(seq_res["attribution_counts"]["VerifiedPathHold"], 0)
+        self.assertEqual(seq_res["attribution_counts"]["ConfirmedSendLoss"], 0)
+        self.assertEqual(seq_res["confirmed_sent_unrecovered_missing_pkts"], 0)
+        self.assertEqual(seq_res["unknown_send_unrecovered_missing_pkts"], 3)
 
-    def test_repro4_utc_mode_recovered_hole_labeled_recovered_reorder_not_path_drop(self) -> None:
+    def test_repro4_utc_mode_recovered_hole_labeled_recovered_reorder_not_hole(self) -> None:
         ev_ns = self.base_ns + 10 * self.interval_ns
         for recovery_kind in ("late_recovery", "stale_session_packet"):
             with self.subTest(recovery_kind=recovery_kind):
@@ -368,19 +524,19 @@ class TestAdversarialRepros(unittest.TestCase):
                 self.assertEqual(utc_res["reconciled_missing_pkts"], 1)
                 self.assertEqual(utc_res["rx_unrecovered_missing_events"], 0)
                 self.assertEqual(utc_res["rx_recovered_missing_events"], 1)
-                self.assertEqual(utc_res["rx_long_gap_breakdown"]["loss_associated"], 0)
-                self.assertEqual(utc_res["rx_long_gap_breakdown"]["recovered_reorder"], 1)
-                self.assertEqual(utc_res["rx_long_gap_breakdown"]["zero_loss_network_hold"], 0)
-                self.assertEqual(utc_res["stall_classifications"]["path_drop_with_loss"], 0)
-                self.assertEqual(utc_res["stall_classifications"]["recovered_reorder"], 1)
-                self.assertEqual(utc_res["stalls"][0]["classification"], "recovered_reorder")
+                self.assertEqual(utc_res["rx_long_gap_breakdown"]["rx_hole_associated"], 0)
+                self.assertEqual(utc_res["rx_long_gap_breakdown"]["recovered_reorder_associated"], 1)
+                self.assertEqual(utc_res["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"], 0)
+                self.assertEqual(utc_res["stall_classifications"]["unverified_rx_hole_association"], 0)
+                self.assertEqual(utc_res["stall_classifications"]["recovered_reorder_association"], 1)
+                self.assertEqual(utc_res["stalls"][0]["classification"], "recovered_reorder_association")
                 self.assertFalse(utc_res["live_ledger_overflow_detected"])
 
                 seq_res = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_records, None)
                 self.assertEqual(seq_res["unrecovered_missing_pkts"], 0)
                 self.assertEqual(seq_res["reconciled_missing_pkts"], 1)
-                self.assertEqual(seq_res["attribution_counts"]["WireLossH4"], 0)
-                self.assertEqual(seq_res["attribution_counts"]["WireBurstH3"], 0)
+                self.assertEqual(seq_res["attribution_counts"]["ConfirmedSendLoss"], 0)
+                self.assertEqual(seq_res["attribution_counts"]["VerifiedPathHold"], 0)
                 self.assertEqual(seq_res["attribution_counts"]["RecoveredReorder"], 2)
 
     def test_repro5_257_delayed_boundary_packets_reconcile_past_256_cap(self) -> None:
@@ -434,9 +590,11 @@ class TestAdversarialRepros(unittest.TestCase):
                     tx_records, {"interval_us": 2500.0}, rx_records, rx_summary
                 )
                 self.assertEqual(seq_res["unrecovered_missing_pkts"], 0)
+                self.assertEqual(seq_res["confirmed_sent_unrecovered_missing_pkts"], 0)
+                self.assertEqual(seq_res["unknown_send_unrecovered_missing_pkts"], 0)
                 self.assertEqual(seq_res["reconciled_missing_pkts"], 257)
                 self.assertTrue(seq_res["live_ledger_overflow_detected"])
-                self.assertEqual(seq_res["attribution_counts"]["WireLossH4"], 0)
+                self.assertEqual(seq_res["attribution_counts"]["ConfirmedSendLoss"], 0)
                 self.assertEqual(seq_res["attribution_counts"]["RecoveredReorder"], 1)
 
                 utc_res = correlate.analyze(
@@ -447,8 +605,8 @@ class TestAdversarialRepros(unittest.TestCase):
                 self.assertEqual(utc_res["rx_recovered_missing_pkts"], 257)
                 self.assertEqual(utc_res["reconciled_missing_pkts"], 257)
                 self.assertTrue(utc_res["live_ledger_overflow_detected"])
-                self.assertEqual(utc_res["stall_classifications"]["path_drop_with_loss"], 0)
-                self.assertEqual(utc_res["stall_classifications"]["recovered_reorder"], 1)
+                self.assertEqual(utc_res["stall_classifications"]["unverified_rx_hole_association"], 0)
+                self.assertEqual(utc_res["stall_classifications"]["recovered_reorder_association"], 1)
 
     def test_repro5_wrong_session_isolation_duplicate_dedup_and_unholed_receipts(self) -> None:
         tx_records = _make_tx_records(101, [0, 1, 2, 3], base_ns=self.base_ns) + _make_tx_records(
@@ -506,16 +664,23 @@ class TestAdversarialRepros(unittest.TestCase):
         seq_res = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_records, None)
         self.assertEqual(seq_res["reconciled_missing_pkts"], 1)
         self.assertEqual(seq_res["unrecovered_missing_pkts"], 1)
+        self.assertEqual(seq_res["confirmed_sent_unrecovered_missing_pkts"], 1)
+        self.assertEqual(seq_res["unknown_send_unrecovered_missing_pkts"], 0)
         self.assertFalse(seq_res["live_ledger_overflow_detected"])
-        self.assertEqual(seq_res["attribution_counts"]["WireLossH4"], 1)
+        self.assertEqual(seq_res["attribution_counts"]["ConfirmedSendLoss"], 1)
         self.assertEqual(seq_res["events"][0]["missing_seq"], 1)
+        self.assertEqual(seq_res["events"][0]["confirmed_sent_missing_seq"], 1)
+        self.assertEqual(seq_res["events"][0]["unknown_send_missing_seq"], 0)
         self.assertEqual(seq_res["events"][0]["recovered_seq"], 1)
+        self.assertEqual(seq_res["events"][0]["tx_coverage"], "complete")
 
         utc_res = correlate.analyze([], {"interval_us": 2500.0}, rx_records, None, [], None, 250.0)
         self.assertEqual(utc_res["rx_recovered_missing_pkts"], 1)
         self.assertEqual(utc_res["reconciled_missing_pkts"], 1)
         self.assertEqual(utc_res["rx_unrecovered_missing_pkts"], 1)
         self.assertEqual(utc_res["unrecovered_missing_pkts"], 1)
+        self.assertEqual(utc_res["confirmed_sent_unrecovered_missing_pkts"], 0)
+        self.assertEqual(utc_res["unknown_send_unrecovered_missing_pkts"], 1)
         self.assertFalse(utc_res["live_ledger_overflow_detected"])
 
     def test_summary_missing_window_overflow_flag_sets_overflow_detected(self) -> None:
@@ -525,32 +690,454 @@ class TestAdversarialRepros(unittest.TestCase):
         )
         self.assertTrue(recon["live_ledger_overflow_detected"])
 
-    def test_positive_controls_wire_burst_kernel_hold_and_wire_loss(self) -> None:
-        tx_records = _make_tx_records(self.sid, list(range(30)), base_ns=self.base_ns)
-        t_burst = self.base_ns + 5 * self.interval_ns
-        t_hold = self.base_ns + 15 * self.interval_ns
-        t_loss = self.base_ns + 25 * self.interval_ns
+    def test_residual_a_sender_pause_and_borderline_gap_never_become_verified_path_hold(self) -> None:
+        # 50 ms TX pause between seq 9 and seq 10 (with send_late_us=20 because sender reset schedule),
+        # plus borderline 4.5 ms TX -> 5.1 ms kernel RX gap between seq 14 and seq 15 (added 600 <= 2500).
+        offsets = {
+            **{s: 47_500_000 for s in range(10, 15)},  # seq 9 -> 10 delta = 50_000 us
+            **{s: 49_500_000 for s in range(15, 20)},  # seq 14 -> 15 delta = 4_500 us
+        }
+        tx_records = _make_tx_records(
+            self.sid,
+            list(range(20)),
+            base_ns=self.base_ns,
+            actual_offset_ns_by_seq=offsets,
+        )
+        t10 = self.base_ns + 10 * self.interval_ns + 47_500_000
+        t15 = self.base_ns + 15 * self.interval_ns + 49_500_000
+        t18 = self.base_ns + 18 * self.interval_ns + 49_500_000
         rx_records = [
             {
-                # 1. Compressed rx_burst -> WireBurstH3 / zero_loss_hold_or_burst
+                # 50 ms sender pause mirrored identically in kernel RX gap -> SenderGap!
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "seq": 10,
+                "unix_ns": t10,
+                "userspace_rx_unix_ns": t10,
+                "rx_gap_us": 50_000.0,
+                "kernel_rx_gap_us": 50_000.0,
+                "tx_gap_us": 50_000.0,
+                "rx_queue_delay_us": 35.0,
+                "rx_socket_drops": 0,
+                "attribution": "on_time",
+            },
+            {
+                # Borderline: tx_delta=4500, kernel_rx_gap_us=5100 -> added 600 <= 2500 -> UnverifiedRxGap!
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "seq": 15,
+                "unix_ns": t15,
+                "userspace_rx_unix_ns": t15,
+                "rx_gap_us": 5_100.0,
+                "kernel_rx_gap_us": 5_100.0,
+                "tx_gap_us": 4_500.0,
+                "rx_queue_delay_us": 35.0,
+                "rx_socket_drops": 0,
+                "attribution": "on_time",
+            },
+            {
+                # Legacy UTC guard: missing tx_gap_us + attribution="wire_burst" MUST NOT verify in UTC mode;
+                # in seq mode, seq 17..18 clean TX log (2500 us) + kernel_rx_gap_us=None -> UnverifiedRxGap.
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "seq": 18,
+                "unix_ns": t18,
+                "userspace_rx_unix_ns": t18,
+                "rx_gap_us": 50_000.0,
+                "rx_queue_delay_us": 30.0,
+                "rx_socket_drops": 0,
+                "attribution": "wire_burst",
+            },
+        ]
+        stalls = [
+            {"start_ns": t10, "end_ns": t10 + 1_000_000, "peak_ms": 50.0},
+            {"start_ns": t15, "end_ns": t15 + 1_000_000, "peak_ms": 5.1},
+            {"start_ns": t18, "end_ns": t18 + 1_000_000, "peak_ms": 50.0},
+        ]
+
+        seq_res = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_records, None)
+        self.assertEqual(seq_res["attribution_counts"]["SenderGap"], 1)
+        self.assertEqual(seq_res["attribution_counts"]["UnverifiedRxGap"], 2)
+        self.assertEqual(seq_res["attribution_counts"]["VerifiedPathHold"], 0)
+        ev10 = seq_res["events"][0]
+        self.assertEqual(ev10["attribution"], "SenderGap")
+        self.assertEqual(ev10["tx_delta_us"], 50_000)
+        self.assertTrue(ev10["tx_delta_known"])
+        self.assertEqual(ev10["added_rx_gap_us"], 0)
+        self.assertFalse(ev10["verified_kernel_gap"])
+
+        ev15 = seq_res["events"][1]
+        self.assertEqual(ev15["attribution"], "UnverifiedRxGap")
+        self.assertEqual(ev15["tx_delta_us"], 4_500)
+        self.assertTrue(ev15["tx_delta_known"])
+        self.assertEqual(ev15["added_rx_gap_us"], 600)
+        self.assertFalse(ev15["verified_kernel_gap"])
+
+        utc_res = correlate.analyze([], {"interval_us": 2500.0}, rx_records, None, stalls, None, 2.0)
+        self.assertEqual(utc_res["rx_long_gap_breakdown"]["host_tx_attributed"], 1)
+        self.assertEqual(utc_res["rx_long_gap_breakdown"]["unverified_rx_gap"], 2)
+        self.assertEqual(utc_res["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"], 0)
+        self.assertEqual(utc_res["stall_classifications"]["host_tx_gap"], 1)
+        self.assertEqual(utc_res["stall_classifications"]["unverified_rx_gap_association"], 2)
+        self.assertEqual(utc_res["stall_classifications"]["kernel_verified_hold_or_burst_association"], 0)
+        self.assertEqual(utc_res["stalls"][0]["classification"], "host_tx_gap")
+        self.assertEqual(utc_res["stalls"][1]["classification"], "unverified_rx_gap_association")
+        self.assertEqual(utc_res["stalls"][2]["classification"], "unverified_rx_gap_association")
+
+        # Also check UTC mode rejects kernel_rx_gap_us=50000 when tx_gap_us is missing.
+        missing_tx_gap_rx = [
+            {
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "seq": 10,
+                "unix_ns": t10,
+                "rx_gap_us": 50_000.0,
+                "kernel_rx_gap_us": 50_000.0,
+                "rx_queue_delay_us": 30.0,
+                "rx_socket_drops": 0,
+                "attribution": "wire_burst",
+            }
+        ]
+        utc_no_txg = correlate.analyze(
+            [], {"interval_us": 2500.0}, missing_tx_gap_rx, None, [stalls[0]], None, 2.0
+        )
+        self.assertEqual(utc_no_txg["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"], 0)
+        self.assertEqual(utc_no_txg["rx_long_gap_breakdown"]["unverified_rx_gap"], 1)
+        self.assertEqual(utc_no_txg["stalls"][0]["classification"], "unverified_rx_gap_association")
+
+        # Sequence mode conservative checks:
+        # (a) missing prev seq (seq 9 absent from TX log) cannot claim VerifiedPathHold.
+        tx_missing_prev = _make_tx_records(self.sid, [0, 10], base_ns=self.base_ns)
+        rx_missing_prev = [
+            {
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "seq": 10,
+                "unix_ns": t10,
+                "rx_gap_us": 50_000.0,
+                "kernel_rx_gap_us": 50_000.0,
+                "tx_gap_us": 2_500.0,
+                "rx_queue_delay_us": 20.0,
+                "rx_socket_drops": 0,
+            }
+        ]
+        no_prev_res = correlate.analyze_seq_matched(
+            tx_missing_prev, {"interval_us": 2500.0}, rx_missing_prev, None
+        )
+        self.assertEqual(no_prev_res["attribution_counts"]["UnverifiedRxGap"], 1)
+        self.assertEqual(no_prev_res["attribution_counts"]["VerifiedPathHold"], 0)
+        self.assertFalse(no_prev_res["events"][0]["tx_delta_known"])
+
+        # (b) TX log says 2500 us while wire stamp tx_gap_us says 50000 us -> conservative max -> SenderGap.
+        tx_clean = _make_tx_records(self.sid, list(range(12)), base_ns=self.base_ns)
+        rx_disagree = [
+            {
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "seq": 10,
+                "unix_ns": t10,
+                "rx_gap_us": 50_000.0,
+                "kernel_rx_gap_us": 50_000.0,
+                "tx_gap_us": 50_000.0,
+                "rx_queue_delay_us": 20.0,
+                "rx_socket_drops": 0,
+            }
+        ]
+        disagree_res = correlate.analyze_seq_matched(
+            tx_clean, {"interval_us": 2500.0}, rx_disagree, None
+        )
+        self.assertEqual(disagree_res["attribution_counts"]["SenderGap"], 1)
+        self.assertEqual(disagree_res["attribution_counts"]["VerifiedPathHold"], 0)
+
+        # (c) On-time packet after a 2-packet recovered hole (kernel_rx_gap=7500, tx_gap=7500) -> RecoveredReorder.
+        tx_recov = _make_tx_records(self.sid, list(range(55)), base_ns=self.base_ns)
+        t52 = self.base_ns + 52 * self.interval_ns
+        rx_recov = [
+            {
+                "event": "missing_seq",
+                "wire_session_id": self.sid,
+                "seq": 52,
+                "from_seq": 50,
+                "to_seq": 51,
+                "missing_count": 2,
+                "unix_ns": t52,
+                "rx_socket_drops": 0,
+            },
+            {
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "seq": 52,
+                "unix_ns": t52,
+                "rx_gap_us": 7_500.0,
+                "kernel_rx_gap_us": 7_500.0,
+                "tx_gap_us": 7_500.0,
+                "rx_queue_delay_us": 20.0,
+                "rx_socket_drops": 0,
+            },
+            {
+                "event": "late_recovery",
+                "wire_session_id": self.sid,
+                "seq": 50,
+                "unix_ns": t52 + 1_000_000,
+                "recovered_missing": True,
+                "rx_socket_drops": 0,
+            },
+            {
+                "event": "late_recovery",
+                "wire_session_id": self.sid,
+                "seq": 51,
+                "unix_ns": t52 + 1_100_000,
+                "recovered_missing": True,
+                "rx_socket_drops": 0,
+            },
+        ]
+        recov_res = correlate.analyze_seq_matched(
+            tx_recov, {"interval_us": 2500.0}, rx_recov, None
+        )
+        self.assertEqual(recov_res["attribution_counts"]["RecoveredReorder"], 2)
+        self.assertEqual(recov_res["attribution_counts"]["VerifiedPathHold"], 0)
+        self.assertEqual(recov_res["attribution_counts"]["SenderGap"], 0)
+
+    def test_residual_b_userspace_or_partial_kernel_burst_never_becomes_verified_path_hold(self) -> None:
+        tx_records = _make_tx_records(self.sid, list(range(40)), base_ns=self.base_ns)
+        t1 = self.base_ns + 5 * self.interval_ns
+        t2 = self.base_ns + 15 * self.interval_ns
+        t3 = self.base_ns + 25 * self.interval_ns
+        t4 = self.base_ns + 35 * self.interval_ns
+        rx_records = [
+            {
+                # 1. Userspace-only 4-packet burst (no kernel span at all), even with attribution="wire_burst".
                 "event": "rx_burst",
                 "wire_session_id": self.sid,
                 "seq": 5,
                 "from_seq": 5,
-                "to_seq": 9,
-                "burst_count": 5,
-                "tx_span_us": 10_000.0,
-                "burst_span_us": 600.0,
-                "unix_ns": t_burst,
-                "rx_queue_delay_us": 50.0,
+                "to_seq": 8,
+                "burst_count": 4,
+                "tx_span_us": 7_500.0,
+                "burst_span_us": 200.0,
+                "unix_ns": t1,
+                "rx_queue_delay_us": 30.0,
                 "rx_socket_drops": 0,
                 "attribution": "wire_burst",
             },
             {
-                # 2. Kernel-timestamped rx_long_gap -> WireBurstH3 / zero_loss_network_hold
-                "event": "rx_long_gap",
+                # 2. Only ONE short kernel_rx_gap_us=100 (no kernel_burst_span_us / last_kernel_rx_unix_ns).
+                "event": "rx_burst",
                 "wire_session_id": self.sid,
                 "seq": 15,
+                "from_seq": 15,
+                "to_seq": 18,
+                "burst_count": 4,
+                "tx_span_us": 7_500.0,
+                "burst_span_us": 200.0,
+                "kernel_rx_gap_us": 100.0,
+                "unix_ns": t2,
+                "rx_queue_delay_us": 30.0,
+                "rx_socket_drops": 0,
+                "attribution": "wire_burst",
+            },
+            {
+                # 3. Incomplete kernel timestamp coverage: kernel_ts_count=2 < burst_count=4.
+                "event": "rx_burst",
+                "wire_session_id": self.sid,
+                "seq": 25,
+                "from_seq": 25,
+                "to_seq": 28,
+                "burst_count": 4,
+                "tx_span_us": 7_500.0,
+                "burst_span_us": 200.0,
+                "kernel_burst_span_us": 200.0,
+                "kernel_ts_count": 2,
+                "unix_ns": t3,
+                "rx_queue_delay_us": 30.0,
+                "rx_socket_drops": 0,
+                "attribution": "wire_burst",
+            },
+            {
+                # 4. Incomplete kernel coverage via first/last timestamps (kernel_ts_count=3 < 4).
+                "event": "rx_burst",
+                "wire_session_id": self.sid,
+                "seq": 35,
+                "from_seq": 35,
+                "to_seq": 38,
+                "burst_count": 4,
+                "tx_span_us": 7_500.0,
+                "burst_span_us": 200.0,
+                "first_kernel_rx_unix_ns": t4,
+                "last_kernel_rx_unix_ns": t4 + 200_000,
+                "kernel_ts_count": 3,
+                "unix_ns": t4 + 250_000,
+                "rx_queue_delay_us": 30.0,
+                "rx_socket_drops": 0,
+                "attribution": "wire_burst",
+            },
+        ]
+        stalls = [
+            {"start_ns": t1, "end_ns": t1 + 500_000, "peak_ms": 40.0},
+            {"start_ns": t2, "end_ns": t2 + 500_000, "peak_ms": 40.0},
+            {"start_ns": t3, "end_ns": t3 + 500_000, "peak_ms": 40.0},
+            {"start_ns": t4, "end_ns": t4 + 500_000, "peak_ms": 40.0},
+        ]
+
+        seq_res = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_records, None)
+        self.assertEqual(seq_res["attribution_counts"]["AppObservedBurst"], 4)
+        self.assertEqual(seq_res["attribution_counts"]["VerifiedPathHold"], 0)
+        for ev in seq_res["events"]:
+            self.assertEqual(ev["attribution"], "AppObservedBurst")
+            self.assertIsNone(ev["kernel_burst_span_us"])
+            self.assertFalse(ev["verified_kernel_burst"])
+            self.assertTrue(ev["app_burst_observed"])
+            self.assertFalse(ev["compressed_burst"])
+
+        utc_res = correlate.analyze([], {"interval_us": 2500.0}, rx_records, None, stalls, None, 2.0)
+        self.assertEqual(utc_res["rx_burst_breakdown"]["app_observed_burst"], 4)
+        self.assertEqual(utc_res["rx_burst_breakdown"]["kernel_verified_burst"], 0)
+        self.assertEqual(utc_res["stall_classifications"]["app_observed_burst_association"], 4)
+        self.assertEqual(utc_res["stall_classifications"]["kernel_verified_hold_or_burst_association"], 0)
+
+        # Partial TX coverage across burst range [10..=13] (missing seq 12 in TX log) -> UnmatchedTx!
+        tx_partial = _make_tx_records(self.sid, [10, 11, 13], base_ns=self.base_ns)
+        rx_partial_burst = [
+            {
+                "event": "rx_burst",
+                "wire_session_id": self.sid,
+                "seq": 10,
+                "from_seq": 10,
+                "to_seq": 13,
+                "burst_count": 4,
+                "tx_span_us": 7_500.0,
+                "burst_span_us": 200.0,
+                "kernel_burst_span_us": 200.0,
+                "kernel_ts_count": 4,
+                "unix_ns": t1,
+                "rx_queue_delay_us": 20.0,
+                "rx_socket_drops": 0,
+            }
+        ]
+        partial_res = correlate.analyze_seq_matched(
+            tx_partial, {"interval_us": 2500.0}, rx_partial_burst, None
+        )
+        self.assertEqual(partial_res["attribution_counts"]["UnmatchedTx"], 1)
+        self.assertEqual(partial_res["attribution_counts"]["VerifiedPathHold"], 0)
+        self.assertEqual(partial_res["events"][0]["tx_coverage"], "partial")
+
+    def test_residual_c_partial_tx_coverage_and_utc_receiver_only_holes(self) -> None:
+        # 1. Sequence mode: hole [1, 2] with TX records ONLY for seq 0, 1, 3 (no seq 2).
+        tx_records = _make_tx_records(self.sid, [0, 1, 3], base_ns=self.base_ns)
+        t3 = self.base_ns + 3 * self.interval_ns
+        rx_records = [
+            {
+                "event": "missing_seq",
+                "wire_session_id": self.sid,
+                "seq": 3,
+                "from_seq": 1,
+                "to_seq": 2,
+                "missing_count": 2,
+                "unix_ns": t3,
+                "rx_gap_us": 7_500.0,
+                "tx_gap_us": 7_500.0,
+                "rx_queue_delay_us": 25.0,
+                "rx_socket_drops": 0,
+                "attribution": "wire_loss",
+            },
+            {
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "seq": 3,
+                "unix_ns": t3,
+                "rx_gap_us": 7_500.0,
+                "kernel_rx_gap_us": 7_500.0,
+                "tx_gap_us": 7_500.0,
+                "rx_queue_delay_us": 25.0,
+                "rx_socket_drops": 0,
+                "attribution": "on_time",
+            },
+        ]
+        stalls = [{"start_ns": t3, "end_ns": t3 + 1_000_000, "peak_ms": 40.0}]
+
+        seq_res = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_records, None)
+        self.assertEqual(seq_res["attribution_scope"], "end_to_end_tx_rx_observation")
+        self.assertIn("mechanism_note", seq_res)
+        self.assertEqual(seq_res["unrecovered_missing_pkts"], 2)
+        self.assertEqual(seq_res["confirmed_sent_unrecovered_missing_pkts"], 1)
+        self.assertEqual(seq_res["unknown_send_unrecovered_missing_pkts"], 1)
+        self.assertEqual(seq_res["attribution_counts"]["UnmatchedTx"], 2)
+        self.assertEqual(seq_res["attribution_counts"]["ConfirmedSendLoss"], 0)
+        self.assertEqual(seq_res["attribution_counts"]["VerifiedPathHold"], 0)
+
+        miss_ev = seq_res["events"][0]
+        self.assertEqual(miss_ev["attribution"], "UnmatchedTx")
+        self.assertEqual(miss_ev["tx_coverage"], "partial")
+        self.assertEqual(miss_ev["confirmed_sent_missing_seq"], 1)
+        self.assertEqual(miss_ev["unknown_send_missing_seq"], 1)
+
+        gap_ev = seq_res["events"][1]
+        self.assertEqual(gap_ev["attribution"], "UnmatchedTx")
+        self.assertEqual(gap_ev["confirmed_sent_missing_seq"], 1)
+        self.assertEqual(gap_ev["unknown_send_missing_seq"], 1)
+
+        # 2. Legacy UTC mode: receiver-only hole with no TX log.
+        utc_res = correlate.analyze([], {"interval_us": 2500.0}, rx_records, None, stalls, None, 20.0)
+        self.assertEqual(utc_res["mode"], "utc_association")
+        self.assertEqual(
+            utc_res["attribution_scope"],
+            "utc_window_association_without_per_packet_tx_log",
+        )
+        self.assertIn("mechanism_note", utc_res)
+        self.assertEqual(utc_res["unrecovered_missing_pkts"], 2)
+        self.assertEqual(utc_res["confirmed_sent_unrecovered_missing_pkts"], 0)
+        self.assertEqual(utc_res["unknown_send_unrecovered_missing_pkts"], 2)
+        self.assertEqual(utc_res["rx_long_gap_breakdown"]["rx_hole_associated"], 1)
+        self.assertEqual(utc_res["stall_classifications"]["unverified_rx_hole_association"], 1)
+        self.assertEqual(utc_res["stalls"][0]["classification"], "unverified_rx_hole_association")
+
+    def test_positive_controls_verified_path_hold_and_confirmed_send_loss(self) -> None:
+        tx_records = _make_tx_records(self.sid, list(range(60)), base_ns=self.base_ns)
+        t_burst4 = self.base_ns + 5 * self.interval_ns
+        t_burst3 = self.base_ns + 15 * self.interval_ns
+        t_hold = self.base_ns + 35 * self.interval_ns
+        t_loss = self.base_ns + 52 * self.interval_ns
+        rx_records = [
+            {
+                # 1. Full-range kernel-verified 4-packet burst -> VerifiedPathHold
+                "event": "rx_burst",
+                "wire_session_id": self.sid,
+                "seq": 5,
+                "from_seq": 5,
+                "to_seq": 8,
+                "burst_count": 4,
+                "tx_span_us": 7_500.0,
+                "burst_span_us": 200.0,
+                "kernel_burst_span_us": 200.0,
+                "kernel_ts_count": 4,
+                "unix_ns": t_burst4,
+                "rx_queue_delay_us": 40.0,
+                "rx_socket_drops": 0,
+                "attribution": "wire_burst",
+            },
+            {
+                # 2. 3-packet kernel-verified burst via first/last kernel ns -> VerifiedPathHold
+                "event": "rx_burst",
+                "wire_session_id": self.sid,
+                "seq": 15,
+                "from_seq": 15,
+                "to_seq": 17,
+                "burst_count": 3,
+                "tx_span_us": 5_000.0,
+                "burst_span_us": 200.0,
+                "first_kernel_rx_unix_ns": t_burst3,
+                "last_kernel_rx_unix_ns": t_burst3 + 200_000,
+                "kernel_ts_count": 3,
+                "unix_ns": t_burst3 + 240_000,
+                "rx_queue_delay_us": 40.0,
+                "rx_socket_drops": 0,
+                "attribution": "wire_burst",
+            },
+            {
+                # 3. Kernel-verified gap (tx_delta=2500, kernel_rx_gap=50000, added=47500) -> VerifiedPathHold
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "seq": 35,
                 "unix_ns": t_hold,
                 "rx_gap_us": 50_000.0,
                 "kernel_rx_gap_us": 50_000.0,
@@ -560,12 +1147,12 @@ class TestAdversarialRepros(unittest.TestCase):
                 "attribution": "on_time",
             },
             {
-                # 3. Unrecovered missing_seq -> WireLossH4 / path_drop_with_loss
+                # 4. Fully covered unrecovered missing hole [50, 51] -> ConfirmedSendLoss
                 "event": "missing_seq",
                 "wire_session_id": self.sid,
-                "seq": 26,
-                "from_seq": 24,
-                "to_seq": 25,
+                "seq": 52,
+                "from_seq": 50,
+                "to_seq": 51,
                 "missing_count": 2,
                 "unix_ns": t_loss,
                 "rx_queue_delay_us": 30.0,
@@ -574,28 +1161,48 @@ class TestAdversarialRepros(unittest.TestCase):
             },
         ]
         stalls = [
-            {"start_ns": t_burst, "end_ns": t_burst + 1_000_000, "peak_ms": 40.0},
+            {"start_ns": t_burst4, "end_ns": t_burst4 + 1_000_000, "peak_ms": 40.0},
+            {"start_ns": t_burst3, "end_ns": t_burst3 + 1_000_000, "peak_ms": 40.0},
             {"start_ns": t_hold, "end_ns": t_hold + 1_000_000, "peak_ms": 50.0},
             {"start_ns": t_loss, "end_ns": t_loss + 1_000_000, "peak_ms": 45.0},
         ]
 
         seq_res = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_records, None)
-        self.assertEqual(seq_res["attribution_counts"]["WireBurstH3"], 2)
-        self.assertEqual(seq_res["attribution_counts"]["WireLossH4"], 1)
+        self.assertEqual(seq_res["attribution_counts"]["VerifiedPathHold"], 3)
+        self.assertEqual(seq_res["attribution_counts"]["ConfirmedSendLoss"], 1)
         self.assertEqual(seq_res["unrecovered_missing_pkts"], 2)
+        self.assertEqual(seq_res["confirmed_sent_unrecovered_missing_pkts"], 2)
+        self.assertEqual(seq_res["unknown_send_unrecovered_missing_pkts"], 0)
+        self.assertEqual(seq_res["events"][0]["kernel_burst_span_us"], 200.0)
+        self.assertTrue(seq_res["events"][0]["verified_kernel_burst"])
+        self.assertEqual(seq_res["events"][1]["kernel_burst_span_us"], 200.0)
+        self.assertTrue(seq_res["events"][1]["verified_kernel_burst"])
+        self.assertEqual(seq_res["events"][2]["added_rx_gap_us"], 47_500)
+        self.assertTrue(seq_res["events"][2]["verified_kernel_gap"])
+        self.assertEqual(seq_res["events"][3]["tx_coverage"], "complete")
+        self.assertEqual(seq_res["events"][3]["confirmed_sent_missing_seq"], 2)
+        self.assertEqual(seq_res["events"][3]["unknown_send_missing_seq"], 0)
 
-        utc_res = correlate.analyze([], {"interval_us": 2500.0}, rx_records, None, stalls, None, 10.0)
-        self.assertEqual(utc_res["rx_long_gap_breakdown"]["zero_loss_network_hold"], 1)
-        self.assertEqual(utc_res["stall_classifications"]["zero_loss_hold_or_burst"], 2)
-        self.assertEqual(utc_res["stall_classifications"]["path_drop_with_loss"], 1)
+        utc_res = correlate.analyze([], {"interval_us": 2500.0}, rx_records, None, stalls, None, 5.0)
+        self.assertEqual(utc_res["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"], 1)
+        self.assertEqual(utc_res["rx_burst_breakdown"]["kernel_verified_burst"], 2)
+        self.assertEqual(utc_res["stall_classifications"]["kernel_verified_hold_or_burst_association"], 3)
+        self.assertEqual(utc_res["stall_classifications"]["unverified_rx_hole_association"], 1)
+        self.assertEqual(utc_res["confirmed_sent_unrecovered_missing_pkts"], 0)
+        self.assertEqual(utc_res["unknown_send_unrecovered_missing_pkts"], 2)
 
         md = correlate.format_seq_matched_markdown(seq_res)
         txt = correlate.format_seq_matched_text(seq_res)
         for cls in correlate.ATTRIBUTION_CLASSES:
             self.assertIn(cls, md)
             self.assertIn(cls, txt)
-        self.assertNotIn("H3:", md)
-        self.assertNotIn("H4:", md)
+        self.assertIn("confirmed_sent=2", md)
+        self.assertIn("unknown_send=0", md)
+        self.assertIn(seq_res["mechanism_note"], md)
+        self.assertIn(seq_res["mechanism_note"], txt)
+        for forbidden in ("WireBurstH3", "WireLossH4", "H3:", "H4:"):
+            self.assertNotIn(forbidden, md)
+            self.assertNotIn(forbidden, txt)
 
     def test_cli_roundtrip_sequence_and_utc_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -637,7 +1244,8 @@ class TestAdversarialRepros(unittest.TestCase):
             self.assertEqual(rc, 0)
             seq_json = json.loads(buf.getvalue())
             self.assertEqual(seq_json["attribution_counts"]["ClockStep"], 1)
-            self.assertEqual(seq_json["attribution_counts"]["WireBurstH3"], 0)
+            self.assertEqual(seq_json["attribution_counts"]["VerifiedPathHold"], 0)
+            self.assertEqual(seq_json["attribution_scope"], "end_to_end_tx_rx_observation")
 
             buf2 = io.StringIO()
             with redirect_stdout(buf2):
@@ -646,8 +1254,17 @@ class TestAdversarialRepros(unittest.TestCase):
                 )
             self.assertEqual(rc2, 0)
             utc_json = json.loads(buf2.getvalue())
+            self.assertEqual(utc_json["mode"], "utc_association")
             self.assertEqual(utc_json["rx_long_gap_breakdown"]["clock_step"], 1)
             self.assertEqual(utc_json["stall_classifications"]["clock_step_artifact"], 1)
+
+            # Also smoke-test non-JSON human output for both modes.
+            buf_text = io.StringIO()
+            with redirect_stdout(buf_text):
+                self.assertEqual(
+                    correlate.main(["--event-log", str(rx_path), "--stalls", str(stalls_path)]), 0
+                )
+            self.assertIn("utc_association", buf_text.getvalue())
 
     def test_huge_missing_range_reconciles_without_memory_blowup(self) -> None:
         rx_records = [
@@ -692,6 +1309,20 @@ class TestAdversarialRepros(unittest.TestCase):
         self.assertEqual(recon["reconciled_missing_pkts"], 2)
         self.assertEqual(recon["unrecovered_missing_pkts"], 9_999_999_998)
         self.assertTrue(recon["live_ledger_overflow_detected"])
+
+        # Sequence-matched mode on the huge hole with 3 TX records runs instantaneously.
+        tx_records = _make_tx_records(self.sid, [42, 100, 101], base_ns=self.base_ns)
+        seq_res = correlate.analyze_seq_matched(
+            tx_records, {"interval_us": 2500.0}, rx_records, rx_summary
+        )
+        self.assertEqual(seq_res["confirmed_sent_unrecovered_missing_pkts"], 2)
+        self.assertEqual(seq_res["unknown_send_unrecovered_missing_pkts"], 9_999_999_996)
+        self.assertEqual(
+            seq_res["confirmed_sent_unrecovered_missing_pkts"]
+            + seq_res["unknown_send_unrecovered_missing_pkts"],
+            seq_res["unrecovered_missing_pkts"],
+        )
+        self.assertEqual(seq_res["attribution_counts"]["UnmatchedTx"], 1)
 
 
 if __name__ == "__main__":

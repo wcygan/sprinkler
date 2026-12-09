@@ -741,7 +741,7 @@ fn v2_multi_session_delayed_boundary_packet_reconciles_closing_loss() {
     assert_eq!(stale_ev["seq"].as_u64(), Some(1));
     assert_eq!(stale_ev["recovered_missing"].as_bool(), Some(true));
 
-    // Verify tools/correlate.py reconciles closing-session recovery so missing_seq is not WireLossH4.
+    // Verify tools/correlate.py reconciles closing-session recovery so missing_seq is not ConfirmedSendLoss.
     let tx_log_path = dir.path().join("v2-closing-recovery-tx.jsonl");
     let base_ns: u64 = 1_765_300_000_000_000_000;
     let tx_lines = [
@@ -794,7 +794,18 @@ fn v2_multi_session_delayed_boundary_packet_reconciles_closing_loss() {
     let corr: serde_json::Value =
         serde_json::from_slice(&corr_out.stdout).expect("parse correlate json");
     assert_eq!(corr["stale_session_packets"].as_u64(), Some(1));
-    assert_eq!(corr["attribution_counts"]["WireLossH4"].as_u64(), Some(0));
+    assert_eq!(
+        corr["attribution_counts"]["ConfirmedSendLoss"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        corr["confirmed_sent_unrecovered_missing_pkts"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        corr["unknown_send_unrecovered_missing_pkts"].as_u64(),
+        Some(0)
+    );
 
     // Also verify duplicate A1 after reconciliation leaves missing == 0 and logs recovered_missing == false.
     let dup_log_path = dir.path().join("v2-closing-recovery-dup.jsonl");
@@ -1095,8 +1106,17 @@ fn v2_multi_session_257_delayed_boundary_packets_exposes_overflow_and_correlator
     );
     let utc_corr: serde_json::Value =
         serde_json::from_slice(&utc_out.stdout).expect("parse utc correlate json");
+    assert_eq!(utc_corr["mode"].as_str(), Some("utc_association"));
     assert_eq!(utc_corr["rx_unrecovered_missing_pkts"].as_u64(), Some(0));
     assert_eq!(utc_corr["unrecovered_missing_pkts"].as_u64(), Some(0));
+    assert_eq!(
+        utc_corr["confirmed_sent_unrecovered_missing_pkts"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        utc_corr["unknown_send_unrecovered_missing_pkts"].as_u64(),
+        Some(0)
+    );
     assert_eq!(utc_corr["reconciled_missing_pkts"].as_u64(), Some(257));
     assert_eq!(
         utc_corr["live_ledger_overflow_detected"].as_bool(),
@@ -1145,11 +1165,19 @@ fn v2_multi_session_257_delayed_boundary_packets_exposes_overflow_and_correlator
     assert_eq!(seq_corr["reconciled_missing_pkts"].as_u64(), Some(257));
     assert_eq!(seq_corr["unrecovered_missing_pkts"].as_u64(), Some(0));
     assert_eq!(
+        seq_corr["confirmed_sent_unrecovered_missing_pkts"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        seq_corr["unknown_send_unrecovered_missing_pkts"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
         seq_corr["live_ledger_overflow_detected"].as_bool(),
         Some(true)
     );
     assert_eq!(
-        seq_corr["attribution_counts"]["WireLossH4"].as_u64(),
+        seq_corr["attribution_counts"]["ConfirmedSendLoss"].as_u64(),
         Some(0)
     );
     assert_eq!(

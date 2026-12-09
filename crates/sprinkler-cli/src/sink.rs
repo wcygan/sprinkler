@@ -178,6 +178,7 @@ struct SinkEventRaw {
     t_ns: u64,
     unix_ns: u64,
     kernel_rx_unix_ns: Option<u64>,
+    last_kernel_rx_unix_ns: Option<u64>,
     userspace_rx_unix_ns: u64,
     rx_queue_delay_us: Option<f64>,
     rx_socket_drops: u64,
@@ -193,6 +194,8 @@ struct SinkEventRaw {
     tx_gap_us: Option<f64>,
     burst_count: Option<u64>,
     burst_span_us: Option<f64>,
+    kernel_burst_span_us: Option<f64>,
+    kernel_ts_count: Option<u64>,
     tx_span_us: Option<f64>,
     wire_session_id: Option<u64>,
     wire_interval_us: Option<u32>,
@@ -210,6 +213,8 @@ pub struct SinkEventRecord {
     pub utc: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kernel_rx_unix_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_kernel_rx_unix_ns: Option<u64>,
     pub userspace_rx_unix_ns: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rx_queue_delay_us: Option<f64>,
@@ -237,6 +242,10 @@ pub struct SinkEventRecord {
     pub burst_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burst_span_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_burst_span_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_ts_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_span_us: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -423,6 +432,7 @@ fn spawn_event_logger(path: PathBuf) -> io::Result<EventLoggerHandle> {
                             unix_ns: raw.unix_ns,
                             utc: format_utc_rfc3339(raw.unix_ns),
                             kernel_rx_unix_ns: raw.kernel_rx_unix_ns,
+                            last_kernel_rx_unix_ns: raw.last_kernel_rx_unix_ns,
                             userspace_rx_unix_ns: raw.userspace_rx_unix_ns,
                             rx_queue_delay_us: raw.rx_queue_delay_us,
                             rx_socket_drops: raw.rx_socket_drops,
@@ -438,6 +448,8 @@ fn spawn_event_logger(path: PathBuf) -> io::Result<EventLoggerHandle> {
                             tx_gap_us: raw.tx_gap_us,
                             burst_count: raw.burst_count,
                             burst_span_us: raw.burst_span_us,
+                            kernel_burst_span_us: raw.kernel_burst_span_us,
+                            kernel_ts_count: raw.kernel_ts_count,
                             tx_span_us: raw.tx_span_us,
                             wire_session_id: raw.wire_session_id,
                             wire_interval_us: raw.wire_interval_us,
@@ -495,11 +507,14 @@ pub fn bind_sink_socket(bind: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)>
 #[derive(Debug, Clone, Copy, Default)]
 struct BurstMeta {
     first_kernel_rx_ns: Option<u64>,
+    last_kernel_rx_ns: Option<u64>,
     first_userspace_rx_ns: u64,
     has_kernel_ts: bool,
+    kernel_ts_count: u64,
     clock_step: bool,
     max_queue_delay_ns: u64,
     min_kernel_gap_ns: Option<u64>,
+    max_kernel_gap_ns: Option<u64>,
     socket_drops: u64,
     wire_session_id: Option<u64>,
     wire_interval_us: Option<u32>,
@@ -519,12 +534,45 @@ fn emit_burst(
 ) {
     if let Some(tx_ch) = etx {
         *expected_events += 1;
-        let tx_span_us = match (rec.first_tx_ns, rec.last_tx_ns) {
-            (Some(a), Some(b)) => Some(b.saturating_sub(a) as f64 / 1000.0),
+        let tx_span_ns = match (rec.first_tx_ns, rec.last_tx_ns) {
+            (Some(a), Some(b)) => Some(b.saturating_sub(a)),
             _ => None,
         };
+        let tx_span_us = tx_span_ns.map(|ns| ns as f64 / 1000.0);
+        let kernel_burst_span_ns = if !meta.clock_step && meta.kernel_ts_count == rec.count {
+            match (meta.first_kernel_rx_ns, meta.last_kernel_rx_ns) {
+                (Some(first_k), Some(last_k)) if last_k >= first_k => Some(last_k - first_k),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let any_stamped = rec.first_tx_ns.is_some() || rec.last_tx_ns.is_some();
+        let full_range_kernel_verified = match kernel_burst_span_ns {
+            Some(k_span_ns) => {
+                if let Some(t_span_ns) = tx_span_ns {
+                    sprinkler_core::correlate::is_compressed_burst(
+                        t_span_ns / 1000,
+                        k_span_ns / 1000,
+                        rec.count,
+                    )
+                } else {
+                    !any_stamped
+                        && rec.count >= 3
+                        && meta
+                            .max_kernel_gap_ns
+                            .is_some_and(|g| g < burst_gap_threshold_ns)
+                }
+            }
+            None => false,
+        };
+        let burst_kernel_gap = if full_range_kernel_verified {
+            meta.max_kernel_gap_ns.or(meta.min_kernel_gap_ns)
+        } else {
+            None
+        };
         let attribution = RxAttributionJson::from(classify_rx_event(
-            meta.min_kernel_gap_ns,
+            burst_kernel_gap,
             meta.max_queue_delay_ns,
             meta.socket_drops,
             0,
@@ -538,6 +586,7 @@ fn emit_burst(
                 t_ns: rec.first_t_ns,
                 unix_ns: rec.first_unix_ns,
                 kernel_rx_unix_ns: meta.first_kernel_rx_ns,
+                last_kernel_rx_unix_ns: meta.last_kernel_rx_ns,
                 userspace_rx_unix_ns: meta.first_userspace_rx_ns,
                 rx_queue_delay_us: meta
                     .has_kernel_ts
@@ -555,6 +604,8 @@ fn emit_burst(
                 tx_gap_us: None,
                 burst_count: Some(rec.count),
                 burst_span_us: Some(rec.last_t_ns.saturating_sub(rec.first_t_ns) as f64 / 1000.0),
+                kernel_burst_span_us: kernel_burst_span_ns.map(|ns| ns as f64 / 1000.0),
+                kernel_ts_count: Some(meta.kernel_ts_count),
                 tx_span_us,
                 wire_session_id: meta.wire_session_id,
                 wire_interval_us: meta.wire_interval_us,
@@ -820,6 +871,7 @@ pub fn run_sink_on_socket_with_stats(
                             t_ns,
                             unix_ns: pkt_unix_ns,
                             kernel_rx_unix_ns,
+                            last_kernel_rx_unix_ns: None,
                             userspace_rx_unix_ns,
                             rx_queue_delay_us: stale_timing
                                 .queue_delay_ns
@@ -837,6 +889,8 @@ pub fn run_sink_on_socket_with_stats(
                             tx_gap_us: None,
                             burst_count: None,
                             burst_span_us: None,
+                            kernel_burst_span_us: None,
+                            kernel_ts_count: None,
                             tx_span_us: None,
                             wire_session_id: cur_wire_session_id,
                             wire_interval_us: cur_wire_interval_us,
@@ -925,6 +979,7 @@ pub fn run_sink_on_socket_with_stats(
                             t_ns,
                             unix_ns: pkt_unix_ns,
                             kernel_rx_unix_ns,
+                            last_kernel_rx_unix_ns: None,
                             userspace_rx_unix_ns,
                             rx_queue_delay_us: reset_timing
                                 .queue_delay_ns
@@ -942,6 +997,8 @@ pub fn run_sink_on_socket_with_stats(
                             tx_gap_us: None,
                             burst_count: None,
                             burst_span_us: None,
+                            kernel_burst_span_us: None,
+                            kernel_ts_count: None,
                             tx_span_us: None,
                             wire_session_id: cur_wire_session_id,
                             wire_interval_us: cur_wire_interval_us,
@@ -999,6 +1056,7 @@ pub fn run_sink_on_socket_with_stats(
                                 t_ns,
                                 unix_ns: pkt_unix_ns,
                                 kernel_rx_unix_ns,
+                                last_kernel_rx_unix_ns: None,
                                 userspace_rx_unix_ns,
                                 rx_queue_delay_us,
                                 rx_socket_drops: socket_drop_delta,
@@ -1014,6 +1072,8 @@ pub fn run_sink_on_socket_with_stats(
                                 tx_gap_us: cur_tx_gap_us,
                                 burst_count: None,
                                 burst_span_us: None,
+                                kernel_burst_span_us: None,
+                                kernel_ts_count: None,
                                 tx_span_us: None,
                                 wire_session_id: cur_wire_session_id,
                                 wire_interval_us: cur_wire_interval_us,
@@ -1042,6 +1102,7 @@ pub fn run_sink_on_socket_with_stats(
                                 t_ns,
                                 unix_ns: pkt_unix_ns,
                                 kernel_rx_unix_ns,
+                                last_kernel_rx_unix_ns: None,
                                 userspace_rx_unix_ns,
                                 rx_queue_delay_us,
                                 rx_socket_drops: socket_drop_delta,
@@ -1057,6 +1118,8 @@ pub fn run_sink_on_socket_with_stats(
                                 tx_gap_us: None,
                                 burst_count: None,
                                 burst_span_us: None,
+                                kernel_burst_span_us: None,
+                                kernel_ts_count: None,
                                 tx_span_us: None,
                                 wire_session_id: cur_wire_session_id,
                                 wire_interval_us: cur_wire_interval_us,
@@ -1133,13 +1196,17 @@ pub fn run_sink_on_socket_with_stats(
                 if !was_active {
                     burst_meta = BurstMeta {
                         first_kernel_rx_ns: prev_pkt_kernel_rx_ns,
+                        last_kernel_rx_ns: kernel_rx_unix_ns,
                         first_userspace_rx_ns: prev_pkt_unix_ns,
                         has_kernel_ts: prev_pkt_kernel_rx_ns.is_some()
                             || kernel_rx_unix_ns.is_some(),
+                        kernel_ts_count: (prev_pkt_kernel_rx_ns.is_some() as u64)
+                            + (kernel_rx_unix_ns.is_some() as u64),
                         clock_step: prev_pkt_clock_step || pkt_clock_step,
                         max_queue_delay_ns: prev_pkt_queue_delay_ns
                             .max(queue_delay_ns.unwrap_or(0)),
                         min_kernel_gap_ns: kernel_rx_gap_ns,
+                        max_kernel_gap_ns: kernel_rx_gap_ns,
                         socket_drops: prev_pkt_socket_drop_delta.saturating_add(socket_drop_delta),
                         wire_session_id: prev_pkt_wire_session_id.or(cur_wire_session_id),
                         wire_interval_us: prev_pkt_wire_interval_us.or(cur_wire_interval_us),
@@ -1150,6 +1217,10 @@ pub fn run_sink_on_socket_with_stats(
                 } else {
                     burst_meta.has_kernel_ts =
                         burst_meta.has_kernel_ts || kernel_rx_unix_ns.is_some();
+                    if kernel_rx_unix_ns.is_some() {
+                        burst_meta.last_kernel_rx_ns = kernel_rx_unix_ns;
+                        burst_meta.kernel_ts_count = burst_meta.kernel_ts_count.saturating_add(1);
+                    }
                     burst_meta.clock_step = burst_meta.clock_step || pkt_clock_step;
                     burst_meta.max_queue_delay_ns = burst_meta
                         .max_queue_delay_ns
@@ -1159,6 +1230,11 @@ pub fn run_sink_on_socket_with_stats(
                             burst_meta
                                 .min_kernel_gap_ns
                                 .map_or(kg, |cur_min| cur_min.min(kg)),
+                        );
+                        burst_meta.max_kernel_gap_ns = Some(
+                            burst_meta
+                                .max_kernel_gap_ns
+                                .map_or(kg, |cur_max| cur_max.max(kg)),
                         );
                     }
                     burst_meta.socket_drops =
@@ -1213,6 +1289,7 @@ pub fn run_sink_on_socket_with_stats(
                     t_ns,
                     unix_ns: pkt_unix_ns,
                     kernel_rx_unix_ns,
+                    last_kernel_rx_unix_ns: None,
                     userspace_rx_unix_ns,
                     rx_queue_delay_us,
                     rx_socket_drops: socket_drop_delta,
@@ -1228,6 +1305,8 @@ pub fn run_sink_on_socket_with_stats(
                     tx_gap_us: cur_tx_gap_us,
                     burst_count: None,
                     burst_span_us: None,
+                    kernel_burst_span_us: None,
+                    kernel_ts_count: None,
                     tx_span_us: None,
                     wire_session_id: cur_wire_session_id,
                     wire_interval_us: cur_wire_interval_us,
@@ -1438,5 +1517,122 @@ mod tests {
         assert!((5_000.0..=5_100.0).contains(&p50));
         assert!((9_900.0..=10_000.0).contains(&p99));
         assert!((9_900.0..=10_000.0).contains(&p999));
+    }
+
+    fn emit_burst_once(
+        rec: BurstRecordCore,
+        meta: BurstMeta,
+        burst_gap_threshold_ns: u64,
+        vm_delay_threshold_ns: u64,
+    ) -> SinkEventRaw {
+        let (tx, rx) = mpsc::channel();
+        let etx = Some(tx);
+        let mut expected = 0u64;
+        let mut failed = false;
+        emit_burst(
+            rec,
+            meta,
+            burst_gap_threshold_ns,
+            vm_delay_threshold_ns,
+            &etx,
+            &mut expected,
+            &mut failed,
+        );
+        assert_eq!(expected, 1);
+        assert!(!failed);
+        rx.recv().expect("expected burst event")
+    }
+
+    #[test]
+    fn emit_burst_requires_full_range_kernel_compression_for_wire_burst() {
+        let burst_thresh = 625_000; // 2.5ms / 4
+        let vm_thresh = 1_250_000;
+        let base_rec = BurstRecordCore {
+            from_seq: Some(10),
+            to_seq: Some(12),
+            count: 3,
+            first_t_ns: 100_000_000,
+            last_t_ns: 100_400_000,
+            first_unix_ns: 1_700_000_000_000_000_000,
+            first_tx_ns: Some(25_000_000),
+            last_tx_ns: Some(30_000_000), // 5000 us TX span across 3 packets
+        };
+
+        // 1. Full-range verified kernel compression: 3/3 kernel timestamps, 400us kernel span,
+        //    all kernel gaps < 625us -> WireBurst with kernel_burst_span_us populated.
+        let verified_meta = BurstMeta {
+            first_kernel_rx_ns: Some(1_700_000_000_000_000_000),
+            last_kernel_rx_ns: Some(1_700_000_000_000_400_000),
+            first_userspace_rx_ns: 1_700_000_000_000_050_000,
+            has_kernel_ts: true,
+            kernel_ts_count: 3,
+            clock_step: false,
+            max_queue_delay_ns: 50_000,
+            min_kernel_gap_ns: Some(150_000),
+            max_kernel_gap_ns: Some(250_000),
+            ..BurstMeta::default()
+        };
+        let ev = emit_burst_once(base_rec, verified_meta, burst_thresh, vm_thresh);
+        assert_eq!(ev.attribution, RxAttributionJson::WireBurst);
+        assert_eq!(ev.last_kernel_rx_unix_ns, Some(1_700_000_000_000_400_000));
+        assert_eq!(ev.kernel_burst_span_us, Some(400.0));
+        assert_eq!(ev.kernel_ts_count, Some(3));
+
+        // 2. Userspace-only bunching (no kernel timestamps) -> OnTime, never WireBurst.
+        let no_kts_meta = BurstMeta {
+            first_userspace_rx_ns: 1_700_000_000_000_050_000,
+            ..BurstMeta::default()
+        };
+        let ev_no_kts = emit_burst_once(base_rec, no_kts_meta, burst_thresh, vm_thresh);
+        assert_eq!(ev_no_kts.attribution, RxAttributionJson::OnTime);
+        assert_eq!(ev_no_kts.kernel_burst_span_us, None);
+        assert_eq!(ev_no_kts.kernel_ts_count, Some(0));
+
+        // 3. Partial kernel timestamps (2 of 3) -> kernel_burst_span_us=None, OnTime (never WireBurst).
+        let partial_kts_meta = BurstMeta {
+            kernel_ts_count: 2,
+            ..verified_meta
+        };
+        let ev_partial = emit_burst_once(base_rec, partial_kts_meta, burst_thresh, vm_thresh);
+        assert_eq!(ev_partial.attribution, RxAttributionJson::OnTime);
+        assert_eq!(ev_partial.kernel_burst_span_us, None);
+        assert_eq!(ev_partial.kernel_ts_count, Some(2));
+
+        // 4. Single short kernel interval inside an uncompressed full-range kernel span
+        //    (min_kernel_gap=100us, max_kernel_gap=2500us, span=2600us vs 5000us TX) -> OnTime.
+        let single_short_meta = BurstMeta {
+            last_kernel_rx_ns: Some(1_700_000_000_002_600_000),
+            min_kernel_gap_ns: Some(100_000),
+            max_kernel_gap_ns: Some(2_500_000),
+            ..verified_meta
+        };
+        let ev_single = emit_burst_once(base_rec, single_short_meta, burst_thresh, vm_thresh);
+        assert_eq!(ev_single.attribution, RxAttributionJson::OnTime);
+        assert_eq!(ev_single.kernel_burst_span_us, Some(2_600.0));
+        assert_eq!(ev_single.kernel_ts_count, Some(3));
+
+        // 5. Clock step invalidates kernel_burst_span_us and classifies ClockStep.
+        let clock_step_meta = BurstMeta {
+            clock_step: true,
+            ..verified_meta
+        };
+        let ev_step = emit_burst_once(base_rec, clock_step_meta, burst_thresh, vm_thresh);
+        assert_eq!(ev_step.attribution, RxAttributionJson::ClockStep);
+        assert_eq!(ev_step.kernel_burst_span_us, None);
+
+        // 6. Unstamped burst requires full kernel_ts_count and max_kernel_gap_ns < threshold.
+        let unstamped_rec = BurstRecordCore {
+            first_tx_ns: None,
+            last_tx_ns: None,
+            ..base_rec
+        };
+        let ev_unstamped_ok =
+            emit_burst_once(unstamped_rec, verified_meta, burst_thresh, vm_thresh);
+        assert_eq!(ev_unstamped_ok.attribution, RxAttributionJson::WireBurst);
+        assert_eq!(ev_unstamped_ok.kernel_burst_span_us, Some(400.0));
+
+        let ev_unstamped_wide =
+            emit_burst_once(unstamped_rec, single_short_meta, burst_thresh, vm_thresh);
+        assert_eq!(ev_unstamped_wide.attribution, RxAttributionJson::OnTime);
     }
 }
