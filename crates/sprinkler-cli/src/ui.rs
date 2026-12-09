@@ -389,6 +389,24 @@ pub fn format_sink_summary_pretty(s: &SinkSummary) -> String {
                 s.attribution.wire_loss,
             ),
         ),
+        row(
+            "wire_dscp",
+            format!(
+                "v2={}/{}  intended={}  received={}  mismatches={}  recv_tos={} ({}/{})",
+                s.v2_packets,
+                s.received,
+                s.intended_dscp
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "n/a".to_string()),
+                s.received_dscp
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "n/a".to_string()),
+                p.zero_or_red(s.dscp_mismatches, &s.dscp_mismatches.to_string()),
+                if s.recv_tos_enabled { "on" } else { "off" },
+                s.received_tos_packets,
+                s.received,
+            ),
+        ),
     ];
 
     if let Some(entries) = s.event_log_entries {

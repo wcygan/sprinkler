@@ -18,7 +18,7 @@ use crate::config::{EffectiveConfig, MAX_PAYLOAD_BYTES, PayloadMode};
 use crate::net::create_tx_socket;
 use crate::qos::{compute_cpu_pct, elevate_thread_qos, thread_cpu_time_ns};
 use crate::time::{format_utc_rfc3339, unix_now_ns};
-use crate::wire::encode_stamped;
+use crate::wire::{encode_stamped_auto, interval_ns_to_wire_us};
 
 pub const SPARKLINE_LEN: usize = 128;
 
@@ -439,6 +439,7 @@ pub fn run_pacer_with_stats(
     let session_id = started_at_unix_ns;
     let started_at_utc = format_utc_rfc3339(started_at_unix_ns);
     let dscp_codepoint = cfg.dscp.codepoint();
+    let wire_interval_us = interval_ns_to_wire_us(interval.as_nanos().min(u64::MAX as u128) as u64);
     let cpu_start_ns = thread_cpu_time_ns();
     let start = Instant::now();
     let stop_at = cfg.duration.map(|d| start + d);
@@ -520,7 +521,14 @@ pub fn run_pacer_with_stats(
         }
 
         if payload_mode == PayloadMode::Stamped {
-            let _ = encode_stamped(payload, seq, tx_ns);
+            let _ = encode_stamped_auto(
+                payload,
+                seq,
+                tx_ns,
+                session_id,
+                wire_interval_us,
+                dscp_codepoint,
+            );
         }
 
         let send_res = socket.send_to(payload, target);
