@@ -766,10 +766,16 @@ pub fn run_sink_on_socket_with_stats(
             );
             stats.received.store(seq_state.received, Ordering::Relaxed);
 
-            if let SeqOutcome::StaleSessionPacket { .. } = outcome {
+            if let SeqOutcome::StaleSessionPacket {
+                recovered_missing, ..
+            } = outcome
+            {
                 stats
                     .stale_session_packets
                     .store(seq_state.stale_session_packets, Ordering::Relaxed);
+                if recovered_missing {
+                    stats.missing.store(seq_state.missing, Ordering::Relaxed);
+                }
                 // Delayed straggler from a retired session: check only dequeue-local clock
                 // step and leave the active session's timing, burst, and metadata untouched.
                 let stale_timing = evaluate_rx_packet(
@@ -813,7 +819,7 @@ pub fn run_sink_on_socket_with_stats(
                             from_seq: None,
                             to_seq: None,
                             missing_count: None,
-                            recovered_missing: None,
+                            recovered_missing: Some(recovered_missing),
                             rx_gap_us: None,
                             kernel_rx_gap_us: None,
                             tx_gap_us: None,

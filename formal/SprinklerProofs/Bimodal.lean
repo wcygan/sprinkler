@@ -11,9 +11,12 @@ Proves:
    within the cooldown window and rejects holds below threshold).
 3. Sawtooth buffering drain-window bounds (`verify_sawtooth_pair_us`,
    `SawtoothVerifierCore::observe`, `drain_window_us`, `is_zero_loss_sawtooth`).
-4. Passive-watcher heartbeat cadence, monotonic source-idle tracking, stale-stream
-   classification (`classify_periodic_heartbeat`, `classify_stream_health`), and
-   compositional anti-spoofing / recovery theorems (`WatcherCoverageCore`).
+4. Passive-watcher heartbeat cadence, monotonic source-idle tracking, wall-clock source-age
+   and future-skew bounding (`source_clock_skew_ns`, `is_source_time_current`,
+   `observe_event_time_checked`), 3-way periodic heartbeat classification
+   (`classify_periodic_heartbeat`), 4-way stream health classification
+   (`classify_stream_health`), and compositional anti-spoofing / recovery theorems
+   (`WatcherCoverageCore`).
 -/
 
 open Aeneas Aeneas.Std Result
@@ -360,6 +363,77 @@ theorem stream_idle_ns_spec
   have hval := u64_saturating_sub_val now_mono_ns last_activity_mono_ns
   omega
 
+/-- Symmetric wall-clock distance `|observed_unix_ns - event_unix_ns|` in nanoseconds. -/
+abbrev sourceClockSkewVal (event_unix_ns observed_unix_ns : Std.U64) : Nat :=
+  if observed_unix_ns.val ≥ event_unix_ns.val then
+    observed_unix_ns.val - event_unix_ns.val
+  else
+    event_unix_ns.val - observed_unix_ns.val
+
+/-- Predicate characterizing when `event_unix_ns` is a non-zero source timestamp within
+    `max_source_age_ns` of local wall-clock time `observed_unix_ns`
+    (or any non-zero timestamp when `max_source_age_ns = 0`). -/
+abbrev sourceTimeCurrentProp
+    (event_unix_ns observed_unix_ns max_source_age_ns : Std.U64) : Prop :=
+  event_unix_ns.val > 0 ∧
+  (max_source_age_ns.val = 0 ∨
+    sourceClockSkewVal event_unix_ns observed_unix_ns ≤ max_source_age_ns.val)
+
+/-- Exact symmetric wall-clock distance specification and panic-freedom of
+    `source_clock_skew_ns`: returns
+    `if observed_unix_ns ≥ event_unix_ns then observed_unix_ns - event_unix_ns else event_unix_ns - observed_unix_ns`. -/
+@[step]
+theorem source_clock_skew_ns_spec
+    (event_unix_ns observed_unix_ns : Std.U64) :
+    bimodal.source_clock_skew_ns event_unix_ns observed_unix_ns ⦃ skew =>
+      skew.val =
+        (if observed_unix_ns.val ≥ event_unix_ns.val then
+          observed_unix_ns.val - event_unix_ns.val
+        else
+          event_unix_ns.val - observed_unix_ns.val) ⦄ := by
+  unfold bimodal.source_clock_skew_ns
+  by_cases hge : observed_unix_ns >= event_unix_ns
+  · have hge' : observed_unix_ns.val ≥ event_unix_ns.val := by scalar_tac
+    simp only [hge, ↓reduceIte]
+    step as ⟨d, hd⟩
+    simp only [hge', ↓reduceIte]
+    scalar_tac
+  · have hlt' : ¬ (observed_unix_ns.val ≥ event_unix_ns.val) := by scalar_tac
+    simp only [hge, ↓reduceIte]
+    step as ⟨d, hd⟩
+    simp only [hlt', ↓reduceIte]
+    scalar_tac
+
+/-- Exact characterization and panic-freedom of `is_source_time_current`:
+    returns `true` iff `event_unix_ns > 0` and either `max_source_age_ns = 0` or
+    `sourceClockSkewVal event_unix_ns observed_unix_ns ≤ max_source_age_ns`. -/
+@[step]
+theorem is_source_time_current_spec
+    (event_unix_ns observed_unix_ns max_source_age_ns : Std.U64) :
+    bimodal.is_source_time_current event_unix_ns observed_unix_ns max_source_age_ns ⦃ b =>
+      b = true ↔
+        sourceTimeCurrentProp event_unix_ns observed_unix_ns max_source_age_ns ⦄ := by
+  unfold bimodal.is_source_time_current
+  by_cases h0 : event_unix_ns = 0#u64
+  · simp only [h0, ↓reduceIte, sourceTimeCurrentProp]
+    simp
+  · have hpos : event_unix_ns.val > 0 := by scalar_tac
+    simp only [h0, ↓reduceIte]
+    by_cases hage0 : max_source_age_ns = 0#u64
+    · simp only [hage0, ↓reduceIte, sourceTimeCurrentProp]
+      simp [hpos]
+    · have hagepos : max_source_age_ns.val > 0 := by scalar_tac
+      simp only [hage0, ↓reduceIte]
+      step as ⟨skew, hskew⟩
+      simp only [sourceTimeCurrentProp, hpos, true_and]
+      have hne0 : max_source_age_ns.val ≠ 0 := by omega
+      simp only [hne0, false_or]
+      change (decide (skew ≤ max_source_age_ns) = true ↔ _)
+      rw [decide_eq_true_eq]
+      have hle_iff : skew ≤ max_source_age_ns ↔ skew.val ≤ max_source_age_ns.val := by
+        constructor <;> intro h <;> scalar_tac
+      rw [hle_iff, hskew]
+
 /-- Monotonic source-activity anchor (in ns) for `WatcherCoverageCore::source_idle_ns`:
     uses `last_source_advance_mono_ns` when `has_source_advance = true` and
     `last_source_advance_mono_ns ≥ connected_mono_ns`, otherwise `connected_mono_ns`. -/
@@ -400,6 +474,7 @@ theorem watcher_coverage_on_connect_spec
       self'.bookmarks_written = self.bookmarks_written ∧
       self'.heartbeats_written = self.heartbeats_written ∧
       self'.stale_heartbeats_written = self.stale_heartbeats_written ∧
+      self'.backlog_heartbeats_written = self.backlog_heartbeats_written ∧
       self'.source_advances = self.source_advances ∧
       self'.last_event_unix_ns = self.last_event_unix_ns ∧
       self'.last_line_mono_ns = self.last_line_mono_ns ∧
@@ -470,6 +545,140 @@ theorem watcher_coverage_observe_event_time_monotone
   · have hle' : event_unix_ns.val ≤ self.last_event_unix_ns.val := by scalar_tac
     simp [hgt]
     omega
+
+/-- Condition under which `observe_event_time_checked` triggers future-skew recovery:
+    the previously stored `last_event_unix_ns` is skewed ahead of `observed_unix_ns` beyond
+    `max_source_age_ns` while the incoming `event_unix_ns` is current relative to
+    `observed_unix_ns`. -/
+abbrev futureSkewRecoveryProp
+    (self : bimodal.WatcherCoverageCore)
+    (event_unix_ns observed_unix_ns max_source_age_ns : Std.U64) : Prop :=
+  self.last_event_unix_ns.val > observed_unix_ns.val ∧
+  ¬ sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns max_source_age_ns ∧
+  sourceTimeCurrentProp event_unix_ns observed_unix_ns max_source_age_ns
+
+/-- Exact specification and panic-freedom of
+    `WatcherCoverageCore::observe_event_time_checked`:
+    1. Normal strict monotonic advance (`event_unix_ns > last_event_unix_ns`) always advances
+       and updates `last_event_unix_ns`, `source_advances`, `last_source_advance_mono_ns`, and
+       `has_source_advance`.
+    2. Future-skew recovery: when `max_source_age_ns > 0`,
+       `last_event_unix_ns > observed_unix_ns + max_source_age_ns`, and the incoming
+       `event_unix_ns` is current relative to `observed_unix_ns`, snaps `last_event_unix_ns`
+       back to `event_unix_ns` and records a source advance.
+    3. Replay rejection: on an already-current stream (`last_event_unix_ns` within
+       `max_source_age_ns` of `observed_unix_ns`), any stale or out-of-order timestamp
+       (`event_unix_ns ≤ last_event_unix_ns`) returns `false` and leaves state unchanged. -/
+@[step]
+theorem observe_event_time_checked_spec
+    (self : bimodal.WatcherCoverageCore)
+    (event_unix_ns now_mono_ns observed_unix_ns max_source_age_ns : Std.U64) :
+    bimodal.WatcherCoverageCore.observe_event_time_checked
+      self event_unix_ns now_mono_ns observed_unix_ns max_source_age_ns
+      ⦃ (advanced, self') =>
+        (advanced = true ↔
+          event_unix_ns.val > self.last_event_unix_ns.val ∨
+          futureSkewRecoveryProp self event_unix_ns observed_unix_ns max_source_age_ns) ∧
+        (event_unix_ns.val > self.last_event_unix_ns.val →
+          advanced = true ∧
+          self'.last_event_unix_ns = event_unix_ns ∧
+          self'.source_advances = self.source_advances.saturating_add 1#u64 ∧
+          self'.last_source_advance_mono_ns = now_mono_ns ∧
+          self'.has_source_advance = true) ∧
+        (max_source_age_ns.val > 0 ∧
+          self.last_event_unix_ns.val > observed_unix_ns.val + max_source_age_ns.val ∧
+          sourceTimeCurrentProp event_unix_ns observed_unix_ns max_source_age_ns →
+          advanced = true ∧
+          self'.last_event_unix_ns = event_unix_ns ∧
+          self'.source_advances = self.source_advances.saturating_add 1#u64 ∧
+          self'.last_source_advance_mono_ns = now_mono_ns ∧
+          self'.has_source_advance = true) ∧
+        (sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns max_source_age_ns ∧
+          event_unix_ns.val ≤ self.last_event_unix_ns.val →
+          advanced = false ∧ self' = self) ∧
+        self'.source_advances.val ≥ self.source_advances.val ∧
+        (advanced = true →
+          self'.last_event_unix_ns = event_unix_ns ∧
+          self'.source_advances = self.source_advances.saturating_add 1#u64 ∧
+          self'.last_source_advance_mono_ns = now_mono_ns ∧
+          self'.has_source_advance = true) ∧
+        (advanced = false → self' = self) ∧
+        self'.conn_gen = self.conn_gen ∧
+        self'.connected_mono_ns = self.connected_mono_ns ∧
+        self'.source_advances_at_last_hb = self.source_advances_at_last_hb ⦄ := by
+  unfold bimodal.WatcherCoverageCore.observe_event_time_checked
+  simp only [core.num.U64.saturating_add, lift]
+  have ⟨hge, _⟩ := saturating_add_one_ge self.source_advances
+  have hrec :
+      (if self.last_event_unix_ns > observed_unix_ns then
+        do
+          let b ←
+            bimodal.is_source_time_current self.last_event_unix_ns observed_unix_ns
+              max_source_age_ns
+          if b then ok false
+          else
+            bimodal.is_source_time_current event_unix_ns observed_unix_ns max_source_age_ns
+      else ok false) ⦃ r =>
+        r = true ↔
+          futureSkewRecoveryProp self event_unix_ns observed_unix_ns max_source_age_ns ⦄ := by
+    by_cases hgt : self.last_event_unix_ns > observed_unix_ns
+    · have hgt' : self.last_event_unix_ns.val > observed_unix_ns.val := by scalar_tac
+      simp only [hgt, ↓reduceIte]
+      step as ⟨b, hb⟩
+      cases b
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        have hnotcurr :
+            ¬ sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns max_source_age_ns := by
+          intro hc
+          exact Bool.noConfusion (hb.mpr hc)
+        step as ⟨b2, hb2⟩
+        simp [futureSkewRecoveryProp, hgt', hnotcurr, hb2]
+      · simp only [↓reduceIte]
+        have hcurr :
+            sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns max_source_age_ns :=
+          hb.mp rfl
+        simp [futureSkewRecoveryProp, hcurr]
+    · have hle' : ¬ (self.last_event_unix_ns.val > observed_unix_ns.val) := by scalar_tac
+      simp [hgt, futureSkewRecoveryProp, hle']
+  step with hrec as ⟨future_skew_recovery, hrec_iff⟩
+  by_cases hgt : event_unix_ns > self.last_event_unix_ns
+  · have hgt' : event_unix_ns.val > self.last_event_unix_ns.val := by scalar_tac
+    simp only [hgt, ↓reduceIte]
+    simp [hgt', hge]
+  · have hle' : event_unix_ns.val ≤ self.last_event_unix_ns.val := by scalar_tac
+    simp only [hgt, ↓reduceIte]
+    cases hfsr : future_skew_recovery
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hnotrec :
+          ¬ futureSkewRecoveryProp self event_unix_ns observed_unix_ns max_source_age_ns := by
+        intro hr
+        have htr := hrec_iff.mpr hr
+        rw [hfsr] at htr
+        exact Bool.noConfusion htr
+      simp [hle', hnotrec]
+      intro hage hfut hpos
+      refine ⟨by omega, ?_⟩
+      by_cases hle_skew :
+          sourceClockSkewVal event_unix_ns observed_unix_ns ≤ max_source_age_ns.val
+      · exfalso
+        apply hnotrec
+        refine ⟨by omega, ?_, ⟨hpos, Or.inr hle_skew⟩⟩
+        intro ⟨_, hor_last⟩
+        rcases hor_last with h0 | hskew
+        · omega
+        · simp only [sourceClockSkewVal] at hskew
+          have hnotge : ¬ (observed_unix_ns.val ≥ self.last_event_unix_ns.val) := by omega
+          simp only [hnotge, ↓reduceIte] at hskew
+          omega
+      · omega
+    · simp only [↓reduceIte]
+      have hrec_prop :
+          futureSkewRecoveryProp self event_unix_ns observed_unix_ns max_source_age_ns :=
+        hrec_iff.mp hfsr
+      simp [hrec_prop, hge]
+      refine ⟨Or.inr hrec_prop, ?_⟩
+      intro hpos hor
+      exact False.elim (hrec_prop.2.1 ⟨hpos, hor⟩)
 
 /-- `WatcherCoverageCore::on_hold` never panics, increments `holds_seen` monotonically,
     maintains the high-water mark `last_event_unix_ns`, and advances source-marker tracking
@@ -634,13 +843,15 @@ theorem watcher_coverage_line_idle_ns_spec
       exact ⟨hidle, fun _ => hidle⟩
 
 /-- `WatcherCoverageCore::on_heartbeat` never panics, increments `heartbeats_written`
-    monotonically, increments `stale_heartbeats_written` iff `is_stalled = true`, records
-    `last_hb_mono_ns = now_mono_ns` and `has_heartbeat = true`, and snapshots
-    `lines_at_last_hb := lines_read` and `source_advances_at_last_hb := source_advances`. -/
+    monotonically, increments `stale_heartbeats_written` iff `is_stalled = true`, increments
+    `backlog_heartbeats_written` iff `is_backlog = true`, records `last_hb_mono_ns = now_mono_ns`
+    and `has_heartbeat = true`, and snapshots `lines_at_last_hb := lines_read` and
+    `source_advances_at_last_hb := source_advances`. -/
 @[step]
 theorem watcher_coverage_on_heartbeat_spec
-    (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64) (is_stalled : Bool) :
-    bimodal.WatcherCoverageCore.on_heartbeat self now_mono_ns is_stalled ⦃ self' =>
+    (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64)
+    (is_stalled is_backlog : Bool) :
+    bimodal.WatcherCoverageCore.on_heartbeat self now_mono_ns is_stalled is_backlog ⦃ self' =>
       self'.heartbeats_written.val ≥ self.heartbeats_written.val ∧
       self'.heartbeats_written.val ≥ 1 ∧
       (is_stalled = true →
@@ -649,6 +860,13 @@ theorem watcher_coverage_on_heartbeat_spec
         self'.stale_heartbeats_written.val ≥ 1) ∧
       (is_stalled = false →
         self'.stale_heartbeats_written = self.stale_heartbeats_written) ∧
+      (is_backlog = true →
+        self'.backlog_heartbeats_written =
+          self.backlog_heartbeats_written.saturating_add 1#u64 ∧
+        self'.backlog_heartbeats_written.val ≥ self.backlog_heartbeats_written.val ∧
+        self'.backlog_heartbeats_written.val ≥ 1) ∧
+      (is_backlog = false →
+        self'.backlog_heartbeats_written = self.backlog_heartbeats_written) ∧
       self'.last_hb_mono_ns = now_mono_ns ∧
       self'.has_heartbeat = true ∧
       self'.lines_at_last_hb = self.lines_read ∧
@@ -657,30 +875,42 @@ theorem watcher_coverage_on_heartbeat_spec
       self'.connected_mono_ns = self.connected_mono_ns ∧
       self'.last_source_advance_mono_ns = self.last_source_advance_mono_ns ∧
       self'.has_source_advance = self.has_source_advance ∧
+      self'.last_event_unix_ns = self.last_event_unix_ns ∧
       self'.conn_gen = self.conn_gen ⦄ := by
   unfold bimodal.WatcherCoverageCore.on_heartbeat
   simp only [core.num.U64.saturating_add, lift]
   have ⟨hge, hpos⟩ := saturating_add_one_ge self.heartbeats_written
   have ⟨hsge, hspos⟩ := saturating_add_one_ge self.stale_heartbeats_written
-  cases is_stalled
-  · simp [hge, hpos]
-  · simp [hge, hpos, hsge, hspos]
+  have ⟨hbge, hbpos⟩ := saturating_add_one_ge self.backlog_heartbeats_written
+  cases is_stalled <;> cases is_backlog <;> simp [hge, hpos, hsge, hspos, hbge, hbpos]
 
-/-- Exact characterization and panic-freedom of
+/-- Exact 3-way characterization and panic-freedom of
     `WatcherCoverageCore::classify_periodic_heartbeat`:
-    - returns `.Periodic` iff `source_advances > source_advances_at_last_hb` and either
-      `freshness_deadline_ns = 0` or `sourceIdleVal self now_mono_ns < freshness_deadline_ns`;
+    - returns `.Periodic` iff `source_advances > source_advances_at_last_hb`, the freshness
+      deadline has not expired (`freshness_deadline_ns = 0 ∨ source_idle < freshness_deadline_ns`),
+      and `last_event_unix_ns` is current within `max_source_age_ns` of `observed_unix_ns`;
+    - returns `.Backlog` iff `source_advances > source_advances_at_last_hb`, the freshness
+      deadline has not expired, and `last_event_unix_ns` is not current within
+      `max_source_age_ns` of `observed_unix_ns`;
     - returns `.Stalled` iff `source_advances ≤ source_advances_at_last_hb` or
-      (`freshness_deadline_ns > 0` and `sourceIdleVal self now_mono_ns ≥ freshness_deadline_ns`). -/
+      (`freshness_deadline_ns > 0` and `source_idle ≥ freshness_deadline_ns`). -/
 @[step]
 theorem classify_periodic_heartbeat_spec
-    (self : bimodal.WatcherCoverageCore) (now_mono_ns freshness_deadline_ns : Std.U64) :
-    bimodal.WatcherCoverageCore.classify_periodic_heartbeat self now_mono_ns freshness_deadline_ns
+    (self : bimodal.WatcherCoverageCore)
+    (now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns : Std.U64) :
+    bimodal.WatcherCoverageCore.classify_periodic_heartbeat
+      self now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns
       ⦃ kind =>
         (kind = .Periodic ↔
           self.source_advances.val > self.source_advances_at_last_hb.val ∧
           (freshness_deadline_ns.val = 0 ∨
-            sourceIdleVal self now_mono_ns < freshness_deadline_ns.val)) ∧
+            sourceIdleVal self now_mono_ns < freshness_deadline_ns.val) ∧
+          sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns max_source_age_ns) ∧
+        (kind = .Backlog ↔
+          self.source_advances.val > self.source_advances_at_last_hb.val ∧
+          (freshness_deadline_ns.val = 0 ∨
+            sourceIdleVal self now_mono_ns < freshness_deadline_ns.val) ∧
+          ¬ sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns max_source_age_ns) ∧
         (kind = .Stalled ↔
           self.source_advances.val ≤ self.source_advances_at_last_hb.val ∨
           (freshness_deadline_ns.val > 0 ∧
@@ -701,79 +931,196 @@ theorem classify_periodic_heartbeat_spec
         simp [hst]
         omega
       · have hlt' : idle.val < freshness_deadline_ns.val := by scalar_tac
-        simp [hst]
-        omega
+        simp only [hst, ↓reduceIte]
+        step as ⟨b, hb⟩
+        cases b
+        · have hnotcurr :
+              ¬ sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns
+                max_source_age_ns := by
+            intro hc; exact Bool.noConfusion (hb.mpr hc)
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          simp [hgt', hnotcurr]
+          omega
+        · have hcurr :
+              sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns
+                max_source_age_ns := hb.mp rfl
+          simp only [↓reduceIte]
+          simp [hgt', hcurr]
+          omega
     · have hd0 : freshness_deadline_ns.val = 0 := by scalar_tac
-      simp [hd]
-      omega
+      simp only [hd, ↓reduceIte]
+      step as ⟨b, hb⟩
+      cases b
+      · have hnotcurr :
+            ¬ sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns
+              max_source_age_ns := by
+          intro hc; exact Bool.noConfusion (hb.mpr hc)
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        simp [hgt', hd0, hnotcurr]
+      · have hcurr :
+            sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns
+              max_source_age_ns := hb.mp rfl
+        simp only [↓reduceIte]
+        simp [hgt', hd0, hcurr]
+        exact hcurr
 
-/-- Headline safety theorem (Fix 3 — silent & dot-only keepalive streams):
+/-- Headline safety theorem (silent & keepalive-only streams):
     whenever no strictly advancing source timestamp has been observed since the last heartbeat
     (`source_advances ≤ source_advances_at_last_hb`), `classify_periodic_heartbeat` MUST return
-    `.Stalled` and NEVER `.Periodic`, regardless of `lines_read`, `has_line`, or
-    `freshness_deadline_ns`. -/
+    `.Stalled` and NEVER `.Periodic`, regardless of `lines_read`, `has_line`,
+    `freshness_deadline_ns`, `observed_unix_ns`, or `max_source_age_ns`. -/
 theorem stalled_without_source_advance_never_periodic
-    (self : bimodal.WatcherCoverageCore) (now_mono_ns freshness_deadline_ns : Std.U64)
+    (self : bimodal.WatcherCoverageCore)
+    (now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns : Std.U64)
     (hno_adv : self.source_advances.val ≤ self.source_advances_at_last_hb.val) :
-    bimodal.WatcherCoverageCore.classify_periodic_heartbeat self now_mono_ns freshness_deadline_ns
+    bimodal.WatcherCoverageCore.classify_periodic_heartbeat
+      self now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns
       ⦃ kind => kind = .Stalled ∧ kind ≠ .Periodic ⦄ := by
-  step as ⟨kind, _, hst⟩
+  step as ⟨kind, _, _, hst⟩
   have hk : kind = .Stalled := hst.mpr (Or.inl hno_adv)
   exact ⟨hk, by rw [hk]; intro h; cases h⟩
 
-/-- Headline safety theorem (Fix 3 — freshness deadline expiry):
+/-- Headline safety theorem (freshness deadline expiry):
     whenever `freshness_deadline_ns > 0` and `sourceIdleVal self now_mono_ns ≥ freshness_deadline_ns`,
     `classify_periodic_heartbeat` MUST return `.Stalled` and NEVER `.Periodic`, even if
     `source_advances > source_advances_at_last_hb`. -/
 theorem stalled_after_freshness_deadline_never_periodic
-    (self : bimodal.WatcherCoverageCore) (now_mono_ns freshness_deadline_ns : Std.U64)
+    (self : bimodal.WatcherCoverageCore)
+    (now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns : Std.U64)
     (hdeadline : freshness_deadline_ns.val > 0)
     (hstale : sourceIdleVal self now_mono_ns ≥ freshness_deadline_ns.val) :
-    bimodal.WatcherCoverageCore.classify_periodic_heartbeat self now_mono_ns freshness_deadline_ns
+    bimodal.WatcherCoverageCore.classify_periodic_heartbeat
+      self now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns
       ⦃ kind => kind = .Stalled ∧ kind ≠ .Periodic ⦄ := by
-  step as ⟨kind, _, hst⟩
+  step as ⟨kind, _, _, hst⟩
   have hk : kind = .Stalled := hst.mpr (Or.inr ⟨hdeadline, hstale⟩)
   exact ⟨hk, by rw [hk]; intro h; cases h⟩
 
+/-- Headline safety theorem (stale wall-clock backlog):
+    whenever `max_source_age_ns > 0` and
+    `observed_unix_ns > last_event_unix_ns + max_source_age_ns`,
+    `classify_periodic_heartbeat` NEVER returns `.Periodic` — returning `.Backlog` when
+    advancing within the freshness deadline and `.Stalled` otherwise. -/
+theorem backlog_old_source_never_periodic
+    (self : bimodal.WatcherCoverageCore)
+    (now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns : Std.U64)
+    (hage : max_source_age_ns.val > 0)
+    (hold : observed_unix_ns.val > self.last_event_unix_ns.val + max_source_age_ns.val) :
+    bimodal.WatcherCoverageCore.classify_periodic_heartbeat
+      self now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns
+      ⦃ kind =>
+        kind ≠ .Periodic ∧
+        (self.source_advances.val > self.source_advances_at_last_hb.val ∧
+            (freshness_deadline_ns.val = 0 ∨
+              sourceIdleVal self now_mono_ns < freshness_deadline_ns.val) →
+          kind = .Backlog) ∧
+        (self.source_advances.val ≤ self.source_advances_at_last_hb.val ∨
+            (freshness_deadline_ns.val > 0 ∧
+              sourceIdleVal self now_mono_ns ≥ freshness_deadline_ns.val) →
+          kind = .Stalled) ⦄ := by
+  step as ⟨kind, hper, hback, hst⟩
+  have hnotcurr :
+      ¬ sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns max_source_age_ns := by
+    intro ⟨_, hor⟩
+    rcases hor with h0 | hskew
+    · omega
+    · simp only [sourceClockSkewVal] at hskew
+      have hge : observed_unix_ns.val ≥ self.last_event_unix_ns.val := by omega
+      simp only [hge, ↓reduceIte] at hskew
+      omega
+  refine ⟨?_, ?_, ?_⟩
+  · intro hp
+    exact hnotcurr (hper.mp hp).2.2
+  · intro hadv hfresh
+    exact hback.mpr ⟨hadv, hfresh, hnotcurr⟩
+  · intro hst_cond
+    exact hst.mpr hst_cond
+
+/-- Headline safety theorem (future wall-clock skew):
+    whenever `max_source_age_ns > 0` and
+    `last_event_unix_ns > observed_unix_ns + max_source_age_ns`,
+    `classify_periodic_heartbeat` NEVER returns `.Periodic` — returning `.Backlog` when
+    advancing within the freshness deadline and `.Stalled` otherwise. -/
+theorem future_skew_source_never_periodic
+    (self : bimodal.WatcherCoverageCore)
+    (now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns : Std.U64)
+    (hage : max_source_age_ns.val > 0)
+    (hfut : self.last_event_unix_ns.val > observed_unix_ns.val + max_source_age_ns.val) :
+    bimodal.WatcherCoverageCore.classify_periodic_heartbeat
+      self now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns
+      ⦃ kind =>
+        kind ≠ .Periodic ∧
+        (self.source_advances.val > self.source_advances_at_last_hb.val ∧
+            (freshness_deadline_ns.val = 0 ∨
+              sourceIdleVal self now_mono_ns < freshness_deadline_ns.val) →
+          kind = .Backlog) ∧
+        (self.source_advances.val ≤ self.source_advances_at_last_hb.val ∨
+            (freshness_deadline_ns.val > 0 ∧
+              sourceIdleVal self now_mono_ns ≥ freshness_deadline_ns.val) →
+          kind = .Stalled) ⦄ := by
+  step as ⟨kind, hper, hback, hst⟩
+  have hnotcurr :
+      ¬ sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns max_source_age_ns := by
+    intro ⟨_, hor⟩
+    rcases hor with h0 | hskew
+    · omega
+    · simp only [sourceClockSkewVal] at hskew
+      have hnotge : ¬ (observed_unix_ns.val ≥ self.last_event_unix_ns.val) := by omega
+      simp only [hnotge, ↓reduceIte] at hskew
+      omega
+  refine ⟨?_, ?_, ?_⟩
+  · intro hp
+    exact hnotcurr (hper.mp hp).2.2
+  · intro hadv hfresh
+    exact hback.mpr ⟨hadv, hfresh, hnotcurr⟩
+  · intro hst_cond
+    exact hst.mpr hst_cond
+
 /-- Compositional 2-step state-machine safety theorem:
-    after emitting a heartbeat (`on_heartbeat self now1 is_stalled`), `source_advances` equals
-    `source_advances_at_last_hb`, so any subsequent `classify_periodic_heartbeat` with zero
-    intervening advancing source timestamps MUST return `.Stalled` (never `.Periodic`). -/
+    after emitting a heartbeat (`on_heartbeat self now1 is_stalled is_backlog`),
+    `source_advances` equals `source_advances_at_last_hb`, so any subsequent
+    `classify_periodic_heartbeat` with zero intervening advancing source timestamps MUST
+    return `.Stalled` (never `.Periodic`). -/
 theorem on_heartbeat_then_no_advance_forces_stalled
-    (self : bimodal.WatcherCoverageCore) (now1 now2 deadline : Std.U64) (is_stalled : Bool) :
+    (self : bimodal.WatcherCoverageCore)
+    (now1 now2 deadline observed_unix_ns max_source_age_ns : Std.U64)
+    (is_stalled is_backlog : Bool) :
     (do
-      let self' ← bimodal.WatcherCoverageCore.on_heartbeat self now1 is_stalled
-      let kind ← bimodal.WatcherCoverageCore.classify_periodic_heartbeat self' now2 deadline
+      let self' ← bimodal.WatcherCoverageCore.on_heartbeat self now1 is_stalled is_backlog
+      let kind ← bimodal.WatcherCoverageCore.classify_periodic_heartbeat
+        self' now2 deadline observed_unix_ns max_source_age_ns
       ok (self', kind)) ⦃ (self', kind) =>
         self'.source_advances = self'.source_advances_at_last_hb ∧
         kind = .Stalled ∧
         kind ≠ .Periodic ⦄ := by
-  step as ⟨self', _, _, _, _, _, _, _, hsnap, hadv, _, _, _, _⟩
-  step as ⟨kind, _, hst⟩
+  step as ⟨self', _, _, _, _, _, _, _, _, _, hsnap, hadv, _, _, _, _, _⟩
+  step as ⟨kind, _, _, hst⟩
   have heq : self'.source_advances = self'.source_advances_at_last_hb := by rw [hadv, hsnap]
   have hk : kind = .Stalled := hst.mpr (Or.inl (by rw [heq]))
   exact ⟨heq, hk, by rw [hk]; intro h; cases h⟩
 
-/-- Compositional anti-spoofing theorem (Fix 3 — dot-only `.` keepalive lines):
+/-- Compositional anti-spoofing theorem (dot-only keepalive lines):
     receiving a keepalive line (`on_line`) after a heartbeat updates `lines_read` and
     `has_line`, but does not advance `source_advances`, so `classify_periodic_heartbeat`
     still MUST return `.Stalled` (never `.Periodic`). -/
 theorem on_heartbeat_then_on_line_forces_stalled
     (self : bimodal.WatcherCoverageCore)
-    (hb_mono_ns line_mono_ns now_mono_ns deadline : Std.U64) (is_stalled : Bool) :
+    (hb_mono_ns line_mono_ns now_mono_ns deadline observed_unix_ns max_source_age_ns : Std.U64)
+    (is_stalled is_backlog : Bool) :
     (do
-      let s1 ← bimodal.WatcherCoverageCore.on_heartbeat self hb_mono_ns is_stalled
+      let s1 ← bimodal.WatcherCoverageCore.on_heartbeat self hb_mono_ns is_stalled is_backlog
       let s2 ← bimodal.WatcherCoverageCore.on_line s1 line_mono_ns
-      let kind ← bimodal.WatcherCoverageCore.classify_periodic_heartbeat s2 now_mono_ns deadline
+      let kind ← bimodal.WatcherCoverageCore.classify_periodic_heartbeat
+        s2 now_mono_ns deadline observed_unix_ns max_source_age_ns
       ok (s2, kind)) ⦃ (s2, kind) =>
         s2.has_line = true ∧
         s2.lines_read.val ≥ 1 ∧
         s2.source_advances = s2.source_advances_at_last_hb ∧
         kind = .Stalled ∧
         kind ≠ .Periodic ⦄ := by
-  step as ⟨s1, _, _, _, _, _, _, _, hsnap1, hadv1, _, _, _, _⟩
+  step as ⟨s1, _, _, _, _, _, _, _, _, _, hsnap1, hadv1, _, _, _, _, _⟩
   step as ⟨s2, _, hlines2, _, hhas2, _, hadv2, hsnap2, _, _, _, _⟩
-  step as ⟨kind, _, hst⟩
+  step as ⟨kind, _, _, hst⟩
   have heq : s2.source_advances = s2.source_advances_at_last_hb := by
     rw [hadv2, hsnap2, hadv1, hsnap1]
   have hk : kind = .Stalled := hst.mpr (Or.inl (by rw [heq]))
@@ -785,42 +1132,47 @@ theorem on_heartbeat_then_on_line_forces_stalled
     `classify_periodic_heartbeat = .Stalled`. -/
 theorem on_line_without_source_advance_remains_stalled
     (self : bimodal.WatcherCoverageCore)
-    (line_mono_ns now_mono_ns deadline : Std.U64)
+    (line_mono_ns now_mono_ns deadline observed_unix_ns max_source_age_ns : Std.U64)
     (hno_adv : self.source_advances.val ≤ self.source_advances_at_last_hb.val) :
     (do
       let s' ← bimodal.WatcherCoverageCore.on_line self line_mono_ns
-      let kind ← bimodal.WatcherCoverageCore.classify_periodic_heartbeat s' now_mono_ns deadline
+      let kind ← bimodal.WatcherCoverageCore.classify_periodic_heartbeat
+        s' now_mono_ns deadline observed_unix_ns max_source_age_ns
       ok (s', kind)) ⦃ (s', kind) =>
         s'.source_advances.val ≤ s'.source_advances_at_last_hb.val ∧
         kind = .Stalled ∧
         kind ≠ .Periodic ⦄ := by
   step as ⟨s', _, _, _, _, _, hadv, hsnap, _, _, _, _⟩
-  step as ⟨kind, _, hst⟩
+  step as ⟨kind, _, _, hst⟩
   have hle : s'.source_advances.val ≤ s'.source_advances_at_last_hb.val := by
     rw [hadv, hsnap]
     exact hno_adv
   have hk : kind = .Stalled := hst.mpr (Or.inl hle)
   exact ⟨hle, hk, by rw [hk]; intro h; cases h⟩
 
-/-- Positive recovery theorem (Fix 3):
-    when a strictly newer source event timestamp arrives (`event_unix_ns > last_event_unix_ns`)
-    without saturating `source_advances` (`source_advances < u64::MAX`), with
-    `source_advances ≥ source_advances_at_last_hb` and `now_mono_ns ≥ connected_mono_ns`,
-    `observe_event_time` returns `(true, self')` and `classify_periodic_heartbeat` at
-    `now_mono_ns` returns `.Periodic` for any `freshness_deadline_ns`. -/
+/-- Positive recovery theorem:
+    when a strictly newer, wall-clock-current source event timestamp arrives
+    (`event_unix_ns > last_event_unix_ns` and `max_source_age_ns = 0` or skew
+    `≤ max_source_age_ns`) without saturating `source_advances`
+    (`source_advances < u64::MAX`), with `source_advances ≥ source_advances_at_last_hb`
+    and `now_mono_ns ≥ connected_mono_ns`, `observe_event_time` returns `(true, self')`
+    and `classify_periodic_heartbeat` at `now_mono_ns` returns `.Periodic` for any
+    `freshness_deadline_ns`. -/
 theorem observe_event_time_advance_enables_periodic
     (self : bimodal.WatcherCoverageCore)
-    (event_unix_ns now_mono_ns freshness_deadline_ns : Std.U64)
+    (event_unix_ns now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns : Std.U64)
     (hevent : event_unix_ns.val > self.last_event_unix_ns.val)
     (hnof : self.source_advances.val < 18446744073709551615)
     (hmono_adv : self.source_advances.val ≥ self.source_advances_at_last_hb.val)
-    (hconn : now_mono_ns.val ≥ self.connected_mono_ns.val) :
+    (hconn : now_mono_ns.val ≥ self.connected_mono_ns.val)
+    (hcurr : max_source_age_ns.val = 0 ∨
+      sourceClockSkewVal event_unix_ns observed_unix_ns ≤ max_source_age_ns.val) :
     (do
       let (advanced, self') ←
         bimodal.WatcherCoverageCore.observe_event_time self event_unix_ns now_mono_ns
       let kind ←
         bimodal.WatcherCoverageCore.classify_periodic_heartbeat self' now_mono_ns
-          freshness_deadline_ns
+          freshness_deadline_ns observed_unix_ns max_source_age_ns
       ok (advanced, self', kind)) ⦃ (advanced, self', kind) =>
         advanced = true ∧
         self'.source_advances.val = self.source_advances.val + 1 ∧
@@ -837,43 +1189,58 @@ theorem observe_event_time_advance_enables_periodic
   have hev_eq : self'.last_event_unix_ns = event_unix_ns := by
     apply UScalar.eq_of_val_eq
     omega
-  step as ⟨kind, hper, _⟩
+  step as ⟨kind, hper, _, _⟩
   have hidle0 : sourceIdleVal self' now_mono_ns = 0 := by
     simp only [sourceIdleVal, sourceAnchorVal, hhas_adv, hlast_mono, hconn', true_and, hconn,
       ↓reduceIte]
     omega
   have hk : kind = .Periodic := by
     apply hper.mpr
-    refine ⟨?_, ?_⟩
+    refine ⟨?_, ?_, ?_⟩
     · rw [hsa_val, hsnap']
       omega
     · rw [hidle0]
       omega
+    · rw [hev_eq]
+      exact ⟨by omega, hcurr⟩
   exact ⟨hadv, hsa_val, hev_eq, hhas_adv, hlast_mono, hk⟩
 
-/-- Exact characterization and panic-freedom of `WatcherCoverageCore::classify_stream_health`:
-    - returns `.Stalled` iff either the freshness deadline expired
-      (`freshness_deadline_ns > 0 ∧ sourceIdleVal self now_mono_ns ≥ freshness_deadline_ns`)
-      or a heartbeat has already been emitted with zero source advances observed
-      (`has_source_advance = false ∧ has_heartbeat = true ∧ source_advances = source_advances_at_last_hb`);
-    - returns `.Active` otherwise. -/
+/-- Exact 4-way characterization and panic-freedom of
+    `WatcherCoverageCore::classify_stream_health`:
+    - returns `.Stalled` iff `freshness_deadline_ns > 0` and
+      `sourceIdleVal self now_mono_ns ≥ freshness_deadline_ns`;
+    - returns `.Unproven` iff within the freshness deadline (or deadline disabled) and
+      `has_source_advance = false`;
+    - returns `.Backlog` iff within the freshness deadline (or deadline disabled),
+      `has_source_advance = true`, and `last_event_unix_ns` is not current within
+      `max_source_age_ns` of `observed_unix_ns`;
+    - returns `.Active` iff within the freshness deadline (or deadline disabled),
+      `has_source_advance = true`, and `last_event_unix_ns` is current within
+      `max_source_age_ns` of `observed_unix_ns`. -/
 @[step]
 theorem classify_stream_health_spec
-    (self : bimodal.WatcherCoverageCore) (now_mono_ns freshness_deadline_ns : Std.U64) :
-    bimodal.WatcherCoverageCore.classify_stream_health self now_mono_ns freshness_deadline_ns
+    (self : bimodal.WatcherCoverageCore)
+    (now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns : Std.U64) :
+    bimodal.WatcherCoverageCore.classify_stream_health
+      self now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns
       ⦃ health =>
         (health = .Stalled ↔
-          (freshness_deadline_ns.val > 0 ∧
-            sourceIdleVal self now_mono_ns ≥ freshness_deadline_ns.val) ∨
-          (self.has_source_advance = false ∧
-            self.has_heartbeat = true ∧
-            self.source_advances = self.source_advances_at_last_hb)) ∧
+          freshness_deadline_ns.val > 0 ∧
+          sourceIdleVal self now_mono_ns ≥ freshness_deadline_ns.val) ∧
+        (health = .Unproven ↔
+          (freshness_deadline_ns.val = 0 ∨
+            sourceIdleVal self now_mono_ns < freshness_deadline_ns.val) ∧
+          self.has_source_advance = false) ∧
+        (health = .Backlog ↔
+          (freshness_deadline_ns.val = 0 ∨
+            sourceIdleVal self now_mono_ns < freshness_deadline_ns.val) ∧
+          self.has_source_advance = true ∧
+          ¬ sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns max_source_age_ns) ∧
         (health = .Active ↔
           (freshness_deadline_ns.val = 0 ∨
             sourceIdleVal self now_mono_ns < freshness_deadline_ns.val) ∧
-          (self.has_source_advance = true ∨
-            self.has_heartbeat = false ∨
-            self.source_advances ≠ self.source_advances_at_last_hb)) ⦄ := by
+          self.has_source_advance = true ∧
+          sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns max_source_age_ns) ⦄ := by
   unfold bimodal.WatcherCoverageCore.classify_stream_health
   by_cases hd : freshness_deadline_ns > 0#u64
   · have hd' : freshness_deadline_ns.val > 0 := by scalar_tac
@@ -887,29 +1254,61 @@ theorem classify_stream_health_spec
       simp only [hst, ↓reduceIte]
       cases hsa : self.has_source_advance
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        cases hhb : self.has_heartbeat
-        · simp
-          omega
-        · simp only [↓reduceIte]
-          by_cases heq : self.source_advances = self.source_advances_at_last_hb
-          · simp [heq]
-          · simp [heq]
-            omega
-      · simp
+        simp
         omega
+      · simp only [↓reduceIte]
+        step as ⟨b, hb⟩
+        cases b
+        · have hnotcurr :
+              ¬ sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns
+                max_source_age_ns := by
+            intro hc; exact Bool.noConfusion (hb.mpr hc)
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          simp [hnotcurr]
+          omega
+        · have hcurr :
+              sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns
+                max_source_age_ns := hb.mp rfl
+          simp only [↓reduceIte]
+          simp [hcurr]
+          omega
   · have hd0 : freshness_deadline_ns.val = 0 := by scalar_tac
     simp only [hd, ↓reduceIte]
     cases hsa : self.has_source_advance
     · simp only [Bool.false_eq_true, ↓reduceIte]
-      cases hhb : self.has_heartbeat
-      · simp
-        omega
-      · simp only [↓reduceIte]
-        by_cases heq : self.source_advances = self.source_advances_at_last_hb
-        · simp [heq]
-        · simp [heq]
-          omega
-    · simp
-      omega
+      simp [hd0]
+    · simp only [↓reduceIte]
+      step as ⟨b, hb⟩
+      cases b
+      · have hnotcurr :
+            ¬ sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns
+              max_source_age_ns := by
+          intro hc; exact Bool.noConfusion (hb.mpr hc)
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        simp [hd0, hnotcurr]
+      · have hcurr :
+            sourceTimeCurrentProp self.last_event_unix_ns observed_unix_ns
+              max_source_age_ns := hb.mp rfl
+        simp only [↓reduceIte]
+        simp [hd0, hcurr]
+        exact hcurr
+
+/-- Headline safety theorem (unproven initial connection):
+    whenever no advancing source timestamp has been observed yet (`has_source_advance = false`)
+    and the freshness deadline has not expired (`freshness_deadline_ns = 0` or
+    `sourceIdleVal self now_mono_ns < freshness_deadline_ns`), `classify_stream_health` MUST
+    return `.Unproven` and NEVER `.Active`. -/
+theorem connect_without_source_is_unproven
+    (self : bimodal.WatcherCoverageCore)
+    (now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns : Std.U64)
+    (hno_src : self.has_source_advance = false)
+    (hfresh : freshness_deadline_ns.val = 0 ∨
+      sourceIdleVal self now_mono_ns < freshness_deadline_ns.val) :
+    bimodal.WatcherCoverageCore.classify_stream_health
+      self now_mono_ns freshness_deadline_ns observed_unix_ns max_source_age_ns
+      ⦃ health => health = .Unproven ∧ health ≠ .Active ⦄ := by
+  step as ⟨health, _, hunp, _, _⟩
+  have hh : health = .Unproven := hunp.mpr ⟨hfresh, hno_src⟩
+  exact ⟨hh, by rw [hh]; intro h; cases h⟩
 
 end SprinklerProofs.Bimodal

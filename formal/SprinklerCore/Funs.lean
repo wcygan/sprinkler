@@ -57,8 +57,20 @@ def bimodal.DEFAULT_STALE_TIMEOUT_SECS : Std.U64 := 15#u64
 @[global_simps, irreducible]
 def bimodal.DEFAULT_STALE_TIMEOUT_NS : Std.U64 := 15000000000#u64
 
+/-- [sprinkler_core::bimodal::DEFAULT_MAX_SOURCE_AGE_SECS]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 27:0-27:48
+    Visibility: public -/
+@[global_simps, irreducible]
+def bimodal.DEFAULT_MAX_SOURCE_AGE_SECS : Std.U64 := 30#u64
+
+/-- [sprinkler_core::bimodal::DEFAULT_MAX_SOURCE_AGE_NS]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 30:0-30:58
+    Visibility: public -/
+@[global_simps, irreducible]
+def bimodal.DEFAULT_MAX_SOURCE_AGE_NS : Std.U64 := 30000000000#u64
+
 /-- [sprinkler_core::bimodal::classify_hold_us]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 62:0-70:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 74:0-82:1
     Visibility: public -/
 def bimodal.classify_hold_us
   (peak_us : Std.U64) (type_b_threshold_us : Std.U64) (void_low_us : Std.U64) :
@@ -72,7 +84,7 @@ def bimodal.classify_hold_us
     else ok bimodal.HoldClass.TypeA
 
 /-- [sprinkler_core::bimodal::should_bookmark]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 80:0-97:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 92:0-109:1
     Visibility: public -/
 def bimodal.should_bookmark
   (event_unix_ns : Std.U64) (last_bookmark_unix_ns : Std.U64)
@@ -92,7 +104,7 @@ def bimodal.should_bookmark
         ok (i >= cooldown_ns)
 
 /-- [sprinkler_core::bimodal::verify_sawtooth_pair_us]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 106:0-117:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 118:0-129:1
     Visibility: public -/
 def bimodal.verify_sawtooth_pair_us
   (send_a_us : Std.U64) (delay_a_us : Std.U64) (send_b_us : Std.U64)
@@ -107,7 +119,7 @@ def bimodal.verify_sawtooth_pair_us
   ok (diff <= max_drain_window_us)
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::new]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 137:4-147:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 149:4-159:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.new
   : Result bimodal.SawtoothVerifierCore := do
@@ -123,7 +135,7 @@ def bimodal.SawtoothVerifierCore.new
     }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::observe]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 151:4-178:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 163:4-190:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.observe
   (self : bimodal.SawtoothVerifierCore) (send_us : Std.U64)
@@ -179,7 +191,7 @@ def bimodal.SawtoothVerifierCore.observe
       }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::observe_loss]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 182:4-184:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 194:4-196:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.observe_loss
   (self : bimodal.SawtoothVerifierCore) :
@@ -189,7 +201,7 @@ def bimodal.SawtoothVerifierCore.observe_loss
   ok { self with lost_count := i }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::drain_window_us]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 189:4-195:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 201:4-207:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.drain_window_us
   (self : bimodal.SawtoothVerifierCore) : Result Std.U64 := do
@@ -198,7 +210,7 @@ def bimodal.SawtoothVerifierCore.drain_window_us
   else ok (core.num.U64.saturating_sub self.max_release_us self.min_release_us)
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::is_zero_loss_sawtooth]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 200:4-204:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 212:4-216:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.is_zero_loss_sawtooth
   (self : bimodal.SawtoothVerifierCore) (min_samples : Std.U64)
@@ -215,7 +227,7 @@ def bimodal.SawtoothVerifierCore.is_zero_loss_sawtooth
   else ok false
 
 /-- [sprinkler_core::bimodal::should_emit_heartbeat]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 221:0-229:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 233:0-241:1
     Visibility: public -/
 def bimodal.should_emit_heartbeat
   (last_hb_ns : Std.U64) (now_ns : Std.U64) (interval_ns : Std.U64) :
@@ -230,14 +242,14 @@ def bimodal.should_emit_heartbeat
          ok (i >= interval_ns)
 
 /-- [sprinkler_core::bimodal::compute_observation_lag_ns]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 234:0-236:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 246:0-248:1
     Visibility: public -/
 def bimodal.compute_observation_lag_ns
   (event_unix_ns : Std.U64) (observed_unix_ns : Std.U64) : Result Std.U64 := do
   ok (core.num.U64.saturating_sub observed_unix_ns event_unix_ns)
 
 /-- [sprinkler_core::bimodal::compute_observation_lag_ms]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 242:0-244:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 254:0-256:1
     Visibility: public -/
 def bimodal.compute_observation_lag_ms
   (event_unix_ns : Std.U64) (observed_unix_ns : Std.U64) : Result Std.U64 := do
@@ -245,7 +257,7 @@ def bimodal.compute_observation_lag_ms
   i / 1000000#u64
 
 /-- [sprinkler_core::bimodal::stream_idle_ns]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 249:0-251:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 261:0-263:1
     Visibility: public -/
 def bimodal.stream_idle_ns
   (last_activity_mono_ns : Std.U64) (now_mono_ns : Std.U64) :
@@ -253,8 +265,34 @@ def bimodal.stream_idle_ns
   := do
   ok (core.num.U64.saturating_sub now_mono_ns last_activity_mono_ns)
 
+/-- [sprinkler_core::bimodal::source_clock_skew_ns]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 268:0-274:1
+    Visibility: public -/
+def bimodal.source_clock_skew_ns
+  (event_unix_ns : Std.U64) (observed_unix_ns : Std.U64) : Result Std.U64 := do
+  if observed_unix_ns >= event_unix_ns
+  then observed_unix_ns - event_unix_ns
+  else event_unix_ns - observed_unix_ns
+
+/-- [sprinkler_core::bimodal::is_source_time_current]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 283:0-295:1
+    Visibility: public -/
+def bimodal.is_source_time_current
+  (event_unix_ns : Std.U64) (observed_unix_ns : Std.U64)
+  (max_source_age_ns : Std.U64) :
+  Result Bool
+  := do
+  if event_unix_ns = 0#u64
+  then ok false
+  else
+    if max_source_age_ns = 0#u64
+    then ok true
+    else
+      let i ← bimodal.source_clock_skew_ns event_unix_ns observed_unix_ns
+      ok (i <= max_source_age_ns)
+
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::new]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 282:4-302:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 327:4-348:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.new : Result bimodal.WatcherCoverageCore := do
   ok
@@ -265,6 +303,7 @@ def bimodal.WatcherCoverageCore.new : Result bimodal.WatcherCoverageCore := do
       bookmarks_written := 0#u64,
       heartbeats_written := 0#u64,
       stale_heartbeats_written := 0#u64,
+      backlog_heartbeats_written := 0#u64,
       source_advances := 0#u64,
       last_event_unix_ns := 0#u64,
       connected_mono_ns := 0#u64,
@@ -279,7 +318,7 @@ def bimodal.WatcherCoverageCore.new : Result bimodal.WatcherCoverageCore := do
     }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_connect]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 306:4-310:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 352:4-356:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.on_connect
   (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64) :
@@ -289,7 +328,7 @@ def bimodal.WatcherCoverageCore.on_connect
   ok (i, { self with conn_gen := i, connected_mono_ns := now_mono_ns })
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_line]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 314:4-318:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 360:4-364:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.on_line
   (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64) :
@@ -304,7 +343,7 @@ def bimodal.WatcherCoverageCore.on_line
     }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::observe_event_time]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 324:4-334:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 370:4-380:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.observe_event_time
   (self : bimodal.WatcherCoverageCore) (event_unix_ns : Std.U64)
@@ -325,8 +364,57 @@ def bimodal.WatcherCoverageCore.observe_event_time
       })
   else ok (false, self)
 
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::observe_event_time_checked]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 392:4-415:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.observe_event_time_checked
+  (self : bimodal.WatcherCoverageCore) (event_unix_ns : Std.U64)
+  (now_mono_ns : Std.U64) (observed_unix_ns : Std.U64)
+  (max_source_age_ns : Std.U64) :
+  Result (Bool × bimodal.WatcherCoverageCore)
+  := do
+  let future_skew_recovery ←
+    if self.last_event_unix_ns > observed_unix_ns
+    then
+      do
+      let b ←
+        bimodal.is_source_time_current self.last_event_unix_ns observed_unix_ns
+          max_source_age_ns
+      if b
+      then ok false
+      else
+        bimodal.is_source_time_current event_unix_ns observed_unix_ns
+          max_source_age_ns
+    else ok false
+  if event_unix_ns > self.last_event_unix_ns
+  then
+    let i ← lift (core.num.U64.saturating_add self.source_advances 1#u64)
+    ok (true,
+      {
+        self
+          with
+          source_advances := i,
+          last_event_unix_ns := event_unix_ns,
+          last_source_advance_mono_ns := now_mono_ns,
+          has_source_advance := true
+      })
+  else
+    if future_skew_recovery
+    then
+      let i ← lift (core.num.U64.saturating_add self.source_advances 1#u64)
+      ok (true,
+        {
+          self
+            with
+            source_advances := i,
+            last_event_unix_ns := event_unix_ns,
+            last_source_advance_mono_ns := now_mono_ns,
+            has_source_advance := true
+        })
+    else ok (false, self)
+
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_hold]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 339:4-347:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 420:4-428:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.on_hold
   (self : bimodal.WatcherCoverageCore) (event_unix_ns : Std.U64)
@@ -350,7 +438,7 @@ def bimodal.WatcherCoverageCore.on_hold
   else ok { self with holds_seen := i }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_bookmark]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 351:4-353:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 432:4-434:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.on_bookmark
   (self : bimodal.WatcherCoverageCore) :
@@ -360,7 +448,7 @@ def bimodal.WatcherCoverageCore.on_bookmark
   ok { self with bookmarks_written := i }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::heartbeat_due]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 357:4-365:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 438:4-446:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.heartbeat_due
   (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64)
@@ -377,14 +465,14 @@ def bimodal.WatcherCoverageCore.heartbeat_due
     else ok true
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::lines_since_last_hb]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 369:4-371:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 450:4-452:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.lines_since_last_hb
   (self : bimodal.WatcherCoverageCore) : Result Std.U64 := do
   ok (core.num.U64.saturating_sub self.lines_read self.lines_at_last_hb)
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::source_advances_since_last_hb]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 375:4-378:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 456:4-459:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.source_advances_since_last_hb
   (self : bimodal.WatcherCoverageCore) : Result Std.U64 := do
@@ -392,7 +480,7 @@ def bimodal.WatcherCoverageCore.source_advances_since_last_hb
     self.source_advances_at_last_hb)
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::source_idle_ns]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 383:4-392:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 464:4-473:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.source_idle_ns
   (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64) :
@@ -408,7 +496,7 @@ def bimodal.WatcherCoverageCore.source_idle_ns
   bimodal.stream_idle_ns anchor now_mono_ns
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::line_idle_ns]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 397:4-404:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 478:4-485:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.line_idle_ns
   (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64) :
@@ -424,11 +512,12 @@ def bimodal.WatcherCoverageCore.line_idle_ns
   bimodal.stream_idle_ns anchor now_mono_ns
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::classify_stream_health]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 409:4-424:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 498:4-515:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.classify_stream_health
   (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64)
-  (freshness_deadline_ns : Std.U64) :
+  (freshness_deadline_ns : Std.U64) (observed_unix_ns : Std.U64)
+  (max_source_age_ns : Std.U64) :
   Result bimodal.StreamHealth
   := do
   if freshness_deadline_ns > 0#u64
@@ -438,31 +527,32 @@ def bimodal.WatcherCoverageCore.classify_stream_health
     then ok bimodal.StreamHealth.Stalled
     else
       if self.has_source_advance
-      then ok bimodal.StreamHealth.Active
-      else
-        if self.has_heartbeat
-        then
-          if self.source_advances = self.source_advances_at_last_hb
-          then ok bimodal.StreamHealth.Stalled
-          else ok bimodal.StreamHealth.Active
-        else ok bimodal.StreamHealth.Active
+      then
+        let b ←
+          bimodal.is_source_time_current self.last_event_unix_ns
+            observed_unix_ns max_source_age_ns
+        if b
+        then ok bimodal.StreamHealth.Active
+        else ok bimodal.StreamHealth.Backlog
+      else ok bimodal.StreamHealth.Unproven
   else
     if self.has_source_advance
-    then ok bimodal.StreamHealth.Active
-    else
-      if self.has_heartbeat
-      then
-        if self.source_advances = self.source_advances_at_last_hb
-        then ok bimodal.StreamHealth.Stalled
-        else ok bimodal.StreamHealth.Active
-      else ok bimodal.StreamHealth.Active
+    then
+      let b ←
+        bimodal.is_source_time_current self.last_event_unix_ns observed_unix_ns
+          max_source_age_ns
+      if b
+      then ok bimodal.StreamHealth.Active
+      else ok bimodal.StreamHealth.Backlog
+    else ok bimodal.StreamHealth.Unproven
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::classify_periodic_heartbeat]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 435:4-447:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 528:4-545:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.classify_periodic_heartbeat
   (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64)
-  (freshness_deadline_ns : Std.U64) :
+  (freshness_deadline_ns : Std.U64) (observed_unix_ns : Std.U64)
+  (max_source_age_ns : Std.U64) :
   Result bimodal.PeriodicHeartbeatKind
   := do
   if self.source_advances <= self.source_advances_at_last_hb
@@ -473,28 +563,45 @@ def bimodal.WatcherCoverageCore.classify_periodic_heartbeat
       let i ← bimodal.WatcherCoverageCore.source_idle_ns self now_mono_ns
       if i >= freshness_deadline_ns
       then ok bimodal.PeriodicHeartbeatKind.Stalled
-      else ok bimodal.PeriodicHeartbeatKind.Periodic
-    else ok bimodal.PeriodicHeartbeatKind.Periodic
+      else
+        let b ←
+          bimodal.is_source_time_current self.last_event_unix_ns
+            observed_unix_ns max_source_age_ns
+        if b
+        then ok bimodal.PeriodicHeartbeatKind.Periodic
+        else ok bimodal.PeriodicHeartbeatKind.Backlog
+    else
+      let b ←
+        bimodal.is_source_time_current self.last_event_unix_ns observed_unix_ns
+          max_source_age_ns
+      if b
+      then ok bimodal.PeriodicHeartbeatKind.Periodic
+      else ok bimodal.PeriodicHeartbeatKind.Backlog
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_heartbeat]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 451:4-460:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 549:4-561:5
     Visibility: public -/
 def bimodal.WatcherCoverageCore.on_heartbeat
   (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64)
-  (is_stalled : Bool) :
+  (is_stalled : Bool) (is_backlog : Bool) :
   Result bimodal.WatcherCoverageCore
   := do
   let i ← lift (core.num.U64.saturating_add self.heartbeats_written 1#u64)
-  if is_stalled
+  let i1 ←
+    if is_stalled
+    then ok (core.num.U64.saturating_add self.stale_heartbeats_written 1#u64)
+    else ok self.stale_heartbeats_written
+  if is_backlog
   then
-    let i1 ←
-      lift (core.num.U64.saturating_add self.stale_heartbeats_written 1#u64)
+    let i2 ←
+      lift (core.num.U64.saturating_add self.backlog_heartbeats_written 1#u64)
     ok
       {
         self
           with
           heartbeats_written := i,
           stale_heartbeats_written := i1,
+          backlog_heartbeats_written := i2,
           last_hb_mono_ns := now_mono_ns,
           has_heartbeat := true,
           lines_at_last_hb := self.lines_read,
@@ -506,6 +613,7 @@ def bimodal.WatcherCoverageCore.on_heartbeat
         self
           with
           heartbeats_written := i,
+          stale_heartbeats_written := i1,
           last_hb_mono_ns := now_mono_ns,
           has_heartbeat := true,
           lines_at_last_hb := self.lines_read,
@@ -1736,44 +1844,50 @@ def rx_classify.evaluate_rx_packet
   ok { kernel_gap, kernel_rx_gap_ns, queue_delay_ns, clock_step, attribution }
 
 /-- [sprinkler_core::sink::MISSING_WINDOW_CAP]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 8:0-8:43
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 9:0-9:43
     Visibility: public -/
 @[global_simps, irreducible]
 def sink.MISSING_WINDOW_CAP : Std.Usize := 1024#usize
 
+/-- [sprinkler_core::sink::CLOSING_LEDGER_CAP]
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 10:0-10:42
+    Visibility: public -/
+@[global_simps, irreducible]
+def sink.CLOSING_LEDGER_CAP : Std.Usize := 256#usize
+
 /-- [sprinkler_core::sink::RETIRED_SESSIONS_CAP]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 9:0-9:43
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 11:0-11:43
     Visibility: public -/
 @[global_simps, irreducible]
 def sink.RETIRED_SESSIONS_CAP : Std.Usize := 16#usize
 
 /-- [sprinkler_core::sink::SESSION_RESET_IDLE_NS]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 10:0-10:53
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 12:0-12:53
     Visibility: public -/
 @[global_simps, irreducible]
 def sink.SESSION_RESET_IDLE_NS : Std.U64 := 2000000000#u64
 
 /-- [sprinkler_core::sink::SESSION_RESET_MIN_HI]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 11:0-11:41
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 13:0-13:41
     Visibility: public -/
 @[global_simps, irreducible] def sink.SESSION_RESET_MIN_HI : Std.U64 := 64#u64
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::new]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 21:4-26:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 23:4-28:5
     Visibility: public -/
 def sink.MissingWindow.new : Result sink.MissingWindow := do
   let a := Array.repeat 1024#usize 0#u64
   ok { seqs := a, len := 0#usize }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::clear]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 28:4-30:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 30:4-32:5
     Visibility: public -/
 def sink.MissingWindow.clear
   (self : sink.MissingWindow) : Result sink.MissingWindow := do
   ok { self with len := 0#usize }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::insert]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 34:4-42:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 36:4-44:5
     Visibility: public -/
 def sink.MissingWindow.insert
   (self : sink.MissingWindow) (seq : Std.U64) :
@@ -1787,7 +1901,7 @@ def sink.MissingWindow.insert
   else ok (false, self)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::remove]: loop body 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 47:8-57:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 49:8-59:5
     Visibility: public -/
 @[rust_loop_body]
 def sink.MissingWindow.remove_loop.body
@@ -1809,7 +1923,7 @@ def sink.MissingWindow.remove_loop.body
   else ok (done (false, self.seqs, self.len))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::remove]: loop 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 47:8-57:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 49:8-59:5
     Visibility: public -/
 @[rust_loop]
 def sink.MissingWindow.remove_loop
@@ -1821,7 +1935,7 @@ def sink.MissingWindow.remove_loop
     i
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::remove]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 45:4-57:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 47:4-59:5
     Visibility: public -/
 def sink.MissingWindow.remove
   (self : sink.MissingWindow) (seq : Std.U64) :
@@ -1831,36 +1945,183 @@ def sink.MissingWindow.remove
   ok (b, { seqs := a, len := i })
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::MissingWindow}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 61:4-63:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 63:4-65:5
     Visibility: public -/
 def sink.MissingWindow.Insts.CoreDefaultDefault.default
   : Result sink.MissingWindow := do
   sink.MissingWindow.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::MissingWindow}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 60:0-64:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 62:0-66:1 -/
 @[reducible]
 def sink.MissingWindow.Insts.CoreDefaultDefault : core.default.Default
   sink.MissingWindow := {
   default := sink.MissingWindow.Insts.CoreDefaultDefault.default
 }
 
+/-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::new]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 78:4-84:5
+    Visibility: public -/
+def sink.ClosingMissingLedger.new : Result sink.ClosingMissingLedger := do
+  let a := Array.repeat 256#usize 0#u64
+  let a1 := Array.repeat 256#usize 0#u64
+  ok { sids := a, seqs := a1, len := 0#usize }
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::clear]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 86:4-88:5
+    Visibility: public -/
+def sink.ClosingMissingLedger.clear
+  (self : sink.ClosingMissingLedger) : Result sink.ClosingMissingLedger := do
+  ok { self with len := 0#usize }
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::insert]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 92:4-101:5
+    Visibility: public -/
+def sink.ClosingMissingLedger.insert
+  (self : sink.ClosingMissingLedger) (sid : Std.U64) (seq : Std.U64) :
+  Result (Bool × sink.ClosingMissingLedger)
+  := do
+  if self.len < sink.CLOSING_LEDGER_CAP
+  then
+    let a ← Array.update self.sids self.len sid
+    let a1 ← Array.update self.seqs self.len seq
+    let i ← self.len + 1#usize
+    ok (true, { sids := a, seqs := a1, len := i })
+  else ok (false, self)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::remove]: loop body 0:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 106:8-117:5
+    Visibility: public -/
+@[rust_loop_body]
+def sink.ClosingMissingLedger.remove_loop.body
+  (self : sink.ClosingMissingLedger) (sid : Std.U64) (seq : Std.U64)
+  (i : Std.Usize) :
+  Result (ControlFlow Std.Usize (Bool × (Array Std.U64 256#usize) × (Array
+    Std.U64 256#usize) × Std.Usize))
+  := do
+  if i < self.len
+  then
+    let i1 ← Array.index_usize self.sids i
+    if i1 = sid
+    then
+      let i2 ← Array.index_usize self.seqs i
+      if i2 = seq
+      then
+        let last ← self.len - 1#usize
+        let i3 ← Array.index_usize self.sids last
+        let a ← Array.update self.sids i i3
+        let i4 ← Array.index_usize self.seqs last
+        let a1 ← Array.update self.seqs i i4
+        ok (done (true, a, a1, last))
+      else let i3 ← i + 1#usize
+           ok (cont i3)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done (false, self.sids, self.seqs, self.len))
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::remove]: loop 0:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 106:8-117:5
+    Visibility: public -/
+@[rust_loop]
+def sink.ClosingMissingLedger.remove_loop
+  (self : sink.ClosingMissingLedger) (sid : Std.U64) (seq : Std.U64)
+  (i : Std.Usize) :
+  Result (Bool × (Array Std.U64 256#usize) × (Array Std.U64 256#usize) ×
+    Std.Usize)
+  := do
+  loop
+    (fun i1 => sink.ClosingMissingLedger.remove_loop.body self sid seq i1)
+    i
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::remove]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 104:4-117:5
+    Visibility: public -/
+def sink.ClosingMissingLedger.remove
+  (self : sink.ClosingMissingLedger) (sid : Std.U64) (seq : Std.U64) :
+  Result (Bool × sink.ClosingMissingLedger)
+  := do
+  let (b, a, a1, i) ←
+    sink.ClosingMissingLedger.remove_loop self sid seq 0#usize
+  ok (b, { sids := a, seqs := a1, len := i })
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::transfer_from_window]: loop body 0:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 122:8-125:9
+    Visibility: public -/
+@[rust_loop_body]
+def sink.ClosingMissingLedger.transfer_from_window_loop.body
+  (sid : Std.U64) (window : sink.MissingWindow)
+  (self : sink.ClosingMissingLedger) (i : Std.Usize) :
+  Result (ControlFlow (sink.ClosingMissingLedger × Std.Usize)
+    sink.ClosingMissingLedger)
+  := do
+  if i < window.len
+  then
+    if i < sink.MISSING_WINDOW_CAP
+    then
+      let i1 ← Array.index_usize window.seqs i
+      let (_, self1) ← sink.ClosingMissingLedger.insert self sid i1
+      let i2 ← i + 1#usize
+      ok (cont (self1, i2))
+    else ok (done self)
+  else ok (done self)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::transfer_from_window]: loop 0:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 122:8-125:9
+    Visibility: public -/
+@[rust_loop]
+def sink.ClosingMissingLedger.transfer_from_window_loop
+  (self : sink.ClosingMissingLedger) (sid : Std.U64)
+  (window : sink.MissingWindow) (i : Std.Usize) :
+  Result sink.ClosingMissingLedger
+  := do
+  loop
+    (fun (self1, i1) =>
+      sink.ClosingMissingLedger.transfer_from_window_loop.body sid window self1
+      i1)
+    (self, i)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::transfer_from_window]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 120:4-126:5
+    Visibility: public -/
+@[reducible]
+def sink.ClosingMissingLedger.transfer_from_window
+  (self : sink.ClosingMissingLedger) (sid : Std.U64)
+  (window : sink.MissingWindow) :
+  Result sink.ClosingMissingLedger
+  := do
+  sink.ClosingMissingLedger.transfer_from_window_loop self sid window 0#usize
+
+/-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::ClosingMissingLedger}::default]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 130:4-132:5
+    Visibility: public -/
+def sink.ClosingMissingLedger.Insts.CoreDefaultDefault.default
+  : Result sink.ClosingMissingLedger := do
+  sink.ClosingMissingLedger.new
+
+/-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::ClosingMissingLedger}]
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 129:0-133:1 -/
+@[reducible]
+def sink.ClosingMissingLedger.Insts.CoreDefaultDefault : core.default.Default
+  sink.ClosingMissingLedger := {
+  default := sink.ClosingMissingLedger.Insts.CoreDefaultDefault.default
+}
+
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::new]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 75:4-81:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 144:4-150:5
     Visibility: public -/
 def sink.RetiredSessions.new : Result sink.RetiredSessions := do
   let a := Array.repeat 16#usize 0#u64
   ok { ids := a, len := 0#usize, next_slot := 0#usize }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::clear]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 83:4-86:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 152:4-155:5
     Visibility: public -/
 def sink.RetiredSessions.clear
   (self : sink.RetiredSessions) : Result sink.RetiredSessions := do
   ok { self with len := 0#usize, next_slot := 0#usize }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::contains]: loop body 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 91:8-98:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 160:8-167:5
     Visibility: public -/
 @[rust_loop_body]
 def sink.RetiredSessions.contains_loop.body
@@ -1877,7 +2138,7 @@ def sink.RetiredSessions.contains_loop.body
   else ok (done false)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::contains]: loop 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 91:8-98:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 160:8-167:5
     Visibility: public -/
 @[rust_loop]
 def sink.RetiredSessions.contains_loop
@@ -1889,7 +2150,7 @@ def sink.RetiredSessions.contains_loop
     i
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::contains]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 89:4-98:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 158:4-167:5
     Visibility: public -/
 @[reducible]
 def sink.RetiredSessions.contains
@@ -1897,7 +2158,7 @@ def sink.RetiredSessions.contains
   sink.RetiredSessions.contains_loop self sid 0#usize
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::insert]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 102:4-117:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 171:4-186:5
     Visibility: public -/
 def sink.RetiredSessions.insert
   (self : sink.RetiredSessions) (sid : Std.U64) :
@@ -1924,14 +2185,14 @@ def sink.RetiredSessions.insert
         ok { self with ids := a, next_slot := 0#usize }
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::RetiredSessions}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 121:4-123:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 190:4-192:5
     Visibility: public -/
 def sink.RetiredSessions.Insts.CoreDefaultDefault.default
   : Result sink.RetiredSessions := do
   sink.RetiredSessions.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::RetiredSessions}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 120:0-124:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 189:0-193:1 -/
 @[reducible]
 def sink.RetiredSessions.Insts.CoreDefaultDefault : core.default.Default
   sink.RetiredSessions := {
@@ -1939,7 +2200,7 @@ def sink.RetiredSessions.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- [sprinkler_core::sink::should_reset_session]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 151:0-187:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 221:0-257:1
     Visibility: public -/
 def sink.should_reset_session
   (multi_session : Bool) (seq : Std.U64) (tx_ns : Std.U64)
@@ -1996,11 +2257,12 @@ def sink.should_reset_session
   else ok false
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::new]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 206:4-220:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 277:4-292:5
     Visibility: public -/
 def sink.SinkSeqState.new : Result sink.SinkSeqState := do
   let mw ← sink.MissingWindow.new
   let rs ← sink.RetiredSessions.new
+  let cml ← sink.ClosingMissingLedger.new
   ok
     {
       received := 0#u64,
@@ -2013,11 +2275,12 @@ def sink.SinkSeqState.new : Result sink.SinkSeqState := do
       last_tx_ns := none,
       active_session_id := none,
       missing_window := mw,
-      retired_sessions := rs
+      retired_sessions := rs,
+      closing_ledger := cml
     }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_invalid_magic]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 224:4-227:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 296:4-299:5
     Visibility: public -/
 def sink.SinkSeqState.on_invalid_magic
   (self : sink.SinkSeqState) : Result sink.SinkSeqState := do
@@ -2026,7 +2289,7 @@ def sink.SinkSeqState.on_invalid_magic
   ok { self with received := i, invalid_magic := i1 }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop0.body
@@ -2043,7 +2306,7 @@ def sink.SinkSeqState.on_stamped_loop0.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop0
@@ -2055,7 +2318,7 @@ def sink.SinkSeqState.on_stamped_loop0
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 1:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop1.body
@@ -2072,7 +2335,7 @@ def sink.SinkSeqState.on_stamped_loop1.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 1:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop1
@@ -2084,7 +2347,7 @@ def sink.SinkSeqState.on_stamped_loop1
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 2:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop2.body
@@ -2101,7 +2364,7 @@ def sink.SinkSeqState.on_stamped_loop2.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 2:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop2
@@ -2113,7 +2376,7 @@ def sink.SinkSeqState.on_stamped_loop2
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 3:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop3.body
@@ -2130,7 +2393,7 @@ def sink.SinkSeqState.on_stamped_loop3.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 3:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop3
@@ -2142,7 +2405,7 @@ def sink.SinkSeqState.on_stamped_loop3
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 4:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop4.body
@@ -2159,7 +2422,7 @@ def sink.SinkSeqState.on_stamped_loop4.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 4:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop4
@@ -2171,7 +2434,7 @@ def sink.SinkSeqState.on_stamped_loop4
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 5:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop5.body
@@ -2188,7 +2451,7 @@ def sink.SinkSeqState.on_stamped_loop5.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 5:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop5
@@ -2200,7 +2463,7 @@ def sink.SinkSeqState.on_stamped_loop5
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 6:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop6.body
@@ -2217,7 +2480,7 @@ def sink.SinkSeqState.on_stamped_loop6.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 6:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop6
@@ -2229,7 +2492,7 @@ def sink.SinkSeqState.on_stamped_loop6
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 7:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop7.body
@@ -2246,7 +2509,7 @@ def sink.SinkSeqState.on_stamped_loop7.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 7:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop7
@@ -2258,7 +2521,7 @@ def sink.SinkSeqState.on_stamped_loop7
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 8:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop8.body
@@ -2275,7 +2538,7 @@ def sink.SinkSeqState.on_stamped_loop8.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 8:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop8
@@ -2287,7 +2550,7 @@ def sink.SinkSeqState.on_stamped_loop8
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 9:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop9.body
@@ -2304,7 +2567,7 @@ def sink.SinkSeqState.on_stamped_loop9.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 9:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop9
@@ -2316,7 +2579,7 @@ def sink.SinkSeqState.on_stamped_loop9
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 10:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop10.body
@@ -2333,7 +2596,7 @@ def sink.SinkSeqState.on_stamped_loop10.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 10:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop10
@@ -2345,7 +2608,7 @@ def sink.SinkSeqState.on_stamped_loop10
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 11:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop11.body
@@ -2362,7 +2625,7 @@ def sink.SinkSeqState.on_stamped_loop11.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 11:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop11
@@ -2374,7 +2637,7 @@ def sink.SinkSeqState.on_stamped_loop11
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 231:4-346:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 303:4-425:5
     Visibility: public -/
 def sink.SinkSeqState.on_stamped
   (self : sink.SinkSeqState) (seq : Std.U64) (tx_ns : Std.U64)
@@ -2392,20 +2655,28 @@ def sink.SinkSeqState.on_stamped
           self.last_tx_ns raw_rx_gap_ns self.active_session_id wire_session_id
       if b
       then
-        let (rs, wire_session_id1) ←
+        let (rs, cml, wire_session_id1) ←
           match self.active_session_id with
-          | none => ok (self.retired_sessions, wire_session_id)
+          | none =>
+            ok (self.retired_sessions, self.closing_ledger, wire_session_id)
           | some old_sid =>
             do
             let retire ←
               match wire_session_id with
               | none => ok true
               | some in_sid => ok (in_sid != old_sid)
-            let rs1 ←
+            let (rs1, cml1) ←
               if retire
-              then sink.RetiredSessions.insert self.retired_sessions old_sid
-              else ok self.retired_sessions
-            ok (rs1, wire_session_id)
+              then
+                do
+                let rs2 ←
+                  sink.RetiredSessions.insert self.retired_sessions old_sid
+                let cml2 ←
+                  sink.ClosingMissingLedger.transfer_from_window
+                    self.closing_ledger old_sid self.missing_window
+                ok (rs2, cml2)
+              else ok (self.retired_sessions, self.closing_ledger)
+            ok (rs1, cml1, wire_session_id)
         let prev_hi ←
           lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
         let i1 ← lift (core.num.U64.saturating_add self.session_resets 1#u64)
@@ -2420,7 +2691,8 @@ def sink.SinkSeqState.on_stamped
               last_tx_ns := (some tx_ns),
               active_session_id := wire_session_id1,
               missing_window := mw,
-              retired_sessions := rs
+              retired_sessions := rs,
+              closing_ledger := cml
           })
       else
         match self.highest_seq with
@@ -2621,20 +2893,28 @@ def sink.SinkSeqState.on_stamped
             wire_session_id
         if b
         then
-          let (rs, wire_session_id1) ←
+          let (rs, cml, wire_session_id1) ←
             match self.active_session_id with
-            | none => ok (self.retired_sessions, wire_session_id)
+            | none =>
+              ok (self.retired_sessions, self.closing_ledger, wire_session_id)
             | some old_sid =>
               do
               let retire ←
                 match wire_session_id with
                 | none => ok true
                 | some in_sid => ok (in_sid != old_sid)
-              let rs1 ←
+              let (rs1, cml1) ←
                 if retire
-                then sink.RetiredSessions.insert self.retired_sessions old_sid
-                else ok self.retired_sessions
-              ok (rs1, wire_session_id)
+                then
+                  do
+                  let rs2 ←
+                    sink.RetiredSessions.insert self.retired_sessions old_sid
+                  let cml2 ←
+                    sink.ClosingMissingLedger.transfer_from_window
+                      self.closing_ledger old_sid self.missing_window
+                  ok (rs2, cml2)
+                else ok (self.retired_sessions, self.closing_ledger)
+              ok (rs1, cml1, wire_session_id)
           let prev_hi ←
             lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
           let i1 ←
@@ -2650,7 +2930,8 @@ def sink.SinkSeqState.on_stamped
                 last_tx_ns := (some tx_ns),
                 active_session_id := wire_session_id1,
                 missing_window := mw,
-                retired_sessions := rs
+                retired_sessions := rs,
+                closing_ledger := cml
             })
         else
           match self.highest_seq with
@@ -2856,21 +3137,29 @@ def sink.SinkSeqState.on_stamped
               wire_session_id
           if b
           then
-            let (rs, wire_session_id1) ←
+            let (rs, cml, wire_session_id1) ←
               match self.active_session_id with
-              | none => ok (self.retired_sessions, wire_session_id)
+              | none =>
+                ok (self.retired_sessions, self.closing_ledger,
+                  wire_session_id)
               | some old_sid =>
                 do
                 let retire ←
                   match wire_session_id with
                   | none => ok true
                   | some in_sid => ok (in_sid != old_sid)
-                let rs1 ←
+                let (rs1, cml1) ←
                   if retire
                   then
-                    sink.RetiredSessions.insert self.retired_sessions old_sid
-                  else ok self.retired_sessions
-                ok (rs1, wire_session_id)
+                    do
+                    let rs2 ←
+                      sink.RetiredSessions.insert self.retired_sessions old_sid
+                    let cml2 ←
+                      sink.ClosingMissingLedger.transfer_from_window
+                        self.closing_ledger old_sid self.missing_window
+                    ok (rs2, cml2)
+                  else ok (self.retired_sessions, self.closing_ledger)
+                ok (rs1, cml1, wire_session_id)
             let prev_hi ←
               lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
             let i1 ←
@@ -2886,7 +3175,8 @@ def sink.SinkSeqState.on_stamped
                   last_tx_ns := (some tx_ns),
                   active_session_id := wire_session_id1,
                   missing_window := mw,
-                  retired_sessions := rs
+                  retired_sessions := rs,
+                  closing_ledger := cml
               })
           else
             match self.highest_seq with
@@ -3097,8 +3387,32 @@ def sink.SinkSeqState.on_stamped
               let i1 ←
                 lift (core.num.U64.saturating_add self.stale_session_packets
                   1#u64)
-              ok ((sink.SeqOutcome.StaleSessionPacket in_sid active_sid, none),
-                { self with received := i, stale_session_packets := i1 })
+              let (recovered, cml) ←
+                sink.ClosingMissingLedger.remove self.closing_ledger in_sid seq
+              if recovered
+              then
+                let i2 ←
+                  lift (core.num.U64.saturating_sub self.missing 1#u64)
+                ok ((sink.SeqOutcome.StaleSessionPacket in_sid active_sid
+                  recovered, none),
+                  {
+                    self
+                      with
+                      received := i,
+                      missing := i2,
+                      stale_session_packets := i1,
+                      closing_ledger := cml
+                  })
+              else
+                ok ((sink.SeqOutcome.StaleSessionPacket in_sid active_sid
+                  recovered, none),
+                  {
+                    self
+                      with
+                      received := i,
+                      stale_session_packets := i1,
+                      closing_ledger := cml
+                  })
             else
               let b1 ←
                 sink.should_reset_session multi_session seq tx_ns
@@ -3106,22 +3420,30 @@ def sink.SinkSeqState.on_stamped
                   self.active_session_id wire_session_id
               if b1
               then
-                let (rs, wire_session_id1) ←
+                let (rs, cml, wire_session_id1) ←
                   match self.active_session_id with
-                  | none => ok (self.retired_sessions, wire_session_id)
+                  | none =>
+                    ok (self.retired_sessions, self.closing_ledger,
+                      wire_session_id)
                   | some old_sid =>
                     do
                     let retire ←
                       match wire_session_id with
                       | none => ok true
                       | some in_sid1 => ok (in_sid1 != old_sid)
-                    let rs1 ←
+                    let (rs1, cml1) ←
                       if retire
                       then
-                        sink.RetiredSessions.insert self.retired_sessions
-                          old_sid
-                      else ok self.retired_sessions
-                    ok (rs1, wire_session_id)
+                        do
+                        let rs2 ←
+                          sink.RetiredSessions.insert self.retired_sessions
+                            old_sid
+                        let cml2 ←
+                          sink.ClosingMissingLedger.transfer_from_window
+                            self.closing_ledger old_sid self.missing_window
+                        ok (rs2, cml2)
+                      else ok (self.retired_sessions, self.closing_ledger)
+                    ok (rs1, cml1, wire_session_id)
                 let prev_hi ←
                   lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
                 let i1 ←
@@ -3137,7 +3459,8 @@ def sink.SinkSeqState.on_stamped
                       last_tx_ns := (some tx_ns),
                       active_session_id := wire_session_id1,
                       missing_window := mw,
-                      retired_sessions := rs
+                      retired_sessions := rs,
+                      closing_ledger := cml
                   })
               else
                 match self.highest_seq with
@@ -3354,21 +3677,30 @@ def sink.SinkSeqState.on_stamped
                 self.active_session_id wire_session_id
             if b
             then
-              let (rs, wire_session_id1) ←
+              let (rs, cml, wire_session_id1) ←
                 match self.active_session_id with
-                | none => ok (self.retired_sessions, wire_session_id)
+                | none =>
+                  ok (self.retired_sessions, self.closing_ledger,
+                    wire_session_id)
                 | some old_sid =>
                   do
                   let retire ←
                     match wire_session_id with
                     | none => ok true
                     | some in_sid1 => ok (in_sid1 != old_sid)
-                  let rs1 ←
+                  let (rs1, cml1) ←
                     if retire
                     then
-                      sink.RetiredSessions.insert self.retired_sessions old_sid
-                    else ok self.retired_sessions
-                  ok (rs1, wire_session_id)
+                      do
+                      let rs2 ←
+                        sink.RetiredSessions.insert self.retired_sessions
+                          old_sid
+                      let cml2 ←
+                        sink.ClosingMissingLedger.transfer_from_window
+                          self.closing_ledger old_sid self.missing_window
+                      ok (rs2, cml2)
+                    else ok (self.retired_sessions, self.closing_ledger)
+                  ok (rs1, cml1, wire_session_id)
               let prev_hi ←
                 lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
               let i1 ←
@@ -3384,7 +3716,8 @@ def sink.SinkSeqState.on_stamped
                     last_tx_ns := (some tx_ns),
                     active_session_id := wire_session_id1,
                     missing_window := mw,
-                    retired_sessions := rs
+                    retired_sessions := rs,
+                    closing_ledger := cml
                 })
             else
               match self.highest_seq with
@@ -3594,20 +3927,28 @@ def sink.SinkSeqState.on_stamped
         self.last_tx_ns raw_rx_gap_ns self.active_session_id wire_session_id
     if b
     then
-      let (rs, wire_session_id1) ←
+      let (rs, cml, wire_session_id1) ←
         match self.active_session_id with
-        | none => ok (self.retired_sessions, wire_session_id)
+        | none =>
+          ok (self.retired_sessions, self.closing_ledger, wire_session_id)
         | some old_sid =>
           do
           let retire ←
             match wire_session_id with
             | none => ok true
             | some in_sid => ok (in_sid != old_sid)
-          let rs1 ←
+          let (rs1, cml1) ←
             if retire
-            then sink.RetiredSessions.insert self.retired_sessions old_sid
-            else ok self.retired_sessions
-          ok (rs1, wire_session_id)
+            then
+              do
+              let rs2 ←
+                sink.RetiredSessions.insert self.retired_sessions old_sid
+              let cml2 ←
+                sink.ClosingMissingLedger.transfer_from_window
+                  self.closing_ledger old_sid self.missing_window
+              ok (rs2, cml2)
+            else ok (self.retired_sessions, self.closing_ledger)
+          ok (rs1, cml1, wire_session_id)
       let prev_hi ←
         lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
       let i1 ← lift (core.num.U64.saturating_add self.session_resets 1#u64)
@@ -3622,7 +3963,8 @@ def sink.SinkSeqState.on_stamped
             last_tx_ns := (some tx_ns),
             active_session_id := wire_session_id1,
             missing_window := mw,
-            retired_sessions := rs
+            retired_sessions := rs,
+            closing_ledger := cml
         })
     else
       match self.highest_seq with
@@ -3813,14 +4155,14 @@ def sink.SinkSeqState.on_stamped
                 })
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::SinkSeqState}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 350:4-352:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 429:4-431:5
     Visibility: public -/
 def sink.SinkSeqState.Insts.CoreDefaultDefault.default
   : Result sink.SinkSeqState := do
   sink.SinkSeqState.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::SinkSeqState}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 349:0-353:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 428:0-432:1 -/
 @[reducible]
 def sink.SinkSeqState.Insts.CoreDefaultDefault : core.default.Default
   sink.SinkSeqState := {
@@ -3828,7 +4170,7 @@ def sink.SinkSeqState.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::BurstTrackerCore}::new]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 383:4-395:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 462:4-474:5
     Visibility: public -/
 def sink.BurstTrackerCore.new : Result sink.BurstTrackerCore := do
   ok
@@ -3845,7 +4187,7 @@ def sink.BurstTrackerCore.new : Result sink.BurstTrackerCore := do
     }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::BurstTrackerCore}::flush]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 398:4-415:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 477:4-494:5
     Visibility: public -/
 def sink.BurstTrackerCore.flush
   (self : sink.BurstTrackerCore) :
@@ -3873,7 +4215,7 @@ def sink.BurstTrackerCore.flush
   ok (out, self1)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::BurstTrackerCore}::observe]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 419:4-454:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 498:4-533:5
     Visibility: public -/
 def sink.BurstTrackerCore.observe
   (self : sink.BurstTrackerCore) (gap_ns : Std.U64) (threshold_ns : Std.U64)
@@ -3915,14 +4257,14 @@ def sink.BurstTrackerCore.observe
     else ok (none, self)
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::BurstTrackerCore}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 458:4-460:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 537:4-539:5
     Visibility: public -/
 def sink.BurstTrackerCore.Insts.CoreDefaultDefault.default
   : Result sink.BurstTrackerCore := do
   sink.BurstTrackerCore.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::BurstTrackerCore}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 457:0-461:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 536:0-540:1 -/
 @[reducible]
 def sink.BurstTrackerCore.Insts.CoreDefaultDefault : core.default.Default
   sink.BurstTrackerCore := {

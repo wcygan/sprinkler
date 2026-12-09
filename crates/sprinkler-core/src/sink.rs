@@ -1,11 +1,13 @@
 //! Pure, zero-allocation Sans-I/O sink state machine:
 //! - Sequence tracking (`received`, `missing`, `out_of_order`, `invalid_magic`, `highest_seq`)
 //! - Fixed-capacity `MissingWindow` (`[u64; 1024]`, O(1) bounded memory, no `HashSet`)
+//! - Fixed-capacity `ClosingMissingLedger` (`[u64; 256]`) for cross-boundary missing-seq recovery
 //! - Fixed-capacity `RetiredSessions` ring buffer (`[u64; 16]`) for v2 straggler immunity
 //! - Multi-session reset detection (v2 explicit `wire_session_id` + legacy v1 heuristic)
 //! - Compressed-release `BurstTrackerCore`
 
 pub const MISSING_WINDOW_CAP: usize = 1024;
+pub const CLOSING_LEDGER_CAP: usize = 256;
 pub const RETIRED_SESSIONS_CAP: usize = 16;
 pub const SESSION_RESET_IDLE_NS: u64 = 2_000_000_000;
 pub const SESSION_RESET_MIN_HI: u64 = 64;
@@ -58,6 +60,73 @@ impl MissingWindow {
 }
 
 impl Default for MissingWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Fixed-capacity ledger of unrecovered `(session_id, seq)` gaps carried over from
+/// recently closed v2 sessions (zero heap allocations).
+#[cfg_attr(not(aeneas), derive(Debug, Clone))]
+pub struct ClosingMissingLedger {
+    pub sids: [u64; CLOSING_LEDGER_CAP],
+    pub seqs: [u64; CLOSING_LEDGER_CAP],
+    pub len: usize,
+}
+
+impl ClosingMissingLedger {
+    pub fn new() -> Self {
+        Self {
+            sids: [0u64; CLOSING_LEDGER_CAP],
+            seqs: [0u64; CLOSING_LEDGER_CAP],
+            len: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Inserts a closing-session `(sid, seq)` entry if capacity permits.
+    #[inline]
+    pub fn insert(&mut self, sid: u64, seq: u64) -> bool {
+        if self.len < CLOSING_LEDGER_CAP {
+            self.sids[self.len] = sid;
+            self.seqs[self.len] = seq;
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes `(sid, seq)` if present (swap-remove) and returns `true` if recovered.
+    pub fn remove(&mut self, sid: u64, seq: u64) -> bool {
+        let mut i: usize = 0;
+        while i < self.len {
+            if self.sids[i] == sid && self.seqs[i] == seq {
+                let last = self.len - 1;
+                self.sids[i] = self.sids[last];
+                self.seqs[i] = self.seqs[last];
+                self.len = last;
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Transfers pending missing sequences from `window` into this ledger under `sid`.
+    pub fn transfer_from_window(&mut self, sid: u64, window: &MissingWindow) {
+        let mut i: usize = 0;
+        while i < window.len && i < MISSING_WINDOW_CAP {
+            let _ = self.insert(sid, window.seqs[i]);
+            i += 1;
+        }
+    }
+}
+
+impl Default for ClosingMissingLedger {
     fn default() -> Self {
         Self::new()
     }
@@ -141,6 +210,7 @@ pub enum SeqOutcome {
     StaleSessionPacket {
         packet_session_id: u64,
         active_session_id: u64,
+        recovered_missing: bool,
     },
 }
 
@@ -200,6 +270,7 @@ pub struct SinkSeqState {
     pub active_session_id: Option<u64>,
     pub missing_window: MissingWindow,
     pub retired_sessions: RetiredSessions,
+    pub closing_ledger: ClosingMissingLedger,
 }
 
 impl SinkSeqState {
@@ -216,6 +287,7 @@ impl SinkSeqState {
             active_session_id: None,
             missing_window: MissingWindow::new(),
             retired_sessions: RetiredSessions::new(),
+            closing_ledger: ClosingMissingLedger::new(),
         }
     }
 
@@ -244,10 +316,15 @@ impl SinkSeqState {
             {
                 if in_sid != active_sid && self.retired_sessions.contains(in_sid) {
                     self.stale_session_packets = self.stale_session_packets.saturating_add(1);
+                    let recovered = self.closing_ledger.remove(in_sid, seq);
+                    if recovered {
+                        self.missing = self.missing.saturating_sub(1);
+                    }
                     return (
                         SeqOutcome::StaleSessionPacket {
                             packet_session_id: in_sid,
                             active_session_id: active_sid,
+                            recovered_missing: recovered,
                         },
                         None,
                     );
@@ -272,6 +349,8 @@ impl SinkSeqState {
                 };
                 if retire {
                     self.retired_sessions.insert(old_sid);
+                    self.closing_ledger
+                        .transfer_from_window(old_sid, &self.missing_window);
                 }
             }
             let prev_hi = self.highest_seq.unwrap_or(0);
@@ -598,6 +677,7 @@ mod tests {
             SeqOutcome::StaleSessionPacket {
                 packet_session_id: 101,
                 active_session_id: 202,
+                recovered_missing: false,
             }
         );
         assert_eq!(straggler_gap, None);
@@ -821,5 +901,251 @@ mod tests {
         for sid in 9u64..=24 {
             assert!(st.retired_sessions.contains(sid));
         }
+    }
+
+    #[test]
+    fn closing_session_reconciles_delayed_boundary_packet_and_ignores_duplicate() {
+        let mut st = SinkSeqState::new();
+
+        // A0
+        assert_eq!(
+            st.on_stamped(0, 0, true, None, Some(101)),
+            (SeqOutcome::FirstPacket, None)
+        );
+        // A2 -> seq 1 missing in session 101
+        assert_eq!(
+            st.on_stamped(2, 8_000_000, true, Some(4_000_000), Some(101)),
+            (
+                SeqOutcome::GapSkipped {
+                    from_seq: 1,
+                    to_seq: 1,
+                    gap: 1,
+                },
+                Some(8_000_000),
+            )
+        );
+        assert_eq!(st.missing, 1);
+        assert_eq!(st.missing_window.len, 1);
+
+        // B0 -> switches to session 202, retires 101, transfers (101, 1) to closing_ledger
+        assert_eq!(
+            st.on_stamped(0, 0, true, Some(4_000_000), Some(202)),
+            (
+                SeqOutcome::SessionReset {
+                    prev_highest_seq: 2,
+                },
+                None,
+            )
+        );
+        assert_eq!(st.missing, 1);
+        assert_eq!(st.missing_window.len, 0);
+        assert_eq!(st.closing_ledger.len, 1);
+        assert!(st.retired_sessions.contains(101));
+
+        // A1 arrives late after switch -> reconciles missing back to 0 without disturbing 202
+        assert_eq!(
+            st.on_stamped(1, 4_000_000, true, Some(4_000_000), Some(101)),
+            (
+                SeqOutcome::StaleSessionPacket {
+                    packet_session_id: 101,
+                    active_session_id: 202,
+                    recovered_missing: true,
+                },
+                None,
+            )
+        );
+        assert_eq!(st.missing, 0);
+        assert_eq!(st.closing_ledger.len, 0);
+        assert_eq!(st.active_session_id, Some(202));
+        assert_eq!(st.highest_seq, Some(0));
+        assert_eq!(st.last_tx_ns, Some(0));
+
+        // B1 continues session 202 cleanly
+        assert_eq!(
+            st.on_stamped(1, 4_000_000, true, Some(4_000_000), Some(202)),
+            (SeqOutcome::InOrder, Some(4_000_000))
+        );
+
+        assert_eq!(st.received, 5);
+        assert_eq!(st.missing, 0);
+        assert_eq!(st.session_resets, 1);
+        assert_eq!(st.stale_session_packets, 1);
+        assert_eq!(st.out_of_order, 0);
+        assert_eq!(st.active_session_id, Some(202));
+        assert_eq!(st.highest_seq, Some(1));
+
+        // Duplicate second A1 must return recovered_missing: false and not underflow missing
+        assert_eq!(
+            st.on_stamped(1, 4_000_000, true, Some(1_000_000), Some(101)),
+            (
+                SeqOutcome::StaleSessionPacket {
+                    packet_session_id: 101,
+                    active_session_id: 202,
+                    recovered_missing: false,
+                },
+                None,
+            )
+        );
+        assert_eq!(st.received, 6);
+        assert_eq!(st.missing, 0);
+        assert_eq!(st.stale_session_packets, 2);
+        assert_eq!(st.out_of_order, 0);
+        assert_eq!(st.active_session_id, Some(202));
+        assert_eq!(st.highest_seq, Some(1));
+    }
+
+    #[test]
+    fn closing_session_reconciles_across_multiple_session_switches() {
+        let mut st = SinkSeqState::new();
+
+        // A0, A2 -> (101, 1) missing
+        assert_eq!(
+            st.on_stamped(0, 0, true, None, Some(101)).0,
+            SeqOutcome::FirstPacket
+        );
+        assert_eq!(
+            st.on_stamped(2, 8_000_000, true, Some(4_000_000), Some(101))
+                .0,
+            SeqOutcome::GapSkipped {
+                from_seq: 1,
+                to_seq: 1,
+                gap: 1,
+            }
+        );
+        // B0 -> switch 101 -> 202
+        assert_eq!(
+            st.on_stamped(0, 0, true, Some(4_000_000), Some(202)).0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 2,
+            }
+        );
+        // C0 -> switch 202 -> 303
+        assert_eq!(
+            st.on_stamped(0, 0, true, Some(4_000_000), Some(303)).0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 0,
+            }
+        );
+        assert_eq!(st.missing, 1);
+        assert_eq!(st.closing_ledger.len, 1);
+
+        // A1 arrives after two session switches -> still reconciles missing back to 0
+        assert_eq!(
+            st.on_stamped(1, 4_000_000, true, Some(4_000_000), Some(101)),
+            (
+                SeqOutcome::StaleSessionPacket {
+                    packet_session_id: 101,
+                    active_session_id: 303,
+                    recovered_missing: true,
+                },
+                None,
+            )
+        );
+        assert_eq!(st.received, 5);
+        assert_eq!(st.missing, 0);
+        assert_eq!(st.session_resets, 2);
+        assert_eq!(st.stale_session_packets, 1);
+        assert_eq!(st.out_of_order, 0);
+        assert_eq!(st.active_session_id, Some(303));
+        assert_eq!(st.highest_seq, Some(0));
+        assert_eq!(st.closing_ledger.len, 0);
+    }
+
+    #[test]
+    fn closing_session_wrong_session_id_cannot_clear_another_sessions_missing_seq() {
+        let mut st = SinkSeqState::new();
+
+        // A0, A2 -> (101, 1) missing
+        assert_eq!(
+            st.on_stamped(0, 0, true, None, Some(101)).0,
+            SeqOutcome::FirstPacket
+        );
+        assert_eq!(
+            st.on_stamped(2, 8_000_000, true, Some(4_000_000), Some(101))
+                .0,
+            SeqOutcome::GapSkipped {
+                from_seq: 1,
+                to_seq: 1,
+                gap: 1,
+            }
+        );
+        // B0 -> switch 101 -> 202
+        assert_eq!(
+            st.on_stamped(0, 0, true, Some(4_000_000), Some(202)).0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 2,
+            }
+        );
+        // C0 -> switch 202 -> 303
+        assert_eq!(
+            st.on_stamped(0, 0, true, Some(4_000_000), Some(303)).0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 0,
+            }
+        );
+
+        // B1 (session 202, seq 1) must NOT clear session 101's missing seq 1
+        assert_eq!(
+            st.on_stamped(1, 4_000_000, true, Some(4_000_000), Some(202)),
+            (
+                SeqOutcome::StaleSessionPacket {
+                    packet_session_id: 202,
+                    active_session_id: 303,
+                    recovered_missing: false,
+                },
+                None,
+            )
+        );
+        assert_eq!(st.missing, 1);
+        assert_eq!(st.closing_ledger.len, 1);
+        assert_eq!(st.stale_session_packets, 1);
+        assert_eq!(st.active_session_id, Some(303));
+
+        // A1 (session 101, seq 1) then arrives and clears (101, 1)
+        assert_eq!(
+            st.on_stamped(1, 4_000_000, true, Some(4_000_000), Some(101)),
+            (
+                SeqOutcome::StaleSessionPacket {
+                    packet_session_id: 101,
+                    active_session_id: 303,
+                    recovered_missing: true,
+                },
+                None,
+            )
+        );
+        assert_eq!(st.missing, 0);
+        assert_eq!(st.closing_ledger.len, 0);
+        assert_eq!(st.stale_session_packets, 2);
+    }
+
+    #[test]
+    fn closing_missing_ledger_capacity_transfer_and_clear() {
+        let mut ledger = ClosingMissingLedger::default();
+        assert_eq!(ledger.len, 0);
+        assert!(!ledger.remove(101, 0));
+
+        // Transfer more entries than CLOSING_LEDGER_CAP from a MissingWindow.
+        let mut window = MissingWindow::new();
+        for seq in 0u64..((CLOSING_LEDGER_CAP as u64) + 32) {
+            assert!(window.insert(seq));
+        }
+        ledger.transfer_from_window(101, &window);
+        assert_eq!(ledger.len, CLOSING_LEDGER_CAP);
+        assert!(!ledger.insert(101, 9999));
+
+        // Remove middle entry and verify swap-remove preserves remaining entries.
+        assert!(ledger.remove(101, 10));
+        assert_eq!(ledger.len, CLOSING_LEDGER_CAP - 1);
+        assert!(!ledger.remove(101, 10));
+        assert!(ledger.remove(101, (CLOSING_LEDGER_CAP - 1) as u64));
+        assert_eq!(ledger.len, CLOSING_LEDGER_CAP - 2);
+
+        // Freed slot accepts a new entry under a different session ID.
+        assert!(ledger.insert(202, 7));
+        assert!(ledger.remove(202, 7));
+
+        ledger.clear();
+        assert_eq!(ledger.len, 0);
+        assert!(!ledger.remove(101, 0));
     }
 }

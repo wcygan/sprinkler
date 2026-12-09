@@ -654,6 +654,229 @@ fn v2_multi_session_delayed_previous_session_straggler_does_not_corrupt_active_s
         .expect("expected stale_session_packet event");
     assert_eq!(stale_ev["wire_session_id"].as_u64(), Some(101));
     assert_eq!(stale_ev["seq"].as_u64(), Some(9));
+    assert_eq!(stale_ev["recovered_missing"].as_bool(), Some(false));
+}
+
+#[test]
+fn v2_multi_session_delayed_boundary_packet_reconciles_closing_loss() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("v2-closing-recovery.jsonl");
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let log_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_millis(4)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 0.0,
+                event_log_path: Some(log_clone),
+                multi_session: true,
+            },
+            sink_stop_bg,
+        )
+    });
+
+    let (tx, _) = create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS1, None).expect("tx");
+    let mut pkt = [0u8; 41];
+    let interval_us: u32 = 4_000;
+    let dscp = Dscp::CS1.codepoint();
+
+    // Arrival order: A0, A2, B0, A1, B1 (~4 ms apart)
+    let packets: [(u64, u64, u64); 5] = [
+        (101, 0, 0),
+        (101, 2, 8_000_000),
+        (202, 0, 0),
+        (101, 1, 4_000_000),
+        (202, 1, 4_000_000),
+    ];
+    for (idx, (sid, seq, tx_ns)) in packets.iter().enumerate() {
+        if idx > 0 {
+            thread::sleep(Duration::from_millis(4));
+        }
+        assert!(encode_stamped_v2(
+            &mut pkt,
+            *seq,
+            *tx_ns,
+            *sid,
+            interval_us,
+            dscp
+        ));
+        tx.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    thread::sleep(Duration::from_millis(50));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink");
+
+    assert!(summary.passed, "sink failed: {:?}", summary.failures);
+    assert_eq!(summary.received, 5);
+    assert_eq!(summary.missing, 0);
+    assert_eq!(summary.loss_pct, 0.0);
+    assert_eq!(summary.session_resets, 1);
+    assert_eq!(summary.stale_session_packets, 1);
+    assert_eq!(summary.out_of_order, 0);
+    assert_eq!(summary.wire_session_id, Some(202));
+
+    let raw = fs::read_to_string(&event_log_path).expect("read event log");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    let stale_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("stale_session_packet"))
+        .expect("expected stale_session_packet event");
+    assert_eq!(stale_ev["wire_session_id"].as_u64(), Some(101));
+    assert_eq!(stale_ev["seq"].as_u64(), Some(1));
+    assert_eq!(stale_ev["recovered_missing"].as_bool(), Some(true));
+
+    // Verify tools/correlate.py reconciles closing-session recovery so missing_seq is not WireLossH4.
+    let tx_log_path = dir.path().join("v2-closing-recovery-tx.jsonl");
+    let base_ns: u64 = 1_765_300_000_000_000_000;
+    let tx_lines = [
+        format!(
+            r#"{{"seq":0,"session_id":101,"scheduled_unix_ns":{},"actual_unix_ns":{},"send_late_us":10}}"#,
+            base_ns,
+            base_ns + 10_000
+        ),
+        format!(
+            r#"{{"seq":1,"session_id":101,"scheduled_unix_ns":{},"actual_unix_ns":{},"send_late_us":10}}"#,
+            base_ns + 4_000_000,
+            base_ns + 4_010_000
+        ),
+        format!(
+            r#"{{"seq":2,"session_id":101,"scheduled_unix_ns":{},"actual_unix_ns":{},"send_late_us":10}}"#,
+            base_ns + 8_000_000,
+            base_ns + 8_010_000
+        ),
+        format!(
+            r#"{{"seq":0,"session_id":202,"scheduled_unix_ns":{},"actual_unix_ns":{},"send_late_us":10}}"#,
+            base_ns + 12_000_000,
+            base_ns + 12_010_000
+        ),
+        format!(
+            r#"{{"seq":1,"session_id":202,"scheduled_unix_ns":{},"actual_unix_ns":{},"send_late_us":10}}"#,
+            base_ns + 16_000_000,
+            base_ns + 16_010_000
+        ),
+        r#"{"summary":{"interval_us":4000.0,"packets_sent":5}}"#.to_string(),
+    ];
+    fs::write(&tx_log_path, tx_lines.join("\n") + "\n").expect("write tx log");
+
+    let correlate_py = format!("{}/../../tools/correlate.py", env!("CARGO_MANIFEST_DIR"));
+    let corr_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--tx-log",
+            tx_log_path.to_str().unwrap(),
+            "--rx-log",
+            event_log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py");
+    assert!(
+        corr_out.status.success(),
+        "correlate.py failed: {}",
+        String::from_utf8_lossy(&corr_out.stderr)
+    );
+    let corr: serde_json::Value =
+        serde_json::from_slice(&corr_out.stdout).expect("parse correlate json");
+    assert_eq!(corr["stale_session_packets"].as_u64(), Some(1));
+    assert_eq!(corr["attribution_counts"]["WireLossH4"].as_u64(), Some(0));
+
+    // Also verify duplicate A1 after reconciliation leaves missing == 0 and logs recovered_missing == false.
+    let dup_log_path = dir.path().join("v2-closing-recovery-dup.jsonl");
+    let (dup_sock, dup_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind dup sink");
+    let dup_stop = Arc::new(AtomicBool::new(false));
+    let dup_stop_bg = Arc::clone(&dup_stop);
+    let dup_log_clone = dup_log_path.clone();
+    let dup_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            dup_sock,
+            SinkOptions {
+                bind: dup_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_millis(4)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 0.0,
+                event_log_path: Some(dup_log_clone),
+                multi_session: true,
+            },
+            dup_stop_bg,
+        )
+    });
+
+    let dup_packets: [(u64, u64, u64); 6] = [
+        (101, 0, 0),
+        (101, 2, 8_000_000),
+        (202, 0, 0),
+        (101, 1, 4_000_000),
+        (202, 1, 4_000_000),
+        (101, 1, 4_000_000),
+    ];
+    for (idx, (sid, seq, tx_ns)) in dup_packets.iter().enumerate() {
+        if idx > 0 {
+            thread::sleep(Duration::from_millis(4));
+        }
+        assert!(encode_stamped_v2(
+            &mut pkt,
+            *seq,
+            *tx_ns,
+            *sid,
+            interval_us,
+            dscp
+        ));
+        tx.send_to(&pkt, dup_addr).unwrap();
+    }
+
+    thread::sleep(Duration::from_millis(50));
+    dup_stop.store(true, Ordering::Relaxed);
+    let dup_summary = dup_handle.join().expect("dup join").expect("dup sink");
+
+    assert!(
+        dup_summary.passed,
+        "dup sink failed: {:?}",
+        dup_summary.failures
+    );
+    assert_eq!(dup_summary.received, 6);
+    assert_eq!(dup_summary.missing, 0);
+    assert_eq!(dup_summary.loss_pct, 0.0);
+    assert_eq!(dup_summary.session_resets, 1);
+    assert_eq!(dup_summary.stale_session_packets, 2);
+    assert_eq!(dup_summary.out_of_order, 0);
+    assert_eq!(dup_summary.wire_session_id, Some(202));
+
+    let dup_raw = fs::read_to_string(&dup_log_path).expect("read dup event log");
+    let dup_lines: Vec<serde_json::Value> = dup_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid dup jsonl"))
+        .collect();
+    let stale_evs: Vec<&serde_json::Value> = dup_lines
+        .iter()
+        .filter(|v| v["event"].as_str() == Some("stale_session_packet"))
+        .collect();
+    assert_eq!(stale_evs.len(), 2);
+    assert_eq!(stale_evs[0]["wire_session_id"].as_u64(), Some(101));
+    assert_eq!(stale_evs[0]["seq"].as_u64(), Some(1));
+    assert_eq!(stale_evs[0]["recovered_missing"].as_bool(), Some(true));
+    assert_eq!(stale_evs[1]["wire_session_id"].as_u64(), Some(101));
+    assert_eq!(stale_evs[1]["seq"].as_u64(), Some(1));
+    assert_eq!(stale_evs[1]["recovered_missing"].as_bool(), Some(false));
 }
 
 #[test]

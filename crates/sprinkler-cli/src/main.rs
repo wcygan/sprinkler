@@ -26,8 +26,8 @@ use sprinkler::ui::{
 };
 use sprinkler::watch_ladder::{
     DEFAULT_COOLDOWN_SECS, DEFAULT_HEARTBEAT_INTERVAL_STR, DEFAULT_LADDER_URL,
-    DEFAULT_STALE_TIMEOUT_STR, DEFAULT_THRESHOLD_MS, WatchLadderOptions,
-    format_watch_summary_pretty, run_watch_ladder,
+    DEFAULT_MAX_SOURCE_AGE_STR, DEFAULT_STALE_TIMEOUT_STR, DEFAULT_THRESHOLD_MS,
+    WatchLadderOptions, format_watch_summary_pretty, run_watch_ladder,
 };
 
 #[derive(Debug, Parser)]
@@ -353,6 +353,9 @@ struct WatchLadderArgs {
     /// Maximum time since the last advancing Ladder source timestamp before flagging heartbeats stalled (e.g. 15s, 0s to disable)
     #[arg(long, default_value = DEFAULT_STALE_TIMEOUT_STR)]
     freshness_deadline: String,
+    /// Maximum wall-clock skew between Ladder source timestamps and local clock before flagging heartbeats as backlog (e.g. 30s, 0s to disable)
+    #[arg(long, default_value = DEFAULT_MAX_SOURCE_AGE_STR)]
+    max_source_age: String,
     /// Also bookmark download ('d') holds in addition to upload ('u') holds
     #[arg(long)]
     include_download: bool,
@@ -961,6 +964,13 @@ fn handle_watch_ladder(args: WatchLadderArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let max_source_age = match parse_duration(&args.max_source_age) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: invalid --max-source-age: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let opts = WatchLadderOptions {
         url: args.url,
         out_path: args.out,
@@ -969,6 +979,7 @@ fn handle_watch_ladder(args: WatchLadderArgs) -> ExitCode {
         include_download: args.include_download,
         heartbeat_interval,
         freshness_deadline,
+        max_source_age,
         ..Default::default()
     };
     let shutdown = install_signal_flag();

@@ -23,11 +23,21 @@ pub const DEFAULT_STALE_TIMEOUT_SECS: u64 = 15;
 /// Default stale-stream freshness deadline in nanoseconds (15 seconds).
 pub const DEFAULT_STALE_TIMEOUT_NS: u64 = 15_000_000_000;
 
+/// Default maximum allowed wall-clock skew between source timestamps and local clock (30 seconds).
+pub const DEFAULT_MAX_SOURCE_AGE_SECS: u64 = 30;
+
+/// Default maximum allowed wall-clock skew between source timestamps and local clock in nanoseconds (30 seconds).
+pub const DEFAULT_MAX_SOURCE_AGE_NS: u64 = 30_000_000_000;
+
 /// Liveness status of the passive Ladder live stream.
 #[cfg_attr(not(aeneas), derive(Debug, Clone, Copy, PartialEq, Eq))]
 pub enum StreamHealth {
-    /// Stream has advancing timestamped source markers within the freshness deadline.
+    /// Connected to the stream, but no advancing source marker has arrived yet (within freshness deadline).
+    Unproven,
+    /// Stream has advancing timestamped source markers within both freshness deadline and wall-clock age bound.
     Active,
+    /// Stream has advancing timestamped source markers within freshness deadline, but source time lags or leads wall clock beyond `max_source_age_ns`.
+    Backlog,
     /// Stream stopped delivering advancing source markers or exceeded its freshness deadline.
     Stalled,
 }
@@ -35,8 +45,10 @@ pub enum StreamHealth {
 /// Classification of a due periodic heartbeat tick.
 #[cfg_attr(not(aeneas), derive(Debug, Clone, Copy, PartialEq, Eq))]
 pub enum PeriodicHeartbeatKind {
-    /// Source markers advanced since the last heartbeat and remain within the freshness deadline.
+    /// Source markers advanced since the last heartbeat and remain within both freshness deadline and wall-clock age bound.
     Periodic,
+    /// Source markers advanced within freshness deadline, but source time lags or leads wall clock beyond `max_source_age_ns`.
+    Backlog,
     /// No advancing source markers arrived since the last heartbeat, or freshness deadline elapsed.
     Stalled,
 }
@@ -250,6 +262,38 @@ pub fn stream_idle_ns(last_activity_mono_ns: u64, now_mono_ns: u64) -> u64 {
     now_mono_ns.saturating_sub(last_activity_mono_ns)
 }
 
+/// Computes absolute wall-clock skew in nanoseconds (`|observed_unix_ns - event_unix_ns|`)
+/// without overflow or underflow.
+#[inline]
+pub fn source_clock_skew_ns(event_unix_ns: u64, observed_unix_ns: u64) -> u64 {
+    if observed_unix_ns >= event_unix_ns {
+        observed_unix_ns - event_unix_ns
+    } else {
+        event_unix_ns - observed_unix_ns
+    }
+}
+
+/// Returns `true` iff `event_unix_ns` represents a non-zero timestamp within `max_source_age_ns`
+/// of local wall-clock time `observed_unix_ns`.
+///
+/// - If `event_unix_ns == 0`, returns `false` (no source timestamp observed).
+/// - If `max_source_age_ns == 0`, wall-clock age bounding is disabled and any non-zero timestamp returns `true`.
+/// - Otherwise, returns `source_clock_skew_ns(event_unix_ns, observed_unix_ns) <= max_source_age_ns`.
+#[inline]
+pub fn is_source_time_current(
+    event_unix_ns: u64,
+    observed_unix_ns: u64,
+    max_source_age_ns: u64,
+) -> bool {
+    if event_unix_ns == 0 {
+        return false;
+    }
+    if max_source_age_ns == 0 {
+        return true;
+    }
+    source_clock_skew_ns(event_unix_ns, observed_unix_ns) <= max_source_age_ns
+}
+
 /// Monotonic connection-generation and stream-coverage state for the passive Ladder watcher.
 ///
 /// Tracks connection generation (`conn_gen`), cumulative line/hold/bookmark/heartbeat counts,
@@ -264,6 +308,7 @@ pub struct WatcherCoverageCore {
     pub bookmarks_written: u64,
     pub heartbeats_written: u64,
     pub stale_heartbeats_written: u64,
+    pub backlog_heartbeats_written: u64,
     pub source_advances: u64,
     pub last_event_unix_ns: u64,
     pub connected_mono_ns: u64,
@@ -287,6 +332,7 @@ impl WatcherCoverageCore {
             bookmarks_written: 0,
             heartbeats_written: 0,
             stale_heartbeats_written: 0,
+            backlog_heartbeats_written: 0,
             source_advances: 0,
             last_event_unix_ns: 0,
             connected_mono_ns: 0,
@@ -323,6 +369,41 @@ impl WatcherCoverageCore {
     #[inline]
     pub fn observe_event_time(&mut self, event_unix_ns: u64, now_mono_ns: u64) -> bool {
         if event_unix_ns > self.last_event_unix_ns {
+            self.last_event_unix_ns = event_unix_ns;
+            self.last_source_advance_mono_ns = now_mono_ns;
+            self.has_source_advance = true;
+            self.source_advances = self.source_advances.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates the tracked Ladder stream event timestamp at monotonic time `now_mono_ns`
+    /// with wall-clock skew recovery against `observed_unix_ns` and `max_source_age_ns`.
+    ///
+    /// Advances normally whenever `event_unix_ns > self.last_event_unix_ns`. If the previously
+    /// stored `last_event_unix_ns` is skewed ahead of `observed_unix_ns` beyond `max_source_age_ns`
+    /// and the incoming `event_unix_ns` is current relative to `observed_unix_ns`, snaps
+    /// `last_event_unix_ns` back to `event_unix_ns` and records a source advance so the stream
+    /// recovers cleanly from future-skewed timestamps without allowing out-of-order replays
+    /// when `last_event_unix_ns` is already current.
+    #[inline]
+    pub fn observe_event_time_checked(
+        &mut self,
+        event_unix_ns: u64,
+        now_mono_ns: u64,
+        observed_unix_ns: u64,
+        max_source_age_ns: u64,
+    ) -> bool {
+        let future_skew_recovery = self.last_event_unix_ns > observed_unix_ns
+            && !is_source_time_current(
+                self.last_event_unix_ns,
+                observed_unix_ns,
+                max_source_age_ns,
+            )
+            && is_source_time_current(event_unix_ns, observed_unix_ns, max_source_age_ns);
+        if event_unix_ns > self.last_event_unix_ns || future_skew_recovery {
             self.last_event_unix_ns = event_unix_ns;
             self.last_source_advance_mono_ns = now_mono_ns;
             self.has_source_advance = true;
@@ -403,39 +484,53 @@ impl WatcherCoverageCore {
         stream_idle_ns(anchor, now_mono_ns)
     }
 
-    /// Classifies overall stream health at monotonic time `now_mono_ns` against
-    /// `freshness_deadline_ns`.
+    /// Classifies overall stream health at monotonic time `now_mono_ns` and wall-clock time
+    /// `observed_unix_ns` against `freshness_deadline_ns` and `max_source_age_ns`.
+    ///
+    /// 1. If `freshness_deadline_ns > 0` and `source_idle_ns(now_mono_ns) >= freshness_deadline_ns`
+    ///    => `StreamHealth::Stalled`.
+    /// 2. If no advancing source marker has arrived yet (`!has_source_advance`)
+    ///    => `StreamHealth::Unproven`.
+    /// 3. If `last_event_unix_ns` is not current within `max_source_age_ns` of `observed_unix_ns`
+    ///    => `StreamHealth::Backlog`.
+    /// 4. Otherwise => `StreamHealth::Active`.
     #[inline]
     pub fn classify_stream_health(
         &self,
         now_mono_ns: u64,
         freshness_deadline_ns: u64,
+        observed_unix_ns: u64,
+        max_source_age_ns: u64,
     ) -> StreamHealth {
         if freshness_deadline_ns > 0 && self.source_idle_ns(now_mono_ns) >= freshness_deadline_ns {
             return StreamHealth::Stalled;
         }
-        if !self.has_source_advance
-            && self.has_heartbeat
-            && self.source_advances == self.source_advances_at_last_hb
-        {
-            return StreamHealth::Stalled;
+        if !self.has_source_advance {
+            return StreamHealth::Unproven;
+        }
+        if !is_source_time_current(self.last_event_unix_ns, observed_unix_ns, max_source_age_ns) {
+            return StreamHealth::Backlog;
         }
         StreamHealth::Active
     }
 
-    /// Classifies a due periodic heartbeat tick at monotonic time `now_mono_ns` against
-    /// `freshness_deadline_ns`.
+    /// Classifies a due periodic heartbeat tick at monotonic time `now_mono_ns` and wall-clock
+    /// time `observed_unix_ns` against `freshness_deadline_ns` and `max_source_age_ns`.
     ///
-    /// Returns `PeriodicHeartbeatKind::Stalled` whenever:
-    /// 1. zero advancing source markers arrived since the last heartbeat
-    ///    (`source_advances <= source_advances_at_last_hb`), OR
-    /// 2. `freshness_deadline_ns > 0` and the latest advancing source marker exceeded
-    ///    `freshness_deadline_ns` (`source_idle_ns(now_mono_ns) >= freshness_deadline_ns`).
+    /// 1. If zero advancing source markers arrived since the last heartbeat
+    ///    (`source_advances <= source_advances_at_last_hb`) => `PeriodicHeartbeatKind::Stalled`.
+    /// 2. If `freshness_deadline_ns > 0` and `source_idle_ns(now_mono_ns) >= freshness_deadline_ns`
+    ///    => `PeriodicHeartbeatKind::Stalled`.
+    /// 3. If `last_event_unix_ns` is not current within `max_source_age_ns` of `observed_unix_ns`
+    ///    => `PeriodicHeartbeatKind::Backlog`.
+    /// 4. Otherwise => `PeriodicHeartbeatKind::Periodic`.
     #[inline]
     pub fn classify_periodic_heartbeat(
         &self,
         now_mono_ns: u64,
         freshness_deadline_ns: u64,
+        observed_unix_ns: u64,
+        max_source_age_ns: u64,
     ) -> PeriodicHeartbeatKind {
         if self.source_advances <= self.source_advances_at_last_hb {
             return PeriodicHeartbeatKind::Stalled;
@@ -443,15 +538,21 @@ impl WatcherCoverageCore {
         if freshness_deadline_ns > 0 && self.source_idle_ns(now_mono_ns) >= freshness_deadline_ns {
             return PeriodicHeartbeatKind::Stalled;
         }
+        if !is_source_time_current(self.last_event_unix_ns, observed_unix_ns, max_source_age_ns) {
+            return PeriodicHeartbeatKind::Backlog;
+        }
         PeriodicHeartbeatKind::Periodic
     }
 
     /// Records a persisted heartbeat record emitted at monotonic time `now_mono_ns`.
     #[inline]
-    pub fn on_heartbeat(&mut self, now_mono_ns: u64, is_stalled: bool) {
+    pub fn on_heartbeat(&mut self, now_mono_ns: u64, is_stalled: bool, is_backlog: bool) {
         self.heartbeats_written = self.heartbeats_written.saturating_add(1);
         if is_stalled {
             self.stale_heartbeats_written = self.stale_heartbeats_written.saturating_add(1);
+        }
+        if is_backlog {
+            self.backlog_heartbeats_written = self.backlog_heartbeats_written.saturating_add(1);
         }
         self.last_hb_mono_ns = now_mono_ns;
         self.has_heartbeat = true;
@@ -646,6 +747,7 @@ mod tests {
         assert_eq!(cov.conn_gen, 0);
         assert_eq!(cov.last_event_unix_ns, 0);
         assert_eq!(cov.stale_heartbeats_written, 0);
+        assert_eq!(cov.backlog_heartbeats_written, 0);
         assert_eq!(cov.source_advances, 0);
         assert!(!cov.has_heartbeat);
         assert!(!cov.has_line);
@@ -658,9 +760,19 @@ mod tests {
         // Connect increments conn_gen monotonically and sets connected_mono_ns
         assert_eq!(cov.on_connect(100), 1);
         assert_eq!(cov.connected_mono_ns, 100);
-        cov.on_heartbeat(100, false);
+        assert_eq!(
+            cov.classify_stream_health(
+                100,
+                DEFAULT_STALE_TIMEOUT_NS,
+                1_795_215_700_000_000_000,
+                DEFAULT_MAX_SOURCE_AGE_NS,
+            ),
+            StreamHealth::Unproven
+        );
+        cov.on_heartbeat(100, false, false);
         assert_eq!(cov.heartbeats_written, 1);
         assert_eq!(cov.stale_heartbeats_written, 0);
+        assert_eq!(cov.backlog_heartbeats_written, 0);
         assert!(cov.has_heartbeat);
         assert!(!cov.heartbeat_due(100 + 999_999_999, 1_000_000_000));
         assert!(cov.heartbeat_due(100 + 1_000_000_000, 1_000_000_000));
@@ -699,23 +811,35 @@ mod tests {
         assert_eq!(stream_idle_ns(250, 100), 0);
 
         let deadline = 150_000_000u64; // 150 ms
+        let max_age = DEFAULT_MAX_SOURCE_AGE_NS;
+        let obs_base = 1_796_756_402_000_000_000u64;
         let mut cov = WatcherCoverageCore::new();
 
-        // Connect at t=0, emit connect heartbeat
+        // Connect at t=0: stream health is Unproven before any advancing source marker arrives
         assert_eq!(cov.on_connect(0), 1);
-        cov.on_heartbeat(0, false);
-
-        // Before any advancing source marker arrives, periodic heartbeat is Stalled
         assert_eq!(
-            cov.classify_periodic_heartbeat(50_000_000, deadline),
+            cov.classify_stream_health(0, deadline, obs_base, max_age),
+            StreamHealth::Unproven
+        );
+        cov.on_heartbeat(0, false, false);
+
+        // Before any advancing source marker arrives (within freshness deadline):
+        // stream health stays Unproven while a due periodic tick is Stalled
+        assert_eq!(
+            cov.classify_periodic_heartbeat(50_000_000, deadline, obs_base, max_age),
             PeriodicHeartbeatKind::Stalled
         );
         assert_eq!(
-            cov.classify_stream_health(50_000_000, deadline),
+            cov.classify_stream_health(50_000_000, deadline, obs_base, max_age),
+            StreamHealth::Unproven
+        );
+        // Once freshness deadline elapses without any advance, health becomes Stalled
+        assert_eq!(
+            cov.classify_stream_health(deadline, deadline, obs_base, max_age),
             StreamHealth::Stalled
         );
 
-        // Two valid advancing markers arrive at t=10ms, 20ms
+        // Two valid current advancing markers arrive at t=10ms, 20ms
         cov.on_line(10_000_000);
         assert!(cov.observe_event_time(1_796_756_401_000_000_000, 10_000_000));
         cov.on_line(20_000_000);
@@ -723,50 +847,54 @@ mod tests {
         assert_eq!(cov.lines_since_last_hb(), 2);
         assert_eq!(cov.source_advances_since_last_hb(), 2);
 
-        // At t=100ms: source advanced since last heartbeat & idle (80ms) < deadline (150ms) -> Periodic
+        // At t=100ms: source advanced since last heartbeat, idle (80ms) < deadline (150ms),
+        // and source time is current -> Periodic / Active
         assert_eq!(cov.source_idle_ns(100_000_000), 80_000_000);
         assert_eq!(
-            cov.classify_periodic_heartbeat(100_000_000, deadline),
+            cov.classify_periodic_heartbeat(100_000_000, deadline, obs_base + 100_000_000, max_age),
             PeriodicHeartbeatKind::Periodic
         );
         assert_eq!(
-            cov.classify_stream_health(100_000_000, deadline),
+            cov.classify_stream_health(100_000_000, deadline, obs_base + 100_000_000, max_age),
             StreamHealth::Active
         );
-        cov.on_heartbeat(100_000_000, false);
+        cov.on_heartbeat(100_000_000, false, false);
         assert_eq!(cov.lines_since_last_hb(), 0);
         assert_eq!(cov.source_advances_since_last_hb(), 0);
 
         // Socket goes silent -> at t=200ms: zero source advances since last hb & idle (180ms) >= 150ms -> Stalled
         assert_eq!(
-            cov.classify_periodic_heartbeat(200_000_000, deadline),
+            cov.classify_periodic_heartbeat(200_000_000, deadline, obs_base + 200_000_000, max_age),
             PeriodicHeartbeatKind::Stalled
         );
         assert_eq!(
-            cov.classify_stream_health(200_000_000, deadline),
+            cov.classify_stream_health(200_000_000, deadline, obs_base + 200_000_000, max_age),
             StreamHealth::Stalled
         );
-        cov.on_heartbeat(200_000_000, true);
+        cov.on_heartbeat(200_000_000, true, false);
         assert_eq!(cov.heartbeats_written, 3);
         assert_eq!(cov.stale_heartbeats_written, 1);
+        assert_eq!(cov.backlog_heartbeats_written, 0);
     }
 
     #[test]
     fn dot_only_keepalive_lines_without_source_advance_are_stalled() {
         let deadline = DEFAULT_STALE_TIMEOUT_NS; // 15s
+        let max_age = DEFAULT_MAX_SOURCE_AGE_NS;
+        let obs_base = 1_796_756_401_000_000_000u64;
         let mut cov = WatcherCoverageCore::new();
 
         cov.on_connect(0);
-        cov.on_heartbeat(0, false);
+        cov.on_heartbeat(0, false, false);
 
         // Initial advancing marker at t=10ms, then periodic heartbeat at t=100ms
         cov.on_line(10_000_000);
-        assert!(cov.observe_event_time(1_796_756_401_000_000_000, 10_000_000));
+        assert!(cov.observe_event_time(obs_base, 10_000_000));
         assert_eq!(
-            cov.classify_periodic_heartbeat(100_000_000, deadline),
+            cov.classify_periodic_heartbeat(100_000_000, deadline, obs_base + 100_000_000, max_age),
             PeriodicHeartbeatKind::Periodic
         );
-        cov.on_heartbeat(100_000_000, false);
+        cov.on_heartbeat(100_000_000, false, false);
 
         // Next interval receives only '.' keepalives (lines advance, source does NOT)
         cov.on_line(130_000_000);
@@ -779,70 +907,263 @@ mod tests {
 
         // Even though source_idle (190ms) < deadline (15s) and lines arrived, zero source advances => Stalled!
         assert_eq!(
-            cov.classify_periodic_heartbeat(200_000_000, deadline),
+            cov.classify_periodic_heartbeat(200_000_000, deadline, obs_base + 200_000_000, max_age),
             PeriodicHeartbeatKind::Stalled
         );
-        cov.on_heartbeat(200_000_000, true);
+        cov.on_heartbeat(200_000_000, true, false);
         assert_eq!(cov.stale_heartbeats_written, 1);
     }
 
     #[test]
     fn freshness_deadline_exceeded_marks_stalled_even_after_earlier_advance_and_recovers() {
         let deadline = 15_000_000_000u64; // 15s
+        let max_age = DEFAULT_MAX_SOURCE_AGE_NS;
+        let base_wall = 1_796_756_400_000_000_000u64;
         let mut cov = WatcherCoverageCore::new();
 
         cov.on_connect(0);
-        cov.on_heartbeat(0, false);
+        cov.on_heartbeat(0, false, false);
 
         // Source advances early in a 60s window (at t=1s), then goes silent for 59s
         cov.on_line(1_000_000_000);
-        assert!(cov.observe_event_time(1_796_756_401_000_000_000, 1_000_000_000));
+        assert!(cov.observe_event_time(base_wall + 1_000_000_000, 1_000_000_000));
         assert_eq!(cov.source_advances_since_last_hb(), 1);
 
         // At t=16s (exactly 15s idle == deadline): freshness deadline tripped -> Stalled!
         assert_eq!(cov.source_idle_ns(16_000_000_000), deadline);
         assert_eq!(
-            cov.classify_periodic_heartbeat(16_000_000_000, deadline),
+            cov.classify_periodic_heartbeat(
+                16_000_000_000,
+                deadline,
+                base_wall + 16_000_000_000,
+                max_age
+            ),
             PeriodicHeartbeatKind::Stalled
         );
         assert_eq!(
-            cov.classify_stream_health(16_000_000_000, deadline),
+            cov.classify_stream_health(
+                16_000_000_000,
+                deadline,
+                base_wall + 16_000_000_000,
+                max_age
+            ),
             StreamHealth::Stalled
         );
 
         // At t=60s: still Stalled despite source_advances_since_last_hb == 1
         assert_eq!(
-            cov.classify_periodic_heartbeat(60_000_000_000, deadline),
+            cov.classify_periodic_heartbeat(
+                60_000_000_000,
+                deadline,
+                base_wall + 60_000_000_000,
+                max_age
+            ),
             PeriodicHeartbeatKind::Stalled
         );
-        cov.on_heartbeat(60_000_000_000, true);
+        cov.on_heartbeat(60_000_000_000, true, false);
         assert_eq!(cov.stale_heartbeats_written, 1);
 
         // Duplicate / non-advancing timestamp at t=119s does NOT recover the stream
         cov.on_line(119_000_000_000);
-        assert!(!cov.observe_event_time(1_796_756_401_000_000_000, 119_000_000_000));
+        assert!(!cov.observe_event_time(base_wall + 1_000_000_000, 119_000_000_000));
         assert_eq!(
-            cov.classify_periodic_heartbeat(120_000_000_000, deadline),
+            cov.classify_periodic_heartbeat(
+                120_000_000_000,
+                deadline,
+                base_wall + 120_000_000_000,
+                max_age
+            ),
             PeriodicHeartbeatKind::Stalled
         );
-        cov.on_heartbeat(120_000_000_000, true);
+        cov.on_heartbeat(120_000_000_000, true, false);
         assert_eq!(cov.stale_heartbeats_written, 2);
 
         // Fresh advancing marker arrives at t=175s -> recovers to Active/Periodic at t=180s (idle=5s < 15s)
         cov.on_line(175_000_000_000);
-        assert!(cov.observe_event_time(1_796_756_575_000_000_000, 175_000_000_000));
+        assert!(cov.observe_event_time(base_wall + 175_000_000_000, 175_000_000_000));
         assert_eq!(cov.source_advances_since_last_hb(), 1);
         assert_eq!(cov.source_idle_ns(180_000_000_000), 5_000_000_000);
         assert_eq!(
-            cov.classify_periodic_heartbeat(180_000_000_000, deadline),
+            cov.classify_periodic_heartbeat(
+                180_000_000_000,
+                deadline,
+                base_wall + 180_000_000_000,
+                max_age
+            ),
             PeriodicHeartbeatKind::Periodic
         );
         assert_eq!(
-            cov.classify_stream_health(180_000_000_000, deadline),
+            cov.classify_stream_health(
+                180_000_000_000,
+                deadline,
+                base_wall + 180_000_000_000,
+                max_age
+            ),
             StreamHealth::Active
         );
-        cov.on_heartbeat(180_000_000_000, false);
+        cov.on_heartbeat(180_000_000_000, false, false);
         assert_eq!(cov.stale_heartbeats_written, 2);
+        assert_eq!(cov.backlog_heartbeats_written, 0);
         assert_eq!(cov.heartbeats_written, 4);
+    }
+
+    #[test]
+    fn source_clock_skew_and_currency_bounds() {
+        let obs = 1_796_756_400_000_000_000u64;
+        let max_age = DEFAULT_MAX_SOURCE_AGE_NS; // 30s
+
+        // Symmetric absolute skew without overflow/underflow
+        assert_eq!(source_clock_skew_ns(obs, obs), 0);
+        assert_eq!(source_clock_skew_ns(obs - max_age, obs), max_age);
+        assert_eq!(source_clock_skew_ns(obs + max_age, obs), max_age);
+        assert_eq!(source_clock_skew_ns(0, u64::MAX), u64::MAX);
+        assert_eq!(source_clock_skew_ns(u64::MAX, 0), u64::MAX);
+
+        // Zero event timestamp is never current, even when max_source_age_ns == 0
+        assert!(!is_source_time_current(0, obs, max_age));
+        assert!(!is_source_time_current(0, obs, 0));
+
+        // Exact boundary <= max_source_age_ns is current; +1 ns beyond is not
+        assert!(is_source_time_current(obs, obs, max_age));
+        assert!(is_source_time_current(obs - max_age, obs, max_age));
+        assert!(is_source_time_current(obs + max_age, obs, max_age));
+        assert!(!is_source_time_current(obs - max_age - 1, obs, max_age));
+        assert!(!is_source_time_current(obs + max_age + 1, obs, max_age));
+
+        // max_source_age_ns == 0 disables wall-clock age bound for any non-zero timestamp
+        assert!(is_source_time_current(obs - 3_600_000_000_000, obs, 0));
+        assert!(is_source_time_current(obs + 3_600_000_000_000, obs, 0));
+    }
+
+    #[test]
+    fn old_backlog_and_future_skew_classify_backlog_and_recover_to_periodic() {
+        let deadline = 150_000_000u64; // 150 ms
+        let max_age = DEFAULT_MAX_SOURCE_AGE_NS; // 30 s
+        let now_wall = 1_796_756_400_000_000_000u64;
+        let one_hour_ns = 3_600_000_000_000u64;
+
+        // 1. Old backlog (~1h behind) advancing every 40ms -> Backlog (never Periodic), then catches up -> Periodic
+        let mut cov = WatcherCoverageCore::new();
+        cov.on_connect(0);
+        assert_eq!(
+            cov.classify_stream_health(0, deadline, now_wall, max_age),
+            StreamHealth::Unproven
+        );
+        cov.on_heartbeat(0, false, false);
+
+        cov.on_line(40_000_000);
+        assert!(cov.observe_event_time_checked(
+            now_wall - one_hour_ns,
+            40_000_000,
+            now_wall + 40_000_000,
+            max_age
+        ));
+        cov.on_line(80_000_000);
+        assert!(cov.observe_event_time_checked(
+            now_wall - one_hour_ns + 1_000_000_000,
+            80_000_000,
+            now_wall + 80_000_000,
+            max_age
+        ));
+
+        assert_eq!(
+            cov.classify_periodic_heartbeat(100_000_000, deadline, now_wall + 100_000_000, max_age),
+            PeriodicHeartbeatKind::Backlog
+        );
+        assert_eq!(
+            cov.classify_stream_health(100_000_000, deadline, now_wall + 100_000_000, max_age),
+            StreamHealth::Backlog
+        );
+        // With max_source_age_ns == 0, wall-clock bound is disabled -> Periodic / Active
+        assert_eq!(
+            cov.classify_periodic_heartbeat(100_000_000, deadline, now_wall + 100_000_000, 0),
+            PeriodicHeartbeatKind::Periodic
+        );
+        assert_eq!(
+            cov.classify_stream_health(100_000_000, deadline, now_wall + 100_000_000, 0),
+            StreamHealth::Active
+        );
+        cov.on_heartbeat(100_000_000, false, true);
+        assert_eq!(cov.backlog_heartbeats_written, 1);
+        assert_eq!(cov.stale_heartbeats_written, 0);
+
+        // Backlog catches up to current wall-clock -> recovers cleanly to Periodic / Active
+        cov.on_line(140_000_000);
+        assert!(cov.observe_event_time_checked(
+            now_wall + 140_000_000,
+            140_000_000,
+            now_wall + 140_000_000,
+            max_age
+        ));
+        assert_eq!(
+            cov.classify_periodic_heartbeat(200_000_000, deadline, now_wall + 200_000_000, max_age),
+            PeriodicHeartbeatKind::Periodic
+        );
+        assert_eq!(
+            cov.classify_stream_health(200_000_000, deadline, now_wall + 200_000_000, max_age),
+            StreamHealth::Active
+        );
+        cov.on_heartbeat(200_000_000, false, false);
+        assert_eq!(cov.backlog_heartbeats_written, 1);
+
+        // Out-of-order replay on a current stream must NOT move last_event_unix_ns backward
+        assert!(!cov.observe_event_time_checked(
+            now_wall + 100_000_000,
+            220_000_000,
+            now_wall + 220_000_000,
+            max_age
+        ));
+        assert_eq!(cov.last_event_unix_ns, now_wall + 140_000_000);
+
+        // 2. Future skew (~1h ahead) -> Backlog (never Periodic), then switches to current -> Periodic / Active
+        let mut fut = WatcherCoverageCore::new();
+        fut.on_connect(0);
+        fut.on_heartbeat(0, false, false);
+
+        fut.on_line(40_000_000);
+        assert!(fut.observe_event_time_checked(
+            now_wall + one_hour_ns,
+            40_000_000,
+            now_wall + 40_000_000,
+            max_age
+        ));
+        assert_eq!(
+            fut.classify_periodic_heartbeat(100_000_000, deadline, now_wall + 100_000_000, max_age),
+            PeriodicHeartbeatKind::Backlog
+        );
+        assert_eq!(
+            fut.classify_stream_health(100_000_000, deadline, now_wall + 100_000_000, max_age),
+            StreamHealth::Backlog
+        );
+        fut.on_heartbeat(100_000_000, false, true);
+        assert_eq!(fut.backlog_heartbeats_written, 1);
+
+        // Duplicate future timestamp does NOT advance
+        assert!(!fut.observe_event_time_checked(
+            now_wall + one_hour_ns,
+            120_000_000,
+            now_wall + 120_000_000,
+            max_age
+        ));
+
+        // Current wall-clock timestamp recovers cleanly from future skew
+        fut.on_line(140_000_000);
+        assert!(fut.observe_event_time_checked(
+            now_wall + 140_000_000,
+            140_000_000,
+            now_wall + 140_000_000,
+            max_age
+        ));
+        assert_eq!(fut.last_event_unix_ns, now_wall + 140_000_000);
+        assert_eq!(
+            fut.classify_periodic_heartbeat(200_000_000, deadline, now_wall + 200_000_000, max_age),
+            PeriodicHeartbeatKind::Periodic
+        );
+        assert_eq!(
+            fut.classify_stream_health(200_000_000, deadline, now_wall + 200_000_000, max_age),
+            StreamHealth::Active
+        );
+        fut.on_heartbeat(200_000_000, false, false);
+        assert_eq!(fut.backlog_heartbeats_written, 1);
     }
 }
