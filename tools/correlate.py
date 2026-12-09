@@ -197,6 +197,20 @@ def is_valid_rx_adjacency(
     )
 
 
+def is_companion_duplicate_receipt(
+    same_session_and_seq: bool,
+    gap_is_explicit_first_arrival: bool,
+    has_both_receipt_ids: bool,
+    receipt_ids_equal: bool,
+    has_matching_timestamp: bool,
+) -> bool:
+    if not same_session_and_seq or gap_is_explicit_first_arrival:
+        return False
+    if has_both_receipt_ids:
+        return receipt_ids_equal
+    return has_matching_timestamp
+
+
 def has_verified_path_hold(
     tx_delta_known: bool,
     verified_kernel_burst: bool,
@@ -794,7 +808,6 @@ def reconcile_missing_holes(
             if key in live_recovered_false and key not in live_recovered_true:
                 implicit_overflow = True
 
-    duplicate_late_keys: set[tuple[int | None, int]] = set()
     duplicate_late_indices: set[int] = set()
     seen_reconciled_late: set[tuple[int | None, int]] = set()
     for idx, rec in enumerate(rx_records):
@@ -805,8 +818,6 @@ def reconcile_missing_holes(
             rec, sid, reconciled_by_sid, seen_reconciled_late
         ):
             duplicate_late_indices.add(idx)
-            if rec.get("seq") is not None:
-                duplicate_late_keys.add((sid, int(rec["seq"])))
 
     summary_overflow = False
     if rx_summary is not None:
@@ -829,10 +840,95 @@ def reconcile_missing_holes(
         "session_resets": session_resets,
         "stale_session_packets": stale_session_packets,
         "late_recoveries": late_recoveries,
-        "duplicate_late_keys": duplicate_late_keys,
         "duplicate_late_indices": duplicate_late_indices,
         "duplicate_late_count": len(duplicate_late_indices),
     }
+
+
+def _is_explicit_first_arrival_gap(rec: dict[str, Any], default_sid: int | None) -> bool:
+    """Return True when an rx_long_gap explicitly marks a forward first-arrival receipt."""
+    pkt_kind = rec.get("rx_packet_kind")
+    if pkt_kind not in ("in_order", "gap_skipped"):
+        return False
+    raw_seq = rec.get("seq")
+    raw_prev_seq = rec.get("prev_seq")
+    if raw_seq is None or raw_prev_seq is None:
+        return False
+    if int(raw_prev_seq) >= int(raw_seq):
+        return False
+    raw_prev_sid = rec.get("prev_wire_session_id")
+    if raw_prev_sid is None:
+        raw_prev_sid = rec.get("prev_session_id")
+    rx_sid = _extract_rx_session_id(rec, default_sid)
+    return (raw_prev_sid is None) or (rx_sid is None) or (int(raw_prev_sid) == rx_sid)
+
+
+def _records_share_receipt_timestamp(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Return True when two events share exact per-receipt sink timestamps."""
+    a_t = a.get("t_ns")
+    b_t = b.get("t_ns")
+    if a_t is not None and b_t is not None:
+        return int(a_t) == int(b_t)
+    a_u = _extract_event_unix_ns(a)
+    b_u = _extract_event_unix_ns(b)
+    if a_u is not None and b_u is not None:
+        return a_u == b_u
+    a_k = _extract_kernel_rx_unix_ns(a)
+    b_k = _extract_kernel_rx_unix_ns(b)
+    if a_k is not None and b_k is not None:
+        return a_k == b_k
+    return False
+
+
+def _match_companion_duplicate_gaps(
+    rx_records: list[dict[str, Any]],
+    duplicate_late_indices: set[int],
+    default_sid: int | None,
+) -> tuple[set[int], set[int]]:
+    """Pair legacy companion `rx_long_gap` rows 1-to-1 with duplicate `late_recovery` receipts.
+
+    Returns `(matched_dup_gap_indices, suppressed_dup_late_indices)`.
+    Never pairs an explicit first-arrival `rx_long_gap` (`in_order`/`gap_skipped` with
+    forward `prev_seq < seq`), and pairs legacy rows strictly by per-receipt identity
+    (`rx_receipt_id` when present on both, otherwise exact receipt timestamp match).
+    """
+    matched_dup_gap_indices: set[int] = set()
+    suppressed_dup_late_indices: set[int] = set()
+    if not duplicate_late_indices:
+        return matched_dup_gap_indices, suppressed_dup_late_indices
+
+    gap_indices_by_key: dict[tuple[int | None, int], list[int]] = {}
+    for idx, rec in enumerate(rx_records):
+        if rec.get("event") == "rx_long_gap" and rec.get("seq") is not None:
+            key = (_extract_rx_session_id(rec, default_sid), int(rec["seq"]))
+            gap_indices_by_key.setdefault(key, []).append(idx)
+
+    for late_idx in sorted(duplicate_late_indices):
+        late_rec = rx_records[late_idx]
+        if late_rec.get("seq") is None:
+            continue
+        late_key = (_extract_rx_session_id(late_rec, default_sid), int(late_rec["seq"]))
+        late_rid = late_rec.get("rx_receipt_id")
+        for gap_idx in gap_indices_by_key.get(late_key, []):
+            if gap_idx in matched_dup_gap_indices:
+                continue
+            gap_rec = rx_records[gap_idx]
+            gap_rid = gap_rec.get("rx_receipt_id")
+            has_both_rids = late_rid is not None and gap_rid is not None
+            rids_eq = has_both_rids and (int(late_rid) == int(gap_rid))
+            same_ts = _records_share_receipt_timestamp(late_rec, gap_rec)
+            if is_companion_duplicate_receipt(
+                same_session_and_seq=True,
+                gap_is_explicit_first_arrival=_is_explicit_first_arrival_gap(gap_rec, default_sid),
+                has_both_receipt_ids=has_both_rids,
+                receipt_ids_equal=rids_eq,
+                has_matching_timestamp=same_ts,
+            ):
+                matched_dup_gap_indices.add(gap_idx)
+                suppressed_dup_late_indices.add(late_idx)
+                break
+
+    return matched_dup_gap_indices, suppressed_dup_late_indices
 
 
 def _preceding_hole_counts(
@@ -1007,17 +1103,13 @@ def analyze_seq_matched(
 
     recon = reconcile_missing_holes(rx_records, rx_summary=rx_summary, default_sid=sole_session)
     reconciled_sorted_by_sid = recon["reconciled_sorted_by_sid"]
-    duplicate_late_keys: set[tuple[int | None, int]] = recon["duplicate_late_keys"]
     duplicate_late_indices: set[int] = recon["duplicate_late_indices"]
 
-    # Track which (rx_sid, seq) keys have an explicit rx_long_gap record so legacy logs
-    # that emitted BOTH late_recovery and rx_long_gap for one duplicate score it once.
-    rx_long_gap_count_by_key: dict[tuple[int | None, int], int] = {}
-    for rec in rx_records:
-        if rec.get("event") == "rx_long_gap" and rec.get("seq") is not None:
-            key = (_extract_rx_session_id(rec, sole_session), int(rec["seq"]))
-            rx_long_gap_count_by_key[key] = rx_long_gap_count_by_key.get(key, 0) + 1
-    dup_late_suppressed_by_gap: dict[tuple[int | None, int], int] = {}
+    # Bind legacy companion rx_long_gap rows 1-to-1 to their exact duplicate late_recovery
+    # receipt so a later duplicate never retroactively erases an earlier first-arrival hold.
+    matched_dup_gap_indices, suppressed_dup_late_indices = _match_companion_duplicate_gaps(
+        rx_records, duplicate_late_indices, sole_session
+    )
     seen_rx_seqs_by_sid: dict[int | None, set[int]] = {}
     extra_duplicate_rx_packets = 0
 
@@ -1059,15 +1151,9 @@ def analyze_seq_matched(
 
         rx_sid = _extract_rx_session_id(rec, sole_session)
         if ev == "late_recovery":
-            if rec_idx not in duplicate_late_indices:
+            if rec_idx not in duplicate_late_indices or rec_idx in suppressed_dup_late_indices:
                 continue
             if rec.get("seq") is None:
-                continue
-            seq = int(rec["seq"])
-            dup_key = (rx_sid, seq)
-            suppressed = dup_late_suppressed_by_gap.get(dup_key, 0)
-            if suppressed < rx_long_gap_count_by_key.get(dup_key, 0):
-                dup_late_suppressed_by_gap[dup_key] = suppressed + 1
                 continue
 
         rx_queue_delay_us = _extract_rx_queue_delay_us(rec)
@@ -1417,10 +1503,11 @@ def analyze_seq_matched(
 
             has_preceding_holes = (missing_seq_total > 0) or (recovered_seq > 0)
             gap_tx_baseline_us = 0
+            is_companion_dup_gap = rec_idx in matched_dup_gap_indices
 
             if (
                 pkt_kind in ("duplicate", "late_recovery")
-                or (rx_sid, seq) in duplicate_late_keys
+                or is_companion_dup_gap
                 or is_repeat_seen
             ):
                 duplicate_or_reorder = True
@@ -1428,7 +1515,7 @@ def analyze_seq_matched(
                 tx_delta_us = 0
                 tx_delta_known = False
                 gap_tx_baseline_us = 0
-                if (rx_sid, seq) not in duplicate_late_keys and (
+                if not is_companion_dup_gap and (
                     pkt_kind == "duplicate" or is_repeat_seen
                 ):
                     extra_duplicate_rx_packets += 1
@@ -1445,7 +1532,7 @@ def analyze_seq_matched(
                     tx_delta_us = 0
                     tx_delta_known = False
                     gap_tx_baseline_us = 0
-                    if prev_seq == seq and (rx_sid, seq) not in duplicate_late_keys:
+                    if prev_seq == seq and not is_companion_dup_gap:
                         extra_duplicate_rx_packets += 1
                 elif not same_session:
                     # Cross-session gap: never promote to VerifiedPathHold.
@@ -1798,7 +1885,7 @@ def _is_app_observed_rx_burst(
 
 def _is_duplicate_or_reorder_rx_gap(
     g: dict[str, Any],
-    duplicate_late_keys: set[tuple[int | None, int]],
+    matched_dup_gap_obj_ids: set[int],
     seen_rx_gap_seqs_by_sid: dict[int | None, set[int]] | None = None,
 ) -> tuple[bool, bool]:
     """Return `(is_dup_or_reorder, is_exact_duplicate)` for an `rx_long_gap` record."""
@@ -1809,10 +1896,10 @@ def _is_duplicate_or_reorder_rx_gap(
         return True, True
     if pkt_kind == "late_recovery":
         return True, False
+    if id(g) in matched_dup_gap_obj_ids:
+        return True, True
     if raw_seq is not None:
         seq = int(raw_seq)
-        if (rx_sid, seq) in duplicate_late_keys:
-            return True, True
         if seen_rx_gap_seqs_by_sid is not None and seq in seen_rx_gap_seqs_by_sid.get(rx_sid, set()):
             return True, True
         raw_prev_seq = g.get("prev_seq")
@@ -1844,10 +1931,10 @@ def _has_same_session_prev_or_unset(g: dict[str, Any]) -> bool:
 
 def _has_valid_utc_rx_gap_adjacency(
     g: dict[str, Any],
-    duplicate_late_keys: set[tuple[int | None, int]],
+    matched_dup_gap_obj_ids: set[int],
     is_dup_or_reorder: bool = False,
 ) -> bool:
-    if is_dup_or_reorder or _extract_rx_clock_step(g):
+    if is_dup_or_reorder or _extract_rx_clock_step(g) or id(g) in matched_dup_gap_obj_ids:
         return False
     pkt_kind = g.get("rx_packet_kind")
     if pkt_kind in ("duplicate", "late_recovery"):
@@ -1858,9 +1945,6 @@ def _has_valid_utc_rx_gap_adjacency(
         return False
     seq = int(raw_seq)
     prev_seq = int(raw_prev_seq)
-    rx_sid = _extract_rx_session_id(g, None)
-    if (rx_sid, seq) in duplicate_late_keys:
-        return False
     same_session = _has_same_session_prev_or_unset(g)
     return is_valid_rx_adjacency(
         same_session=same_session,
@@ -1878,14 +1962,14 @@ def _is_verified_rx_long_gap(
     kernel_verified_bursts: list[dict[str, Any]],
     pad_ns: int,
     vm_queue_threshold_us: float,
-    duplicate_late_keys: set[tuple[int | None, int]] | None = None,
+    matched_dup_gap_obj_ids: set[int] | None = None,
     is_dup_or_reorder: bool = False,
 ) -> bool:
     if _extract_rx_clock_step(g) or _is_rx_host_event(g, vm_queue_threshold_us):
         return False
     if not _has_valid_utc_rx_gap_adjacency(
         g,
-        duplicate_late_keys if duplicate_late_keys is not None else set(),
+        matched_dup_gap_obj_ids if matched_dup_gap_obj_ids is not None else set(),
         is_dup_or_reorder=is_dup_or_reorder,
     ):
         return False
@@ -1946,8 +2030,12 @@ def analyze(
     reconciled_sorted_by_sid = recon["reconciled_sorted_by_sid"]
     unrecovered_missing_pkts = recon["unrecovered_missing_pkts"]
     reconciled_missing_pkts = recon["reconciled_missing_pkts"]
-    duplicate_late_keys: set[tuple[int | None, int]] = recon["duplicate_late_keys"]
-    duplicate_late_events = [rx_events[i] for i in sorted(recon["duplicate_late_indices"])]
+    duplicate_late_indices: set[int] = recon["duplicate_late_indices"]
+    matched_dup_gap_indices, _ = _match_companion_duplicate_gaps(
+        rx_events, duplicate_late_indices, None
+    )
+    matched_dup_gap_obj_ids = {id(rx_events[i]) for i in matched_dup_gap_indices}
+    duplicate_late_events = [rx_events[i] for i in sorted(duplicate_late_indices)]
 
     unrecovered_missing_events: list[dict[str, Any]] = []
     recovered_missing_events: list[dict[str, Any]] = []
@@ -2007,7 +2095,7 @@ def analyze(
 
     for g in rx_gaps:
         is_dup, is_exact_dup = _is_duplicate_or_reorder_rx_gap(
-            g, duplicate_late_keys, seen_rx_gap_seqs_by_sid
+            g, matched_dup_gap_obj_ids, seen_rx_gap_seqs_by_sid
         )
         g_sid = _extract_rx_session_id(g, None)
         g_seq = int(g["seq"]) if g.get("seq") is not None else None
@@ -2015,7 +2103,7 @@ def analyze(
             seen_rx_gap_seqs_by_sid.setdefault(g_sid, set()).add(g_seq)
         if is_dup:
             dup_rx_gap_ids.add(id(g))
-            if is_exact_dup and (g_seq is None or (g_sid, g_seq) not in duplicate_late_keys):
+            if is_exact_dup and id(g) not in matched_dup_gap_obj_ids:
                 extra_duplicate_rx_packets += 1
 
         g_int = _ev_interval_us(g)
@@ -2064,7 +2152,7 @@ def analyze(
             kernel_verified_bursts,
             pad_ns,
             g_vm_th,
-            duplicate_late_keys=duplicate_late_keys,
+            matched_dup_gap_obj_ids=matched_dup_gap_obj_ids,
             is_dup_or_reorder=False,
         ):
             kernel_verified_zero_loss_gaps += 1
@@ -2161,7 +2249,7 @@ def analyze(
                 kernel_verified_bursts,
                 pad_ns,
                 _ev_interval_us(g),
-                duplicate_late_keys=duplicate_late_keys,
+                matched_dup_gap_obj_ids=matched_dup_gap_obj_ids,
                 is_dup_or_reorder=(id(g) in dup_rx_gap_ids),
             )
         ]
@@ -2191,14 +2279,14 @@ def analyze(
             label = "host_tx_gap"
         elif hit_rx_host:
             label = "rx_host_artifact"
-        elif hit_dup_rx_gap or hit_dup_late:
-            label = "duplicate_or_reorder_association"
         elif hit_unrecovered_miss:
             label = "unverified_rx_hole_association"
-        elif hit_recovered_miss and not hit_kernel_verified_burst:
-            label = "recovered_reorder_association"
         elif hit_kernel_verified_burst or hit_verified_rx_gap:
             label = "kernel_verified_hold_or_burst_association"
+        elif hit_recovered_miss:
+            label = "recovered_reorder_association"
+        elif hit_dup_rx_gap or hit_dup_late:
+            label = "duplicate_or_reorder_association"
         elif hit_app_observed_burst:
             label = "app_observed_burst_association"
         elif hit_unverified_rx_gap or hit_unverified_burst:

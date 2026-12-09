@@ -718,8 +718,27 @@ def correlate.is_valid_rx_adjacency
     else ok false
   else ok false
 
+/-- [sprinkler_core::correlate::is_companion_duplicate_receipt]:
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 206:0-221:1
+    Visibility: public -/
+def correlate.is_companion_duplicate_receipt
+  (same_session_and_seq : Bool) (gap_is_explicit_first_arrival : Bool)
+  (has_both_receipt_ids : Bool) (receipt_ids_equal : Bool)
+  (has_matching_timestamp : Bool) :
+  Result Bool
+  := do
+  if same_session_and_seq
+  then
+    if gap_is_explicit_first_arrival
+    then ok false
+    else
+      if has_both_receipt_ids
+      then ok receipt_ids_equal
+      else ok has_matching_timestamp
+  else ok false
+
 /-- [sprinkler_core::correlate::has_verified_path_hold]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 201:0-211:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 228:0-238:1
     Visibility: public -/
 def correlate.has_verified_path_hold
   (sample : correlate.CorrelateSample)
@@ -748,7 +767,7 @@ def correlate.has_verified_path_hold
   else ok false
 
 /-- [sprinkler_core::correlate::classify_event]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 215:0-260:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 242:0-287:1
     Visibility: public -/
 def correlate.classify_event
   (sample : correlate.CorrelateSample)
@@ -1751,7 +1770,7 @@ def correlate.classify_event
                                     else ok correlate.AttributionClass.Clean
 
 /-- [sprinkler_core::correlate::is_wire_attributed]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 265:0-281:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 292:0-308:1
     Visibility: public -/
 def correlate.is_wire_attributed
   («class» : correlate.AttributionClass) : Result Bool := do
@@ -1771,7 +1790,7 @@ def correlate.is_wire_attributed
   | correlate.AttributionClass.VerifiedPathHold => ok true
 
 /-- [sprinkler_core::correlate::is_host_attributed]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 286:0-302:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 313:0-329:1
     Visibility: public -/
 def correlate.is_host_attributed
   («class» : correlate.AttributionClass) : Result Bool := do
@@ -1791,7 +1810,7 @@ def correlate.is_host_attributed
   | correlate.AttributionClass.VerifiedPathHold => ok false
 
 /-- [sprinkler_core::correlate::is_indeterminate]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 308:0-324:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 335:0-351:1
     Visibility: public -/
 def correlate.is_indeterminate
   («class» : correlate.AttributionClass) : Result Bool := do

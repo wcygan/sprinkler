@@ -193,6 +193,33 @@ pub fn is_valid_rx_adjacency(
     same_session && prev_seq < cur_seq && clock_continuous && !duplicate_or_reorder
 }
 
+/// Returns `true` when an `rx_long_gap` event and an unrecovered duplicate `late_recovery`
+/// event belong to the same individual packet receipt rather than two distinct receipts
+/// sharing `(session_id, seq)`.
+///
+/// An explicit first-arrival gap (`gap_is_explicit_first_arrival == true`, e.g.
+/// `rx_packet_kind` is `in_order` or `gap_skipped` with forward `prev_seq < seq`) never
+/// binds to a duplicate receipt. Otherwise, receipts pair only when they share the same
+/// `(session_id, seq)` and match on explicit `rx_receipt_id` (when both carry one) or on
+/// receipt timestamps (for legacy logs lacking receipt IDs).
+#[inline]
+pub fn is_companion_duplicate_receipt(
+    same_session_and_seq: bool,
+    gap_is_explicit_first_arrival: bool,
+    has_both_receipt_ids: bool,
+    receipt_ids_equal: bool,
+    has_matching_timestamp: bool,
+) -> bool {
+    if !same_session_and_seq || gap_is_explicit_first_arrival {
+        return false;
+    }
+    if has_both_receipt_ids {
+        receipt_ids_equal
+    } else {
+        has_matching_timestamp
+    }
+}
+
 /// Returns `true` when the observation carries verified kernel timing, valid forward
 /// same-session RX adjacency (with no duplicate/reorder), plus known matched TX spacing
 /// proving an in-path hold (either full-range kernel burst compression or a verified
@@ -1101,5 +1128,35 @@ mod tests {
             classify_event(&unknown_adj_burst, &th),
             AttributionClass::AppObservedBurst
         );
+    }
+
+    #[test]
+    fn companion_duplicate_receipt_never_masks_explicit_first_arrival_or_distinct_receipt() {
+        // Explicit first-arrival rx_long_gap (in_order, prev_seq < seq) NEVER pairs with a later duplicate.
+        assert!(!is_companion_duplicate_receipt(
+            true, true, true, true, true
+        ));
+        assert!(!is_companion_duplicate_receipt(
+            true, true, false, false, true
+        ));
+        // Distinct receipt IDs on the same (session, seq) NEVER pair even if timestamps collide.
+        assert!(!is_companion_duplicate_receipt(
+            true, false, true, false, true
+        ));
+        // Equal receipt IDs on the same (session, seq) pair cleanly.
+        assert!(is_companion_duplicate_receipt(
+            true, false, true, true, false
+        ));
+        // Legacy log without receipt IDs pairs strictly on matching receipt timestamp.
+        assert!(is_companion_duplicate_receipt(
+            true, false, false, false, true
+        ));
+        assert!(!is_companion_duplicate_receipt(
+            true, false, false, false, false
+        ));
+        // Different (session, seq) never pairs.
+        assert!(!is_companion_duplicate_receipt(
+            false, false, true, true, true
+        ));
     }
 }
