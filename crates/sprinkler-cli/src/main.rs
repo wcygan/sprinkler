@@ -25,8 +25,8 @@ use sprinkler::ui::{
     format_sink_summary_pretty,
 };
 use sprinkler::watch_ladder::{
-    DEFAULT_COOLDOWN_SECS, DEFAULT_LADDER_URL, DEFAULT_THRESHOLD_MS, WatchLadderOptions,
-    format_watch_summary_pretty, run_watch_ladder,
+    DEFAULT_COOLDOWN_SECS, DEFAULT_HEARTBEAT_INTERVAL_STR, DEFAULT_LADDER_URL,
+    DEFAULT_THRESHOLD_MS, WatchLadderOptions, format_watch_summary_pretty, run_watch_ladder,
 };
 
 #[derive(Debug, Parser)]
@@ -346,6 +346,9 @@ struct WatchLadderArgs {
     /// Minimum deduplication cooldown in seconds between bookmarks
     #[arg(long, default_value_t = DEFAULT_COOLDOWN_SECS)]
     cooldown_secs: u64,
+    /// Periodic stream-progress heartbeat interval (e.g. 60s, 0s to disable periodic heartbeats)
+    #[arg(long, default_value = DEFAULT_HEARTBEAT_INTERVAL_STR)]
+    heartbeat_interval: String,
     /// Also bookmark download ('d') holds in addition to upload ('u') holds
     #[arg(long)]
     include_download: bool,
@@ -940,12 +943,20 @@ fn handle_watch_ladder(args: WatchLadderArgs) -> ExitCode {
         eprintln!("error: --threshold-ms must be finite and >= 0");
         return ExitCode::from(2);
     }
+    let heartbeat_interval = match parse_duration(&args.heartbeat_interval) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: invalid --heartbeat-interval: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let opts = WatchLadderOptions {
         url: args.url,
         out_path: args.out,
         threshold_ms: args.threshold_ms,
         cooldown_secs: args.cooldown_secs,
         include_download: args.include_download,
+        heartbeat_interval,
         ..Default::default()
     };
     let shutdown = install_signal_flag();

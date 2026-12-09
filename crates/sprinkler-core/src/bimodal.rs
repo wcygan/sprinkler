@@ -1,5 +1,6 @@
 //! Pure `#![no_std]` bimodal hold classification, passive-watcher cooldown deduplication,
-//! and integer-safe `-1.000 ms/ms` sawtooth buffering verification.
+//! heartbeat/coverage scheduling, observation-lag math, and integer-safe `-1.000 ms/ms`
+//! sawtooth buffering verification.
 //!
 //! Kept free of closures, iterators, floating point, and heap allocations so Charon + Aeneas
 //! extracts it cleanly to Lean 4 with zero external axioms.
@@ -9,6 +10,12 @@ pub const DEFAULT_VOID_LOW_US: u64 = 250_000;
 
 /// Default Type B silent-freeze threshold (800 ms in microseconds).
 pub const DEFAULT_TYPE_B_THRESHOLD_US: u64 = 800_000;
+
+/// Default periodic stream-progress heartbeat interval (60 seconds).
+pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 60;
+
+/// Default periodic stream-progress heartbeat interval in nanoseconds (60 seconds).
+pub const DEFAULT_HEARTBEAT_INTERVAL_NS: u64 = 60_000_000_000;
 
 /// Bimodal hold classification across the three delay bands.
 #[cfg_attr(not(aeneas), derive(Debug, Clone, Copy, PartialEq, Eq))]
@@ -180,6 +187,136 @@ impl Default for SawtoothVerifierCore {
     }
 }
 
+/// Periodic stream-progress heartbeat scheduling predicate.
+///
+/// Returns `true` if and only if:
+/// - `interval_ns > 0` (periodic heartbeats enabled), AND
+/// - `now_ns >= last_hb_ns` (non-decreasing clock), AND
+/// - `now_ns - last_hb_ns >= interval_ns`.
+#[inline]
+pub fn should_emit_heartbeat(last_hb_ns: u64, now_ns: u64, interval_ns: u64) -> bool {
+    if interval_ns == 0 {
+        return false;
+    }
+    if now_ns < last_hb_ns {
+        return false;
+    }
+    (now_ns - last_hb_ns) >= interval_ns
+}
+
+/// Computes observation lag in nanoseconds (`observed_unix_ns - event_unix_ns`),
+/// saturating at `0` when `observed_unix_ns <= event_unix_ns`.
+#[inline]
+pub fn compute_observation_lag_ns(event_unix_ns: u64, observed_unix_ns: u64) -> u64 {
+    observed_unix_ns.saturating_sub(event_unix_ns)
+}
+
+/// Computes observation lag in whole milliseconds
+/// (`(observed_unix_ns - event_unix_ns) / 1_000_000`),
+/// saturating at `0` when `observed_unix_ns <= event_unix_ns`.
+#[inline]
+pub fn compute_observation_lag_ms(event_unix_ns: u64, observed_unix_ns: u64) -> u64 {
+    observed_unix_ns.saturating_sub(event_unix_ns) / 1_000_000
+}
+
+/// Monotonic connection-generation and stream-coverage state for the passive Ladder watcher.
+///
+/// Tracks connection generation (`conn_gen`), cumulative line/hold/bookmark/heartbeat counts,
+/// the high-water Ladder event timestamp (`last_event_unix_ns`), and the monotonic timestamp
+/// of the most recent heartbeat (`last_hb_mono_ns`) so downstream analysis can prove continuous
+/// stream coverage even when zero Type B bookmarks fire.
+#[cfg_attr(not(aeneas), derive(Debug, Clone, Copy, PartialEq, Eq))]
+pub struct WatcherCoverageCore {
+    pub conn_gen: u64,
+    pub lines_read: u64,
+    pub holds_seen: u64,
+    pub bookmarks_written: u64,
+    pub heartbeats_written: u64,
+    pub last_event_unix_ns: u64,
+    pub last_hb_mono_ns: u64,
+    pub has_heartbeat: bool,
+}
+
+impl WatcherCoverageCore {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            conn_gen: 0,
+            lines_read: 0,
+            holds_seen: 0,
+            bookmarks_written: 0,
+            heartbeats_written: 0,
+            last_event_unix_ns: 0,
+            last_hb_mono_ns: 0,
+            has_heartbeat: false,
+        }
+    }
+
+    /// Advances the monotonic connection generation upon establishing a live HTTP stream.
+    #[inline]
+    pub fn on_connect(&mut self) -> u64 {
+        self.conn_gen = self.conn_gen.saturating_add(1);
+        self.conn_gen
+    }
+
+    /// Records a line read from the Ladder live stream.
+    #[inline]
+    pub fn on_line(&mut self) {
+        self.lines_read = self.lines_read.saturating_add(1);
+    }
+
+    /// Updates the high-water Ladder stream event timestamp if `event_unix_ns` is newer.
+    #[inline]
+    pub fn observe_event_time(&mut self, event_unix_ns: u64) {
+        if event_unix_ns > self.last_event_unix_ns {
+            self.last_event_unix_ns = event_unix_ns;
+        }
+    }
+
+    /// Records a hold event matching the configured direction filter and updates the
+    /// high-water event timestamp.
+    #[inline]
+    pub fn on_hold(&mut self, event_unix_ns: u64) {
+        self.holds_seen = self.holds_seen.saturating_add(1);
+        if event_unix_ns > self.last_event_unix_ns {
+            self.last_event_unix_ns = event_unix_ns;
+        }
+    }
+
+    /// Records a persisted bookmark record.
+    #[inline]
+    pub fn on_bookmark(&mut self) {
+        self.bookmarks_written = self.bookmarks_written.saturating_add(1);
+    }
+
+    /// Returns `true` when a periodic heartbeat is due at monotonic time `now_mono_ns`.
+    #[inline]
+    pub fn heartbeat_due(&self, now_mono_ns: u64, interval_ns: u64) -> bool {
+        if interval_ns == 0 {
+            return false;
+        }
+        if !self.has_heartbeat {
+            return true;
+        }
+        should_emit_heartbeat(self.last_hb_mono_ns, now_mono_ns, interval_ns)
+    }
+
+    /// Records a persisted heartbeat record emitted at monotonic time `now_mono_ns`.
+    #[inline]
+    pub fn on_heartbeat(&mut self, now_mono_ns: u64) {
+        self.heartbeats_written = self.heartbeats_written.saturating_add(1);
+        self.last_hb_mono_ns = now_mono_ns;
+        self.has_heartbeat = true;
+    }
+}
+
+#[cfg(not(aeneas))]
+impl Default for WatcherCoverageCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +432,99 @@ mod tests {
         // Adding a lost packet disqualifies zero-loss sawtooth
         v.observe_loss();
         assert!(!v.is_zero_loss_sawtooth(3, 5_000));
+    }
+
+    #[test]
+    fn heartbeat_scheduling_bounds_and_disable() {
+        let interval = DEFAULT_HEARTBEAT_INTERVAL_NS;
+
+        // interval == 0 disables periodic heartbeats completely
+        assert!(!should_emit_heartbeat(0, 0, 0));
+        assert!(!should_emit_heartbeat(0, 1_000_000_000_000, 0));
+
+        // Before interval elapses -> false
+        assert!(!should_emit_heartbeat(0, 0, interval));
+        assert!(!should_emit_heartbeat(
+            1_000,
+            1_000 + interval - 1,
+            interval
+        ));
+
+        // Backward clock -> false (panic-free)
+        assert!(!should_emit_heartbeat(10_000_000_000, 5_000_000_000, 1_000));
+
+        // Exact boundary and after boundary -> true
+        assert!(should_emit_heartbeat(1_000, 1_000 + interval, interval));
+        assert!(should_emit_heartbeat(
+            1_000,
+            1_000 + interval + 5_000,
+            interval
+        ));
+
+        // Overflow-safe near u64::MAX
+        assert!(!should_emit_heartbeat(u64::MAX - 10, u64::MAX, 20));
+        assert!(should_emit_heartbeat(u64::MAX - 10, u64::MAX, 10));
+    }
+
+    #[test]
+    fn observation_lag_saturates_and_scales_cleanly() {
+        let ev = 1_795_215_707_250_000_000u64;
+        let obs = ev + 7_243_999_999u64;
+
+        assert_eq!(compute_observation_lag_ns(ev, obs), 7_243_999_999);
+        assert_eq!(compute_observation_lag_ms(ev, obs), 7_243);
+
+        // Zero lag when equal
+        assert_eq!(compute_observation_lag_ns(ev, ev), 0);
+        assert_eq!(compute_observation_lag_ms(ev, ev), 0);
+
+        // Saturates at 0 when observed clock precedes event timestamp
+        assert_eq!(compute_observation_lag_ns(obs, ev), 0);
+        assert_eq!(compute_observation_lag_ms(obs, ev), 0);
+
+        // Extreme boundary values stay overflow-free
+        assert_eq!(compute_observation_lag_ns(0, u64::MAX), u64::MAX);
+        assert_eq!(
+            compute_observation_lag_ms(0, u64::MAX),
+            u64::MAX / 1_000_000
+        );
+    }
+
+    #[test]
+    fn watcher_coverage_core_tracks_monotonic_state() {
+        let mut cov = WatcherCoverageCore::new();
+        assert_eq!(cov.conn_gen, 0);
+        assert_eq!(cov.last_event_unix_ns, 0);
+        assert!(!cov.has_heartbeat);
+
+        // Before first heartbeat, heartbeat_due is true iff interval > 0
+        assert!(!cov.heartbeat_due(0, 0));
+        assert!(cov.heartbeat_due(0, 1_000_000_000));
+
+        // Connect increments conn_gen monotonically
+        assert_eq!(cov.on_connect(), 1);
+        cov.on_heartbeat(100);
+        assert_eq!(cov.heartbeats_written, 1);
+        assert!(cov.has_heartbeat);
+        assert!(!cov.heartbeat_due(100 + 999_999_999, 1_000_000_000));
+        assert!(cov.heartbeat_due(100 + 1_000_000_000, 1_000_000_000));
+
+        // High-water event time never moves backward on out-of-order replays
+        cov.on_line();
+        cov.observe_event_time(1_795_215_712_000_000_000);
+        cov.on_hold(1_795_215_707_250_000_000);
+        assert_eq!(cov.lines_read, 1);
+        assert_eq!(cov.holds_seen, 1);
+        assert_eq!(cov.last_event_unix_ns, 1_795_215_712_000_000_000);
+
+        cov.on_hold(1_795_215_720_000_000_000);
+        cov.on_bookmark();
+        assert_eq!(cov.holds_seen, 2);
+        assert_eq!(cov.bookmarks_written, 1);
+        assert_eq!(cov.last_event_unix_ns, 1_795_215_720_000_000_000);
+
+        // Reconnect increments conn_gen again
+        assert_eq!(cov.on_connect(), 2);
+        assert_eq!(cov.conn_gen, 2);
     }
 }
