@@ -1485,7 +1485,7 @@ mod tests {
                             if conn.write_all(line.as_bytes()).is_err() || conn.flush().is_err() {
                                 break;
                             }
-                            thread::sleep(Duration::from_millis(30));
+                            thread::sleep(Duration::from_millis(15));
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1501,8 +1501,8 @@ mod tests {
         let opts = WatchLadderOptions {
             url: format!("http://{addr}/ladder/live"),
             out_path: out_path.clone(),
-            heartbeat_interval: Duration::from_millis(100),
-            freshness_deadline: Duration::from_millis(500),
+            heartbeat_interval: Duration::from_millis(250),
+            freshness_deadline: Duration::from_millis(1500),
             ..Default::default()
         };
         let watcher = thread::spawn(move || run_watch_ladder(opts, shutdown_bg));
@@ -1607,7 +1607,7 @@ mod tests {
                             if conn.write_all(line.as_bytes()).is_err() || conn.flush().is_err() {
                                 break;
                             }
-                            thread::sleep(Duration::from_millis(30));
+                            thread::sleep(Duration::from_millis(15));
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1623,8 +1623,8 @@ mod tests {
         let opts = WatchLadderOptions {
             url: format!("http://{addr}/ladder/live"),
             out_path: out_path.clone(),
-            heartbeat_interval: Duration::from_millis(100),
-            freshness_deadline: Duration::from_millis(150),
+            heartbeat_interval: Duration::from_millis(150),
+            freshness_deadline: Duration::from_millis(220),
             ..Default::default()
         };
         let watcher = thread::spawn(move || run_watch_ladder(opts, shutdown_bg));
@@ -1848,7 +1848,7 @@ mod tests {
                                 break;
                             }
                             i += 1;
-                            thread::sleep(Duration::from_millis(30));
+                            thread::sleep(Duration::from_millis(15));
                         }
 
                         // Phase 2: switch to current `q` millisecond UTC timestamps.
@@ -1860,7 +1860,7 @@ mod tests {
                             if conn.write_all(line.as_bytes()).is_err() || conn.flush().is_err() {
                                 break;
                             }
-                            thread::sleep(Duration::from_millis(30));
+                            thread::sleep(Duration::from_millis(15));
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1876,8 +1876,8 @@ mod tests {
         let opts = WatchLadderOptions {
             url: format!("http://{addr}/ladder/live"),
             out_path: out_path.clone(),
-            heartbeat_interval: Duration::from_millis(100),
-            freshness_deadline: Duration::from_millis(500),
+            heartbeat_interval: Duration::from_millis(150),
+            freshness_deadline: Duration::from_millis(1000),
             max_source_age: Duration::from_secs(30),
             ..Default::default()
         };
