@@ -1002,6 +1002,13 @@ fn sink_kernel_rx_timestamps_and_wire_burst_attribution() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         assert!(burst_ev["kernel_rx_unix_ns"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(burst_ev["kernel_ts_count"].as_u64(), Some(4));
+        assert!(
+            burst_ev["kernel_burst_span_us"]
+                .as_f64()
+                .is_some_and(|v| (0.0..5_000.0).contains(&v)),
+            "wire burst should report full-range kernel_burst_span_us: {burst_ev}"
+        );
         assert!(
             burst_ev["rx_queue_delay_us"].as_f64().unwrap_or(99_999.0) < 2_500.0,
             "wire burst should have low kernel-to-userspace queue delay: {burst_ev}"
@@ -1295,13 +1302,17 @@ fn tx_log_streams_every_packet_and_correlates_with_sink_loopback() {
     );
     let md = String::from_utf8_lossy(&corr_md_out.stdout);
     assert!(
-        md.contains("WireBurstH3")
-            && md.contains("WireLossH4")
+        md.contains("VerifiedPathHold")
+            && md.contains("ConfirmedSendLoss")
+            && md.contains("SenderGap")
+            && md.contains("AppObservedBurst")
             && md.contains("RxSocketDrop")
             && md.contains("ClockStep")
             && md.contains("UnmatchedTx")
             && md.contains("RecoveredReorder")
             && md.contains("UnverifiedRxGap")
+            && !md.contains("WireBurstH3")
+            && !md.contains("WireLossH4")
     );
 }
 
@@ -1329,13 +1340,13 @@ fn correlate_py_synthetic_fault_injection_covers_all_six_classes() {
     ));
     fs::write(&tx_log_path, tx_lines.join("\n") + "\n").expect("write synth tx");
 
-    // Inject RX events covering all 6 attribution classes:
+    // Inject RX events covering all 6 core classes:
     // 1. Clean (seq 10)
     // 2. LateTx (seq 20 -> matches TX send_late_us=8500)
     // 3. VmReadDelay (seq 30 -> kernel_rx_unix_ns 9ms before unix_ns)
     // 4. RxSocketDrop (seq 40 -> so_rxq_ovfl=2 overrides missing_seq & rx_gap)
-    // 5. WireBurstH3 (seq 45 -> compressed burst, 0% loss, clean TX & VM)
-    // 6. WireLossH4 (missing_seq 50..=51 + following rx_long_gap at seq 52)
+    // 5. VerifiedPathHold (seq 45 -> full-range kernel-verified compressed burst, 0% loss, clean TX & VM)
+    // 6. ConfirmedSendLoss (missing_seq 50..=51 + following rx_long_gap at seq 52)
     let rx_lines = [
         format!(
             r#"{{"event":"rx_packet","session_id":{sid},"seq":10,"unix_ns":{},"rx_delta_us":2510,"utc":"2026-12-08T12:00:00.025000000Z"}}"#,
@@ -1355,7 +1366,7 @@ fn correlate_py_synthetic_fault_injection_covers_all_six_classes() {
             sid + 40 * interval_ns
         ),
         format!(
-            r#"{{"event":"rx_burst","seq":45,"from_seq":42,"to_seq":46,"burst_count":5,"tx_span_us":12500.0,"burst_span_us":800.0,"unix_ns":{},"utc":"2026-12-08T12:00:00.112500000Z"}}"#,
+            r#"{{"event":"rx_burst","seq":45,"from_seq":42,"to_seq":46,"burst_count":5,"tx_span_us":12500.0,"burst_span_us":800.0,"kernel_burst_span_us":800.0,"kernel_ts_count":5,"unix_ns":{},"utc":"2026-12-08T12:00:00.112500000Z"}}"#,
             sid + 45 * interval_ns
         ),
         format!(
@@ -1388,22 +1399,36 @@ fn correlate_py_synthetic_fault_injection_covers_all_six_classes() {
     );
     let res: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
     assert_eq!(res["mode"].as_str(), Some("sequence_matched"));
+    assert_eq!(
+        res["attribution_scope"].as_str(),
+        Some("end_to_end_tx_rx_observation")
+    );
     assert_eq!(res["matched_by_seq"].as_u64(), Some(7));
     assert_eq!(res["unmatched_rx_events"].as_u64(), Some(0));
+    assert_eq!(
+        res["confirmed_sent_unrecovered_missing_pkts"].as_u64(),
+        Some(2)
+    );
+    assert_eq!(
+        res["unknown_send_unrecovered_missing_pkts"].as_u64(),
+        Some(0)
+    );
 
     let counts = &res["attribution_counts"];
     assert_eq!(counts["Clean"].as_u64(), Some(1));
     assert_eq!(counts["LateTx"].as_u64(), Some(1));
+    assert_eq!(counts["SenderGap"].as_u64(), Some(0));
     assert_eq!(counts["VmReadDelay"].as_u64(), Some(1));
     assert_eq!(counts["RxSocketDrop"].as_u64(), Some(1));
-    assert_eq!(counts["WireBurstH3"].as_u64(), Some(1));
-    assert_eq!(counts["WireLossH4"].as_u64(), Some(2));
+    assert_eq!(counts["VerifiedPathHold"].as_u64(), Some(1));
+    assert_eq!(counts["ConfirmedSendLoss"].as_u64(), Some(2));
     assert_eq!(counts["ClockStep"].as_u64(), Some(0));
     assert_eq!(counts["UnmatchedTx"].as_u64(), Some(0));
     assert_eq!(counts["RecoveredReorder"].as_u64(), Some(0));
+    assert_eq!(counts["AppObservedBurst"].as_u64(), Some(0));
     assert_eq!(counts["UnverifiedRxGap"].as_u64(), Some(0));
 
-    // Also verify backwards-compatible legacy UTC mode (--rx-events alias).
+    // Also verify backwards-compatible legacy UTC association mode (--rx-events alias).
     let legacy_out = Command::new("python3")
         .args([
             &correlate_py,
@@ -1420,8 +1445,21 @@ fn correlate_py_synthetic_fault_injection_covers_all_six_classes() {
     );
     let legacy: serde_json::Value =
         serde_json::from_slice(&legacy_out.stdout).expect("legacy json");
+    assert_eq!(legacy["mode"].as_str(), Some("utc_association"));
     assert_eq!(legacy["rx_missing_events"].as_u64(), Some(1));
     assert_eq!(legacy["rx_burst_count"].as_u64(), Some(1));
+    assert_eq!(
+        legacy["rx_burst_breakdown"]["kernel_verified_burst"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        legacy["confirmed_sent_unrecovered_missing_pkts"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        legacy["unknown_send_unrecovered_missing_pkts"].as_u64(),
+        Some(2)
+    );
 }
 
 #[test]
@@ -1516,8 +1554,10 @@ fn correlate_py_hardened_classes_block_clock_step_unmatched_unverified_and_recov
     assert_eq!(counts["UnverifiedRxGap"].as_u64(), Some(1));
     assert_eq!(counts["UnmatchedTx"].as_u64(), Some(1));
     assert_eq!(counts["RecoveredReorder"].as_u64(), Some(1));
-    assert_eq!(counts["WireBurstH3"].as_u64(), Some(0));
-    assert_eq!(counts["WireLossH4"].as_u64(), Some(0));
+    assert_eq!(counts["SenderGap"].as_u64(), Some(0));
+    assert_eq!(counts["AppObservedBurst"].as_u64(), Some(0));
+    assert_eq!(counts["VerifiedPathHold"].as_u64(), Some(0));
+    assert_eq!(counts["ConfirmedSendLoss"].as_u64(), Some(0));
     assert_eq!(seq_json["reconciled_missing_pkts"].as_u64(), Some(1));
     assert_eq!(seq_json["unrecovered_missing_pkts"].as_u64(), Some(0));
 
@@ -1541,6 +1581,7 @@ fn correlate_py_hardened_classes_block_clock_step_unmatched_unverified_and_recov
     );
     let utc_json: serde_json::Value =
         serde_json::from_slice(&utc_out.stdout).expect("parse hardened utc json");
+    assert_eq!(utc_json["mode"].as_str(), Some("utc_association"));
     assert_eq!(utc_json["rx_unrecovered_missing_pkts"].as_u64(), Some(0));
     assert_eq!(utc_json["rx_recovered_missing_pkts"].as_u64(), Some(1));
     assert_eq!(
@@ -1552,15 +1593,235 @@ fn correlate_py_hardened_classes_block_clock_step_unmatched_unverified_and_recov
         Some(1)
     );
     assert_eq!(
-        utc_json["rx_long_gap_breakdown"]["zero_loss_network_hold"].as_u64(),
+        utc_json["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"].as_u64(),
         Some(1)
     );
     let sc = &utc_json["stall_classifications"];
     assert_eq!(sc["clock_step_artifact"].as_u64(), Some(1));
-    assert_eq!(sc["unverified_rx_gap"].as_u64(), Some(1));
-    assert_eq!(sc["recovered_reorder"].as_u64(), Some(1));
-    assert_eq!(sc["path_drop_with_loss"].as_u64(), Some(0));
-    assert_eq!(sc["zero_loss_hold_or_burst"].as_u64(), Some(0));
+    assert_eq!(sc["unverified_rx_gap_association"].as_u64(), Some(1));
+    assert_eq!(sc["recovered_reorder_association"].as_u64(), Some(1));
+    assert_eq!(sc["unverified_rx_hole_association"].as_u64(), Some(0));
+    assert_eq!(
+        sc["kernel_verified_hold_or_burst_association"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(sc["app_observed_burst_association"].as_u64(), Some(0));
+}
+
+#[test]
+fn correlate_py_residuals_a_b_c_end_to_end_sequence_and_utc_modes() {
+    let dir = TempDir::new().expect("tempdir");
+    let tx_log_path = dir.path().join("residuals-tx.jsonl");
+    let rx_log_path = dir.path().join("residuals-rx.jsonl");
+    let stalls_path = dir.path().join("residuals-stalls.jsonl");
+
+    let sid: u64 = 707;
+    let base_ns: u64 = 1_765_500_000_000_000_000;
+    let interval_ns: u64 = 2_500_000;
+
+    // Build TX records 0..140, omitting seq 52 (Residual C partial hole [51, 52]),
+    // injecting a 50ms sender pause between seq 9 and 10 (send_late_us=20 -> Residual A),
+    // and a borderline 4.5ms sender spacing between seq 14 and 15 (send_late_us=20).
+    // Space independent events >16 sequences apart so preceding-hole lookback stays isolated.
+    let mut tx_lines = Vec::new();
+    let mut seq_time_ns: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    let mut cur_ns = base_ns;
+    for seq in 0..140u64 {
+        if seq == 10 {
+            cur_ns += 50_000_000; // 50 ms sender pause
+        } else if seq == 15 {
+            cur_ns += 4_500_000; // 4.5 ms borderline TX delta
+        } else if seq > 0 {
+            cur_ns += interval_ns;
+        }
+        seq_time_ns.insert(seq, cur_ns);
+        if seq == 52 {
+            continue; // Intentionally absent from TX log for Residual C!
+        }
+        let actual = cur_ns + 20_000;
+        tx_lines.push(format!(
+            r#"{{"seq":{seq},"session_id":{sid},"scheduled_unix_ns":{cur_ns},"actual_unix_ns":{actual},"send_late_us":20,"payload_bytes":41,"dscp":8}}"#
+        ));
+    }
+    tx_lines.push(format!(
+        r#"{{"summary":{{"session_id":{sid},"interval_us":2500.0,"packets_sent":139}}}}"#
+    ));
+    fs::write(&tx_log_path, tx_lines.join("\n") + "\n").expect("write residuals tx");
+
+    let t10 = seq_time_ns[&10];
+    let t15 = seq_time_ns[&15];
+    let t25 = seq_time_ns[&25];
+    let t35 = seq_time_ns[&35];
+    let t53 = seq_time_ns[&53];
+    let t75 = seq_time_ns[&75];
+    let t100 = seq_time_ns[&100];
+    let t124 = seq_time_ns[&124];
+
+    let rx_lines = [
+        // Residual A1: 50ms sender pause + 50ms kernel RX gap -> SenderGap / host_tx_gap
+        format!(
+            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":10,"unix_ns":{t10},"userspace_rx_unix_ns":{t10},"rx_gap_us":50000.0,"kernel_rx_gap_us":50000.0,"tx_gap_us":50000.0,"rx_queue_delay_us":35.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
+        ),
+        // Residual A2: borderline tx_delta=4500, rx_delta=5100 (added 600 <= 2500) -> UnverifiedRxGap
+        format!(
+            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":15,"unix_ns":{t15},"userspace_rx_unix_ns":{t15},"rx_gap_us":5100.0,"kernel_rx_gap_us":5100.0,"tx_gap_us":4500.0,"rx_queue_delay_us":35.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
+        ),
+        // Residual B1: userspace burst with only single kernel_rx_gap_us=100 (no kernel_burst_span_us) -> AppObservedBurst
+        format!(
+            r#"{{"event":"rx_burst","wire_session_id":{sid},"seq":25,"from_seq":25,"to_seq":28,"burst_count":4,"tx_span_us":7500.0,"burst_span_us":200.0,"kernel_rx_gap_us":100.0,"unix_ns":{t25},"rx_queue_delay_us":30.0,"rx_socket_drops":0,"attribution":"wire_burst"}}"#
+        ),
+        // Residual B2: incomplete kernel coverage (kernel_ts_count=2 < burst_count=4) -> AppObservedBurst
+        format!(
+            r#"{{"event":"rx_burst","wire_session_id":{sid},"seq":35,"from_seq":35,"to_seq":38,"burst_count":4,"tx_span_us":7500.0,"burst_span_us":200.0,"kernel_burst_span_us":200.0,"kernel_ts_count":2,"unix_ns":{t35},"rx_queue_delay_us":30.0,"rx_socket_drops":0,"attribution":"wire_burst"}}"#
+        ),
+        // Residual C: missing_seq [51, 52] with TX only for 51 (52 absent) -> UnmatchedTx (seq) / unverified_rx_hole_association (UTC)
+        format!(
+            r#"{{"event":"missing_seq","wire_session_id":{sid},"seq":53,"from_seq":51,"to_seq":52,"missing_count":2,"unix_ns":{t53},"rx_queue_delay_us":25.0,"rx_socket_drops":0,"attribution":"wire_loss"}}"#
+        ),
+        // Positive Control 1: 3-packet full-range kernel-verified burst -> VerifiedPathHold
+        format!(
+            r#"{{"event":"rx_burst","wire_session_id":{sid},"seq":75,"from_seq":75,"to_seq":77,"burst_count":3,"tx_span_us":5000.0,"burst_span_us":200.0,"kernel_burst_span_us":200.0,"kernel_ts_count":3,"unix_ns":{t75},"rx_queue_delay_us":25.0,"rx_socket_drops":0,"attribution":"wire_burst"}}"#
+        ),
+        // Positive Control 2: clean TX 2500us + 50ms kernel RX gap -> VerifiedPathHold
+        format!(
+            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":100,"unix_ns":{t100},"userspace_rx_unix_ns":{t100},"rx_gap_us":50000.0,"kernel_rx_gap_us":50000.0,"tx_gap_us":2500.0,"rx_queue_delay_us":25.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
+        ),
+        // Positive Control 3: fully covered missing hole [122, 123] (both in TX log) -> ConfirmedSendLoss
+        format!(
+            r#"{{"event":"missing_seq","wire_session_id":{sid},"seq":124,"from_seq":122,"to_seq":123,"missing_count":2,"unix_ns":{t124},"rx_queue_delay_us":25.0,"rx_socket_drops":0,"attribution":"wire_loss"}}"#
+        ),
+    ];
+    fs::write(&rx_log_path, rx_lines.join("\n") + "\n").expect("write residuals rx");
+
+    let stall_lines: Vec<String> = [t10, t15, t25, t35, t53, t75, t100, t124]
+        .iter()
+        .map(|ts| {
+            format!(
+                r#"{{"start_unix_ns":{ts},"end_unix_ns":{},"peak_ms":50.0}}"#,
+                ts + 200_000
+            )
+        })
+        .collect();
+    fs::write(&stalls_path, stall_lines.join("\n") + "\n").expect("write residuals stalls");
+
+    let correlate_py = format!("{}/../../tools/correlate.py", env!("CARGO_MANIFEST_DIR"));
+
+    // 1. Sequence-matched mode
+    let seq_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--tx-log",
+            tx_log_path.to_str().unwrap(),
+            "--rx-log",
+            rx_log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py residuals seq");
+    assert!(
+        seq_out.status.success(),
+        "correlate.py residuals seq failed: {}",
+        String::from_utf8_lossy(&seq_out.stderr)
+    );
+    let seq_json: serde_json::Value =
+        serde_json::from_slice(&seq_out.stdout).expect("parse residuals seq json");
+    assert_eq!(seq_json["mode"].as_str(), Some("sequence_matched"));
+    assert_eq!(
+        seq_json["attribution_scope"].as_str(),
+        Some("end_to_end_tx_rx_observation")
+    );
+    // Hole [51, 52] has 1 confirmed (51) + 1 unknown (52); hole [122, 123] has 2 confirmed -> 3 confirmed, 1 unknown.
+    assert_eq!(seq_json["unrecovered_missing_pkts"].as_u64(), Some(4));
+    assert_eq!(
+        seq_json["confirmed_sent_unrecovered_missing_pkts"].as_u64(),
+        Some(3)
+    );
+    assert_eq!(
+        seq_json["unknown_send_unrecovered_missing_pkts"].as_u64(),
+        Some(1)
+    );
+
+    let sc_seq = &seq_json["attribution_counts"];
+    assert_eq!(sc_seq["SenderGap"].as_u64(), Some(1));
+    assert_eq!(sc_seq["UnverifiedRxGap"].as_u64(), Some(1));
+    assert_eq!(sc_seq["AppObservedBurst"].as_u64(), Some(2));
+    assert_eq!(sc_seq["UnmatchedTx"].as_u64(), Some(1));
+    assert_eq!(sc_seq["VerifiedPathHold"].as_u64(), Some(2));
+    assert_eq!(sc_seq["ConfirmedSendLoss"].as_u64(), Some(1));
+    assert_eq!(seq_json["events"][0]["added_rx_gap_us"].as_u64(), Some(0));
+    assert_eq!(
+        seq_json["events"][4]["tx_coverage"].as_str(),
+        Some("partial")
+    );
+    assert_eq!(
+        seq_json["events"][7]["tx_coverage"].as_str(),
+        Some("complete")
+    );
+
+    // 2. UTC association mode (small pad_ms=1 so adjacent events stay isolated per stall)
+    let utc_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--rx-events",
+            rx_log_path.to_str().unwrap(),
+            "--stalls",
+            stalls_path.to_str().unwrap(),
+            "--pad-ms",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py residuals utc");
+    assert!(
+        utc_out.status.success(),
+        "correlate.py residuals utc failed: {}",
+        String::from_utf8_lossy(&utc_out.stderr)
+    );
+    let utc_json: serde_json::Value =
+        serde_json::from_slice(&utc_out.stdout).expect("parse residuals utc json");
+    assert_eq!(utc_json["mode"].as_str(), Some("utc_association"));
+    assert_eq!(
+        utc_json["attribution_scope"].as_str(),
+        Some("utc_window_association_without_per_packet_tx_log")
+    );
+    assert_eq!(
+        utc_json["confirmed_sent_unrecovered_missing_pkts"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        utc_json["unknown_send_unrecovered_missing_pkts"].as_u64(),
+        Some(4)
+    );
+    assert_eq!(
+        utc_json["rx_long_gap_breakdown"]["host_tx_attributed"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        utc_json["rx_long_gap_breakdown"]["unverified_rx_gap"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        utc_json["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        utc_json["rx_burst_breakdown"]["app_observed_burst"].as_u64(),
+        Some(2)
+    );
+    assert_eq!(
+        utc_json["rx_burst_breakdown"]["kernel_verified_burst"].as_u64(),
+        Some(1)
+    );
+
+    let sc_utc = &utc_json["stall_classifications"];
+    assert_eq!(sc_utc["host_tx_gap"].as_u64(), Some(1));
+    assert_eq!(sc_utc["unverified_rx_gap_association"].as_u64(), Some(1));
+    assert_eq!(sc_utc["app_observed_burst_association"].as_u64(), Some(2));
+    assert_eq!(sc_utc["unverified_rx_hole_association"].as_u64(), Some(2));
+    assert_eq!(
+        sc_utc["kernel_verified_hold_or_burst_association"].as_u64(),
+        Some(2)
+    );
 }
 
 #[test]

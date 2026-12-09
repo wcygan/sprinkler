@@ -84,23 +84,25 @@ structure bimodal.WatcherCoverageCore where
   source_advances_at_last_hb : Std.U64
 
 /-- [sprinkler_core::correlate::AttributionClass]
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 31:0-42:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 35:0-48:1
     Visibility: public -/
 @[discriminant isize]
 inductive correlate.AttributionClass where
 | Clean : correlate.AttributionClass
-| LateTx : correlate.AttributionClass
-| VmReadDelay : correlate.AttributionClass
-| ClockStep : correlate.AttributionClass
 | RxSocketDrop : correlate.AttributionClass
+| ClockStep : correlate.AttributionClass
+| LateTx : correlate.AttributionClass
+| SenderGap : correlate.AttributionClass
+| VmReadDelay : correlate.AttributionClass
 | UnmatchedTx : correlate.AttributionClass
 | RecoveredReorder : correlate.AttributionClass
+| AppObservedBurst : correlate.AttributionClass
 | UnverifiedRxGap : correlate.AttributionClass
-| WireBurstH3 : correlate.AttributionClass
-| WireLossH4 : correlate.AttributionClass
+| ConfirmedSendLoss : correlate.AttributionClass
+| VerifiedPathHold : correlate.AttributionClass
 
 /-- [sprinkler_core::correlate::CorrelateThresholds]
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 46:0-57:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 52:0-64:1
     Visibility: public -/
 structure correlate.CorrelateThresholds where
   expected_interval_us : Std.U64
@@ -109,18 +111,23 @@ structure correlate.CorrelateThresholds where
   vm_queue_threshold_us : Std.U64
 
 /-- [sprinkler_core::correlate::CorrelateSample]
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 61:0-80:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 68:0-98:1
     Visibility: public -/
 structure correlate.CorrelateSample where
   send_late_us : Std.U64
+  tx_delta_us : Std.U64
+  tx_delta_known : Bool
   rx_delta_us : Std.U64
   rx_queue_delay_us : Std.U64
   missing_seq : Std.U64
+  unconfirmed_missing_seq : Std.U64
   recovered_seq : Std.U64
   rx_socket_drops : Std.U64
   rx_clock_step : Bool
   tx_matched : Bool
-  verified_wire_timing : Bool
+  verified_kernel_gap : Bool
+  verified_kernel_burst : Bool
+  app_burst_observed : Bool
 
 /-- [sprinkler_core::guardrails::PayloadModeCore]
     Source: 'crates/sprinkler-core/src/guardrails.rs', lines 13:0-16:1

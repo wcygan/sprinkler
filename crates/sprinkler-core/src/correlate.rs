@@ -4,7 +4,8 @@
 //! integer microsecond/nanosecond arithmetic with saturating operations, and no closures
 //! or iterators.
 
-/// Deterministic attribution class for a sequence-matched TX/RX observation.
+/// Strictly observational deterministic attribution class for a sequence-matched
+/// TX/RX observation.
 ///
 /// Precedence (highest to lowest) eliminates local/host measurement confounds and
 /// indeterminate/unverified observations before attributing an event to the network path:
@@ -13,32 +14,37 @@
 ///    (`rx_clock_step == true`)
 /// 3. `LateTx`: matched sender host paused/slipped past deadline
 ///    (`tx_matched && send_late_us > tx_late_threshold_us`)
-/// 4. `VmReadDelay`: receiver host stalled between kernel timestamp and userspace read
+/// 4. `SenderGap`: matched consecutive sender inter-send spacing exceeded threshold
+///    (`tx_matched && tx_delta_known && is_sender_gap(tx_delta_us, thresholds)`)
+/// 5. `VmReadDelay`: receiver host stalled between kernel timestamp and userspace read
 ///    (`rx_queue_delay_us > vm_queue_threshold_us`)
-/// 5. `UnmatchedTx`: anomalous RX gap or missing sequence with no matching TX record
-///    (`!tx_matched && (missing_seq > 0 || rx_delta_us > rx_gap_threshold_us)`)
-/// 6. `WireLossH4`: clean matched TX & clean RX host, with unrecovered missing sequences
-///    after drain (`missing_seq > 0`)
-/// 7. `RecoveredReorder`: apparent hole fully recovered after drain without a verified
-///    compressed burst (`recovered_seq > 0 && !verified_wire_timing`)
-/// 8. `WireBurstH3` / `UnverifiedRxGap`: clean matched TX, clean RX host, zero unrecovered
-///    loss, and `rx_delta_us > rx_gap_threshold_us` -> `WireBurstH3` iff
-///    `verified_wire_timing`, else `UnverifiedRxGap`
-/// 9. `RecoveredReorder`: remaining recovered hole with within-threshold RX delta
-///    (`recovered_seq > 0`)
-/// 10. `Clean`: all measurements within thresholds
+/// 6. `UnmatchedTx`: missing sequences without confirmed TX send records, or anomalous RX
+///    observation with no matching TX record
+/// 7. `ConfirmedSendLoss`: clean matched TX & clean RX host with unrecovered missing
+///    sequences that all have confirmed TX send records (`missing_seq > 0`)
+/// 8. `VerifiedPathHold`: clean matched TX with known TX spacing, clean RX host, zero
+///    unrecovered loss, and either full-range kernel burst compression or a verified
+///    kernel RX gap with confirmed added delay beyond sender spacing
+/// 9. `RecoveredReorder`: apparent hole fully recovered after drain (`recovered_seq > 0`)
+/// 10. `AppObservedBurst`: userspace-observed compressed arrival without full-range kernel
+///     verification (`app_burst_observed == true`)
+/// 11. `UnverifiedRxGap`: elevated RX inter-arrival delta without verified path-hold proof
+///     (`rx_delta_us > rx_gap_threshold_us`)
+/// 12. `Clean`: all measurements within thresholds
 #[cfg_attr(not(aeneas), derive(Debug, Clone, Copy, PartialEq, Eq))]
 pub enum AttributionClass {
     Clean,
-    LateTx,
-    VmReadDelay,
-    ClockStep,
     RxSocketDrop,
+    ClockStep,
+    LateTx,
+    SenderGap,
+    VmReadDelay,
     UnmatchedTx,
     RecoveredReorder,
+    AppObservedBurst,
     UnverifiedRxGap,
-    WireBurstH3,
-    WireLossH4,
+    ConfirmedSendLoss,
+    VerifiedPathHold,
 }
 
 /// Thresholds (in microseconds) governing sequence-matched attribution.
@@ -46,10 +52,11 @@ pub enum AttributionClass {
 pub struct CorrelateThresholds {
     /// Expected TX pacing interval in microseconds (e.g. `2500` for `2.5ms`).
     pub expected_interval_us: u64,
-    /// Maximum clean TX send lateness (`send_late_us > tx_late_threshold_us` -> `LateTx`).
+    /// Maximum clean TX send lateness (`send_late_us > tx_late_threshold_us` -> `LateTx`,
+    /// and `tx_delta_us > expected_interval_us + tx_late_threshold_us` -> `SenderGap`).
     pub tx_late_threshold_us: u64,
     /// Minimum RX inter-arrival delta treated as an anomalous hold
-    /// (`rx_delta_us > rx_gap_threshold_us` -> `WireBurstH3` when verified and no host/loss fault).
+    /// (`rx_delta_us > rx_gap_threshold_us`).
     pub rx_gap_threshold_us: u64,
     /// Maximum clean receiver kernel-to-userspace queue delay
     /// (`rx_queue_delay_us > vm_queue_threshold_us` -> `VmReadDelay`).
@@ -61,12 +68,18 @@ pub struct CorrelateThresholds {
 pub struct CorrelateSample {
     /// Sender lateness relative to scheduled deadline (`(actual - scheduled) / 1000`, us).
     pub send_late_us: u64,
+    /// Matched consecutive sender inter-send spacing in microseconds.
+    pub tx_delta_us: u64,
+    /// `true` iff `tx_delta_us` is backed by matched TX records spanning the event.
+    pub tx_delta_known: bool,
     /// Receiver inter-arrival delta in microseconds.
     pub rx_delta_us: u64,
     /// Receiver kernel-to-userspace queue delay in microseconds (`0` if unavailable).
     pub rx_queue_delay_us: u64,
-    /// Number of unrecovered missing sequence numbers immediately preceding/at this event.
+    /// Unrecovered missing sequence numbers with confirmed TX send records.
     pub missing_seq: u64,
+    /// Unrecovered missing sequence numbers without confirmed TX send records.
+    pub unconfirmed_missing_seq: u64,
     /// Number of previously missing sequence numbers fully recovered after drain.
     pub recovered_seq: u64,
     /// Receiver kernel socket drop counter delta (`SO_RXQ_OVFL`, `0` if unavailable).
@@ -75,43 +88,13 @@ pub struct CorrelateSample {
     pub rx_clock_step: bool,
     /// Whether this RX observation matched a TX log record by `(session_id, seq)`.
     pub tx_matched: bool,
-    /// Whether wire timing was independently verified (compressed burst or valid kernel RX gap).
-    pub verified_wire_timing: bool,
-}
-
-/// Classifies a sequence-matched TX/RX sample into a deterministic attribution class.
-#[inline]
-pub fn classify_event(
-    sample: &CorrelateSample,
-    thresholds: &CorrelateThresholds,
-) -> AttributionClass {
-    if sample.rx_socket_drops > 0 {
-        AttributionClass::RxSocketDrop
-    } else if sample.rx_clock_step {
-        AttributionClass::ClockStep
-    } else if sample.tx_matched && sample.send_late_us > thresholds.tx_late_threshold_us {
-        AttributionClass::LateTx
-    } else if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us {
-        AttributionClass::VmReadDelay
-    } else if !sample.tx_matched
-        && (sample.missing_seq > 0 || sample.rx_delta_us > thresholds.rx_gap_threshold_us)
-    {
-        AttributionClass::UnmatchedTx
-    } else if sample.missing_seq > 0 {
-        AttributionClass::WireLossH4
-    } else if sample.recovered_seq > 0 && !sample.verified_wire_timing {
-        AttributionClass::RecoveredReorder
-    } else if sample.rx_delta_us > thresholds.rx_gap_threshold_us {
-        if sample.verified_wire_timing {
-            AttributionClass::WireBurstH3
-        } else {
-            AttributionClass::UnverifiedRxGap
-        }
-    } else if sample.recovered_seq > 0 {
-        AttributionClass::RecoveredReorder
-    } else {
-        AttributionClass::Clean
-    }
+    /// Valid kernel RX gap confirmed on a gap event, with no clock step.
+    pub verified_kernel_gap: bool,
+    /// Valid full-range kernel burst compression across all `burst_count >= 3` packets,
+    /// with no clock step.
+    pub verified_kernel_burst: bool,
+    /// Userspace-observed compressed arrival without full-range kernel verification.
+    pub app_burst_observed: bool,
 }
 
 /// Computes TX send lateness in microseconds from actual and scheduled nanosecond timestamps,
@@ -146,57 +129,160 @@ pub fn is_compressed_burst(tx_span_us: u64, rx_span_us: u64, packet_count: u64) 
     rx_span_us <= tx_span_us / 4
 }
 
+/// Computes additional inter-arrival spacing introduced beyond matched sender spacing
+/// (`rx_delta_us - tx_delta_us`), saturating at `0`.
+#[inline]
+pub fn compute_added_rx_gap_us(rx_delta_us: u64, tx_delta_us: u64) -> u64 {
+    rx_delta_us.saturating_sub(tx_delta_us)
+}
+
+/// Computes the minimum added delay above sender spacing required to confirm an added RX gap
+/// (`rx_gap_threshold_us - expected_interval_us`), saturating at `0`.
+#[inline]
+pub fn added_gap_threshold_us(thresholds: &CorrelateThresholds) -> u64 {
+    thresholds
+        .rx_gap_threshold_us
+        .saturating_sub(thresholds.expected_interval_us)
+}
+
+/// Returns `true` when matched sender inter-send spacing exceeds the expected pacing interval
+/// plus the TX lateness allowance (`tx_delta_us > expected_interval_us + tx_late_threshold_us`).
+#[inline]
+pub fn is_sender_gap(tx_delta_us: u64, thresholds: &CorrelateThresholds) -> bool {
+    tx_delta_us
+        > thresholds
+            .expected_interval_us
+            .saturating_add(thresholds.tx_late_threshold_us)
+}
+
+/// Returns `true` when receiver spacing strictly exceeds sender spacing by more than
+/// `added_gap_threshold_us(thresholds)`.
+#[inline]
+pub fn has_confirmed_added_rx_gap(
+    rx_delta_us: u64,
+    tx_delta_us: u64,
+    thresholds: &CorrelateThresholds,
+) -> bool {
+    rx_delta_us > tx_delta_us
+        && compute_added_rx_gap_us(rx_delta_us, tx_delta_us) > added_gap_threshold_us(thresholds)
+}
+
+/// Returns `true` when the observation carries verified kernel timing plus known matched TX
+/// spacing proving an in-path hold (either full-range kernel burst compression or a verified
+/// kernel RX gap exceeding both the RX gap threshold and the added-delay threshold).
+#[inline]
+pub fn has_verified_path_hold(sample: &CorrelateSample, thresholds: &CorrelateThresholds) -> bool {
+    if !sample.tx_delta_known {
+        return false;
+    }
+    if sample.verified_kernel_burst {
+        return true;
+    }
+    sample.verified_kernel_gap
+        && sample.rx_delta_us > thresholds.rx_gap_threshold_us
+        && has_confirmed_added_rx_gap(sample.rx_delta_us, sample.tx_delta_us, thresholds)
+}
+
+/// Classifies a sequence-matched TX/RX sample into a deterministic attribution class.
+#[inline]
+pub fn classify_event(
+    sample: &CorrelateSample,
+    thresholds: &CorrelateThresholds,
+) -> AttributionClass {
+    if sample.rx_socket_drops > 0 {
+        AttributionClass::RxSocketDrop
+    } else if sample.rx_clock_step {
+        AttributionClass::ClockStep
+    } else if sample.tx_matched && sample.send_late_us > thresholds.tx_late_threshold_us {
+        AttributionClass::LateTx
+    } else if sample.tx_matched
+        && sample.tx_delta_known
+        && is_sender_gap(sample.tx_delta_us, thresholds)
+    {
+        AttributionClass::SenderGap
+    } else if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us {
+        AttributionClass::VmReadDelay
+    } else if sample.unconfirmed_missing_seq > 0
+        || (!sample.tx_matched
+            && (sample.missing_seq > 0
+                || sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                || sample.app_burst_observed
+                || sample.verified_kernel_burst
+                || sample.verified_kernel_gap))
+    {
+        AttributionClass::UnmatchedTx
+    } else if sample.missing_seq > 0 {
+        AttributionClass::ConfirmedSendLoss
+    } else if has_verified_path_hold(sample, thresholds) {
+        AttributionClass::VerifiedPathHold
+    } else if sample.recovered_seq > 0 {
+        AttributionClass::RecoveredReorder
+    } else if sample.app_burst_observed {
+        AttributionClass::AppObservedBurst
+    } else if sample.rx_delta_us > thresholds.rx_gap_threshold_us {
+        AttributionClass::UnverifiedRxGap
+    } else {
+        AttributionClass::Clean
+    }
+}
+
 /// Returns `true` if the attribution class implicates the network path
-/// (`WireBurstH3` or `WireLossH4`).
+/// (`VerifiedPathHold` or `ConfirmedSendLoss`).
 #[inline]
 pub fn is_wire_attributed(class: AttributionClass) -> bool {
     match class {
-        AttributionClass::WireBurstH3 => true,
-        AttributionClass::WireLossH4 => true,
+        AttributionClass::VerifiedPathHold => true,
+        AttributionClass::ConfirmedSendLoss => true,
         AttributionClass::Clean => false,
-        AttributionClass::LateTx => false,
-        AttributionClass::VmReadDelay => false,
-        AttributionClass::ClockStep => false,
         AttributionClass::RxSocketDrop => false,
+        AttributionClass::ClockStep => false,
+        AttributionClass::LateTx => false,
+        AttributionClass::SenderGap => false,
+        AttributionClass::VmReadDelay => false,
         AttributionClass::UnmatchedTx => false,
         AttributionClass::RecoveredReorder => false,
+        AttributionClass::AppObservedBurst => false,
         AttributionClass::UnverifiedRxGap => false,
     }
 }
 
 /// Returns `true` if the attribution class implicates a local host/endpoint artifact
-/// (`LateTx`, `VmReadDelay`, `ClockStep`, or `RxSocketDrop`).
+/// (`RxSocketDrop`, `ClockStep`, `LateTx`, `SenderGap`, or `VmReadDelay`).
 #[inline]
 pub fn is_host_attributed(class: AttributionClass) -> bool {
     match class {
-        AttributionClass::LateTx => true,
-        AttributionClass::VmReadDelay => true,
-        AttributionClass::ClockStep => true,
         AttributionClass::RxSocketDrop => true,
+        AttributionClass::ClockStep => true,
+        AttributionClass::LateTx => true,
+        AttributionClass::SenderGap => true,
+        AttributionClass::VmReadDelay => true,
         AttributionClass::Clean => false,
         AttributionClass::UnmatchedTx => false,
         AttributionClass::RecoveredReorder => false,
+        AttributionClass::AppObservedBurst => false,
         AttributionClass::UnverifiedRxGap => false,
-        AttributionClass::WireBurstH3 => false,
-        AttributionClass::WireLossH4 => false,
+        AttributionClass::ConfirmedSendLoss => false,
+        AttributionClass::VerifiedPathHold => false,
     }
 }
 
 /// Returns `true` if the attribution class is indeterminate / non-wire-conclusive
-/// (`UnmatchedTx`, `RecoveredReorder`, or `UnverifiedRxGap`).
+/// (`UnmatchedTx`, `RecoveredReorder`, `AppObservedBurst`, or `UnverifiedRxGap`).
 #[inline]
 pub fn is_indeterminate(class: AttributionClass) -> bool {
     match class {
         AttributionClass::UnmatchedTx => true,
         AttributionClass::RecoveredReorder => true,
+        AttributionClass::AppObservedBurst => true,
         AttributionClass::UnverifiedRxGap => true,
         AttributionClass::Clean => false,
-        AttributionClass::LateTx => false,
-        AttributionClass::VmReadDelay => false,
-        AttributionClass::ClockStep => false,
         AttributionClass::RxSocketDrop => false,
-        AttributionClass::WireBurstH3 => false,
-        AttributionClass::WireLossH4 => false,
+        AttributionClass::ClockStep => false,
+        AttributionClass::LateTx => false,
+        AttributionClass::SenderGap => false,
+        AttributionClass::VmReadDelay => false,
+        AttributionClass::ConfirmedSendLoss => false,
+        AttributionClass::VerifiedPathHold => false,
     }
 }
 
@@ -216,56 +302,56 @@ mod tests {
     fn clean_sample() -> CorrelateSample {
         CorrelateSample {
             send_late_us: 40,
+            tx_delta_us: 2_500,
+            tx_delta_known: true,
             rx_delta_us: 2_510,
             rx_queue_delay_us: 15,
             missing_seq: 0,
+            unconfirmed_missing_seq: 0,
             recovered_seq: 0,
             rx_socket_drops: 0,
             rx_clock_step: false,
             tx_matched: true,
-            verified_wire_timing: false,
+            verified_kernel_gap: false,
+            verified_kernel_burst: false,
+            app_burst_observed: false,
         }
     }
 
     #[test]
-    fn classifies_all_ten_attribution_classes() {
+    fn classifies_all_twelve_attribution_classes() {
         let th = default_thresholds();
-
         let clean = clean_sample();
+
+        // 1. Clean
         assert_eq!(classify_event(&clean, &th), AttributionClass::Clean);
         assert!(!is_wire_attributed(AttributionClass::Clean));
         assert!(!is_host_attributed(AttributionClass::Clean));
         assert!(!is_indeterminate(AttributionClass::Clean));
 
-        let late_tx = CorrelateSample {
-            send_late_us: 8_000,
-            rx_delta_us: 10_500,
-            rx_queue_delay_us: 10,
-            verified_wire_timing: true,
-            ..clean
-        };
-        assert_eq!(classify_event(&late_tx, &th), AttributionClass::LateTx);
-        assert!(is_host_attributed(AttributionClass::LateTx));
-
-        let vm_delay = CorrelateSample {
-            send_late_us: 25,
-            rx_delta_us: 12_000,
-            rx_queue_delay_us: 9_500,
-            verified_wire_timing: true,
+        // 2. RxSocketDrop
+        let rx_drop = CorrelateSample {
+            send_late_us: 10,
+            rx_delta_us: 15_000,
+            rx_queue_delay_us: 50,
+            missing_seq: 3,
+            rx_socket_drops: 1,
+            rx_clock_step: true,
+            verified_kernel_gap: true,
             ..clean
         };
         assert_eq!(
-            classify_event(&vm_delay, &th),
-            AttributionClass::VmReadDelay
+            classify_event(&rx_drop, &th),
+            AttributionClass::RxSocketDrop
         );
-        assert!(is_host_attributed(AttributionClass::VmReadDelay));
+        assert!(is_host_attributed(AttributionClass::RxSocketDrop));
 
+        // 3. ClockStep
         let clock_step = CorrelateSample {
             send_late_us: 20,
             rx_delta_us: 50_000,
             rx_queue_delay_us: 1_000,
             rx_clock_step: true,
-            verified_wire_timing: false,
             ..clean
         };
         assert_eq!(
@@ -275,27 +361,53 @@ mod tests {
         assert!(is_host_attributed(AttributionClass::ClockStep));
         assert!(!is_wire_attributed(AttributionClass::ClockStep));
 
-        let rx_drop = CorrelateSample {
-            send_late_us: 10,
-            rx_delta_us: 15_000,
-            rx_queue_delay_us: 50,
-            missing_seq: 3,
-            rx_socket_drops: 1,
-            rx_clock_step: true,
-            verified_wire_timing: true,
+        // 4. LateTx
+        let late_tx = CorrelateSample {
+            send_late_us: 8_000,
+            rx_delta_us: 10_500,
+            rx_queue_delay_us: 10,
+            verified_kernel_gap: true,
+            ..clean
+        };
+        assert_eq!(classify_event(&late_tx, &th), AttributionClass::LateTx);
+        assert!(is_host_attributed(AttributionClass::LateTx));
+
+        // 5. SenderGap
+        let sender_gap = CorrelateSample {
+            send_late_us: 0,
+            tx_delta_us: 50_000,
+            tx_delta_known: true,
+            rx_delta_us: 50_000,
+            verified_kernel_gap: true,
             ..clean
         };
         assert_eq!(
-            classify_event(&rx_drop, &th),
-            AttributionClass::RxSocketDrop
+            classify_event(&sender_gap, &th),
+            AttributionClass::SenderGap
         );
-        assert!(is_host_attributed(AttributionClass::RxSocketDrop));
+        assert!(is_host_attributed(AttributionClass::SenderGap));
+        assert!(!is_wire_attributed(AttributionClass::SenderGap));
 
+        // 6. VmReadDelay
+        let vm_delay = CorrelateSample {
+            send_late_us: 25,
+            rx_delta_us: 12_000,
+            rx_queue_delay_us: 9_500,
+            verified_kernel_gap: true,
+            ..clean
+        };
+        assert_eq!(
+            classify_event(&vm_delay, &th),
+            AttributionClass::VmReadDelay
+        );
+        assert!(is_host_attributed(AttributionClass::VmReadDelay));
+
+        // 7. UnmatchedTx (via !tx_matched on each anomalous trigger and via unconfirmed_missing_seq)
         let unmatched_gap = CorrelateSample {
             send_late_us: 0,
             rx_delta_us: 50_000,
             tx_matched: false,
-            verified_wire_timing: true,
+            verified_kernel_gap: true,
             ..clean
         };
         assert_eq!(
@@ -317,11 +429,86 @@ mod tests {
             AttributionClass::UnmatchedTx
         );
 
+        let unmatched_app_burst = CorrelateSample {
+            tx_matched: false,
+            app_burst_observed: true,
+            ..clean
+        };
+        assert_eq!(
+            classify_event(&unmatched_app_burst, &th),
+            AttributionClass::UnmatchedTx
+        );
+
+        let unmatched_kernel_burst = CorrelateSample {
+            tx_matched: false,
+            verified_kernel_burst: true,
+            ..clean
+        };
+        assert_eq!(
+            classify_event(&unmatched_kernel_burst, &th),
+            AttributionClass::UnmatchedTx
+        );
+
+        let unmatched_kernel_gap = CorrelateSample {
+            tx_matched: false,
+            verified_kernel_gap: true,
+            ..clean
+        };
+        assert_eq!(
+            classify_event(&unmatched_kernel_gap, &th),
+            AttributionClass::UnmatchedTx
+        );
+
+        // 8. ConfirmedSendLoss
+        let confirmed_loss = CorrelateSample {
+            send_late_us: 30,
+            rx_delta_us: 45_000,
+            rx_queue_delay_us: 20,
+            missing_seq: 2,
+            ..clean
+        };
+        assert_eq!(
+            classify_event(&confirmed_loss, &th),
+            AttributionClass::ConfirmedSendLoss
+        );
+        assert!(is_wire_attributed(AttributionClass::ConfirmedSendLoss));
+
+        // 9. VerifiedPathHold (verified kernel gap & verified kernel burst)
+        let verified_gap = CorrelateSample {
+            send_late_us: 30,
+            tx_delta_us: 2_500,
+            tx_delta_known: true,
+            rx_delta_us: 45_000,
+            rx_queue_delay_us: 20,
+            verified_kernel_gap: true,
+            ..clean
+        };
+        assert_eq!(
+            classify_event(&verified_gap, &th),
+            AttributionClass::VerifiedPathHold
+        );
+        assert!(is_wire_attributed(AttributionClass::VerifiedPathHold));
+
+        let verified_burst = CorrelateSample {
+            send_late_us: 30,
+            tx_delta_us: 2_500,
+            tx_delta_known: true,
+            rx_delta_us: 400,
+            rx_queue_delay_us: 20,
+            verified_kernel_burst: true,
+            ..clean
+        };
+        assert_eq!(
+            classify_event(&verified_burst, &th),
+            AttributionClass::VerifiedPathHold
+        );
+
+        // 10. RecoveredReorder
         let recovered_only = CorrelateSample {
             rx_delta_us: 50_000,
             missing_seq: 0,
             recovered_seq: 2,
-            verified_wire_timing: false,
+            verified_kernel_gap: false,
             ..clean
         };
         assert_eq!(
@@ -331,23 +518,26 @@ mod tests {
         assert!(is_indeterminate(AttributionClass::RecoveredReorder));
         assert!(!is_wire_attributed(AttributionClass::RecoveredReorder));
 
-        let recovered_small_gap = CorrelateSample {
-            rx_delta_us: 2_500,
-            missing_seq: 0,
-            recovered_seq: 1,
-            verified_wire_timing: true,
+        // 11. AppObservedBurst
+        let app_burst = CorrelateSample {
+            rx_delta_us: 400,
+            app_burst_observed: true,
+            verified_kernel_burst: false,
             ..clean
         };
         assert_eq!(
-            classify_event(&recovered_small_gap, &th),
-            AttributionClass::RecoveredReorder
+            classify_event(&app_burst, &th),
+            AttributionClass::AppObservedBurst
         );
+        assert!(is_indeterminate(AttributionClass::AppObservedBurst));
+        assert!(!is_wire_attributed(AttributionClass::AppObservedBurst));
 
+        // 12. UnverifiedRxGap
         let unverified_gap = CorrelateSample {
             send_late_us: 30,
             rx_delta_us: 50_000,
             rx_queue_delay_us: 1_000,
-            verified_wire_timing: false,
+            verified_kernel_gap: false,
             ..clean
         };
         assert_eq!(
@@ -356,150 +546,189 @@ mod tests {
         );
         assert!(is_indeterminate(AttributionClass::UnverifiedRxGap));
         assert!(!is_wire_attributed(AttributionClass::UnverifiedRxGap));
-
-        let h3 = CorrelateSample {
-            send_late_us: 30,
-            rx_delta_us: 45_000,
-            rx_queue_delay_us: 20,
-            verified_wire_timing: true,
-            ..clean
-        };
-        assert_eq!(classify_event(&h3, &th), AttributionClass::WireBurstH3);
-        assert!(is_wire_attributed(AttributionClass::WireBurstH3));
-
-        let h4 = CorrelateSample {
-            send_late_us: 30,
-            rx_delta_us: 45_000,
-            rx_queue_delay_us: 20,
-            missing_seq: 2,
-            verified_wire_timing: false,
-            ..clean
-        };
-        assert_eq!(classify_event(&h4, &th), AttributionClass::WireLossH4);
-        assert!(is_wire_attributed(AttributionClass::WireLossH4));
     }
 
     #[test]
     fn precedence_eliminates_host_and_indeterminate_confounds_before_wire() {
         let th = default_thresholds();
-        // All faults present simultaneously -> RxSocketDrop wins.
+
+        // Step 1: All faults present simultaneously -> RxSocketDrop wins.
         let all = CorrelateSample {
             send_late_us: 10_000,
-            rx_delta_us: 50_000,
+            tx_delta_us: 50_000,
+            tx_delta_known: true,
+            rx_delta_us: 90_000,
             rx_queue_delay_us: 10_000,
             missing_seq: 5,
+            unconfirmed_missing_seq: 1,
             recovered_seq: 3,
             rx_socket_drops: 2,
             rx_clock_step: true,
             tx_matched: true,
-            verified_wire_timing: true,
+            verified_kernel_gap: true,
+            verified_kernel_burst: true,
+            app_burst_observed: true,
         };
         assert_eq!(classify_event(&all, &th), AttributionClass::RxSocketDrop);
 
-        // Without socket drops, ClockStep beats LateTx / VmReadDelay / WireLossH4 / WireBurstH3.
-        let no_drop = CorrelateSample {
+        // Step 2: Without socket drops -> ClockStep wins.
+        let step2 = CorrelateSample {
             rx_socket_drops: 0,
             ..all
         };
-        assert_eq!(classify_event(&no_drop, &th), AttributionClass::ClockStep);
+        assert_eq!(classify_event(&step2, &th), AttributionClass::ClockStep);
 
-        // Without socket drops or ClockStep, LateTx beats VmReadDelay / WireLossH4 / WireBurstH3.
-        let no_clock = CorrelateSample {
+        // Step 3: Without ClockStep -> LateTx wins.
+        let step3 = CorrelateSample {
             rx_clock_step: false,
-            ..no_drop
+            ..step2
         };
-        assert_eq!(classify_event(&no_clock, &th), AttributionClass::LateTx);
+        assert_eq!(classify_event(&step3, &th), AttributionClass::LateTx);
 
-        // Without tx_matched, large send_late_us does NOT trigger LateTx; VmReadDelay still wins.
+        // Without tx_matched, large send_late_us and tx_delta_us do NOT trigger LateTx/SenderGap.
         let unmatched_vm = CorrelateSample {
             tx_matched: false,
-            ..no_clock
+            ..step3
         };
         assert_eq!(
             classify_event(&unmatched_vm, &th),
             AttributionClass::VmReadDelay
         );
 
-        // Without socket drops, ClockStep, or LateTx, VmReadDelay beats UnmatchedTx / WireLossH4 / WireBurstH3.
-        let no_late_tx = CorrelateSample {
+        // Step 4: Without LateTx -> SenderGap wins over VmReadDelay / UnmatchedTx / wire classes.
+        let step4 = CorrelateSample {
             send_late_us: th.tx_late_threshold_us,
-            ..no_clock
+            ..step3
+        };
+        assert_eq!(classify_event(&step4, &th), AttributionClass::SenderGap);
+
+        // Without tx_delta_known, large tx_delta_us does NOT trigger SenderGap; VmReadDelay wins.
+        let unknown_tx_delta_vm = CorrelateSample {
+            tx_delta_known: false,
+            ..step4
         };
         assert_eq!(
-            classify_event(&no_late_tx, &th),
+            classify_event(&unknown_tx_delta_vm, &th),
             AttributionClass::VmReadDelay
         );
 
-        // Without host artifacts, UnmatchedTx blocks WireLossH4 and WireBurstH3.
-        let unmatched_blocks_wire = CorrelateSample {
+        // Step 5: Without SenderGap -> VmReadDelay wins.
+        let step5 = CorrelateSample {
+            tx_delta_us: th.expected_interval_us,
+            ..step4
+        };
+        assert_eq!(classify_event(&step5, &th), AttributionClass::VmReadDelay);
+
+        // Step 6: Without VmReadDelay -> UnmatchedTx (from unconfirmed_missing_seq > 0) blocks wire.
+        let step6_partial = CorrelateSample {
             rx_queue_delay_us: th.vm_queue_threshold_us,
-            tx_matched: false,
-            ..no_late_tx
+            ..step5
         };
         assert_eq!(
-            classify_event(&unmatched_blocks_wire, &th),
+            classify_event(&step6_partial, &th),
             AttributionClass::UnmatchedTx
         );
 
-        // With matched clean TX & clean RX host, WireLossH4 beats RecoveredReorder / WireBurstH3.
-        let no_vm_delay = CorrelateSample {
-            rx_queue_delay_us: th.vm_queue_threshold_us,
-            ..no_late_tx
+        // Step 6 (alternate): With unconfirmed_missing_seq == 0 and !tx_matched -> UnmatchedTx.
+        let step6_unmatched = CorrelateSample {
+            unconfirmed_missing_seq: 0,
+            tx_matched: false,
+            ..step6_partial
         };
         assert_eq!(
-            classify_event(&no_vm_delay, &th),
-            AttributionClass::WireLossH4
+            classify_event(&step6_unmatched, &th),
+            AttributionClass::UnmatchedTx
         );
 
-        // With 0 unrecovered missing_seq, verified compressed burst beats recovered_seq -> WireBurstH3.
-        let verified_burst_after_recovery = CorrelateSample {
-            missing_seq: 0,
-            verified_wire_timing: true,
-            ..no_vm_delay
+        // Step 7: With matched clean TX & clean RX host and 0 unconfirmed missing -> ConfirmedSendLoss.
+        let step7 = CorrelateSample {
+            unconfirmed_missing_seq: 0,
+            ..step6_partial
         };
         assert_eq!(
-            classify_event(&verified_burst_after_recovery, &th),
-            AttributionClass::WireBurstH3
+            classify_event(&step7, &th),
+            AttributionClass::ConfirmedSendLoss
         );
 
-        // With 0 unrecovered missing_seq and unverified timing, recovered_seq -> RecoveredReorder.
-        let unverified_after_recovery = CorrelateSample {
+        // Step 8a: With 0 unrecovered loss -> VerifiedPathHold (burst) beats RecoveredReorder.
+        let step8_burst = CorrelateSample {
             missing_seq: 0,
-            verified_wire_timing: false,
-            ..no_vm_delay
+            ..step7
         };
         assert_eq!(
-            classify_event(&unverified_after_recovery, &th),
+            classify_event(&step8_burst, &th),
+            AttributionClass::VerifiedPathHold
+        );
+
+        // Step 8b: Without verified burst -> VerifiedPathHold (gap) beats RecoveredReorder.
+        let step8_gap = CorrelateSample {
+            verified_kernel_burst: false,
+            ..step8_burst
+        };
+        assert_eq!(
+            classify_event(&step8_gap, &th),
+            AttributionClass::VerifiedPathHold
+        );
+
+        // Step 9: Without verified path hold -> RecoveredReorder beats AppObservedBurst & UnverifiedRxGap.
+        let step9 = CorrelateSample {
+            verified_kernel_gap: false,
+            ..step8_gap
+        };
+        assert_eq!(
+            classify_event(&step9, &th),
             AttributionClass::RecoveredReorder
         );
 
-        // With 0 missing/recovered and unverified timing, large rx_delta_us -> UnverifiedRxGap.
-        let unverified_only = CorrelateSample {
-            missing_seq: 0,
+        // Step 10: Without recovered_seq -> AppObservedBurst beats UnverifiedRxGap.
+        let step10 = CorrelateSample {
             recovered_seq: 0,
-            verified_wire_timing: false,
-            ..no_vm_delay
+            ..step9
         };
         assert_eq!(
-            classify_event(&unverified_only, &th),
+            classify_event(&step10, &th),
+            AttributionClass::AppObservedBurst
+        );
+
+        // Step 11: Without app_burst_observed -> UnverifiedRxGap.
+        let step11 = CorrelateSample {
+            app_burst_observed: false,
+            ..step10
+        };
+        assert_eq!(
+            classify_event(&step11, &th),
             AttributionClass::UnverifiedRxGap
         );
+
+        // Step 12: Within rx_gap_threshold_us -> Clean.
+        let step12 = CorrelateSample {
+            rx_delta_us: th.rx_gap_threshold_us,
+            ..step11
+        };
+        assert_eq!(classify_event(&step12, &th), AttributionClass::Clean);
     }
 
     #[test]
-    fn attribution_categories_form_disjoint_partition() {
+    fn attribution_categories_form_four_way_disjoint_partition() {
         let all_classes = [
             AttributionClass::Clean,
-            AttributionClass::LateTx,
-            AttributionClass::VmReadDelay,
-            AttributionClass::ClockStep,
             AttributionClass::RxSocketDrop,
+            AttributionClass::ClockStep,
+            AttributionClass::LateTx,
+            AttributionClass::SenderGap,
+            AttributionClass::VmReadDelay,
             AttributionClass::UnmatchedTx,
             AttributionClass::RecoveredReorder,
+            AttributionClass::AppObservedBurst,
             AttributionClass::UnverifiedRxGap,
-            AttributionClass::WireBurstH3,
-            AttributionClass::WireLossH4,
+            AttributionClass::ConfirmedSendLoss,
+            AttributionClass::VerifiedPathHold,
         ];
+        let mut wire_count = 0u8;
+        let mut host_count = 0u8;
+        let mut indet_count = 0u8;
+        let mut clean_count = 0u8;
+
         for cls in all_classes {
             let w = is_wire_attributed(cls);
             let h = is_host_attributed(cls);
@@ -507,14 +736,160 @@ mod tests {
             let count = (w as u8) + (h as u8) + (i as u8);
             if cls == AttributionClass::Clean {
                 assert_eq!(count, 0);
+                clean_count += 1;
             } else {
                 assert_eq!(count, 1);
             }
+            wire_count += w as u8;
+            host_count += h as u8;
+            indet_count += i as u8;
         }
+
+        assert_eq!(clean_count, 1);
+        assert_eq!(wire_count, 2);
+        assert_eq!(host_count, 5);
+        assert_eq!(indet_count, 4);
+    }
+
+    #[test]
+    fn sender_gap_50ms_50ms_repro_never_attributes_wire() {
+        let th = default_thresholds();
+        // Sender experienced a 50ms inter-send gap (send_late_us=0, e.g. reset baseline)
+        // and receiver saw an identical 50ms verified kernel RX gap.
+        let repro = CorrelateSample {
+            send_late_us: 0,
+            tx_delta_us: 50_000,
+            tx_delta_known: true,
+            rx_delta_us: 50_000,
+            verified_kernel_gap: true,
+            ..clean_sample()
+        };
+        assert_eq!(classify_event(&repro, &th), AttributionClass::SenderGap);
+        assert!(is_host_attributed(AttributionClass::SenderGap));
+        assert!(!is_wire_attributed(classify_event(&repro, &th)));
+        assert!(!has_verified_path_hold(&repro, &th));
+
+        // Even if tx_late_threshold_us is wide enough that is_sender_gap is false,
+        // zero added RX gap (50ms - 50ms == 0) still cannot verify a path hold.
+        let wide_tx_th = CorrelateThresholds {
+            tx_late_threshold_us: 60_000,
+            ..th
+        };
+        assert!(!is_sender_gap(repro.tx_delta_us, &wide_tx_th));
+        assert!(!has_confirmed_added_rx_gap(
+            repro.rx_delta_us,
+            repro.tx_delta_us,
+            &wide_tx_th
+        ));
+        assert!(!has_verified_path_hold(&repro, &wide_tx_th));
+        assert_eq!(
+            classify_event(&repro, &wide_tx_th),
+            AttributionClass::UnverifiedRxGap
+        );
+    }
+
+    #[test]
+    fn userspace_only_burst_classifies_app_observed_burst() {
+        let th = default_thresholds();
+        let sample = CorrelateSample {
+            tx_delta_us: 2_500,
+            tx_delta_known: true,
+            rx_delta_us: 300,
+            verified_kernel_burst: false,
+            verified_kernel_gap: false,
+            app_burst_observed: true,
+            ..clean_sample()
+        };
+        assert_eq!(
+            classify_event(&sample, &th),
+            AttributionClass::AppObservedBurst
+        );
+        assert!(is_indeterminate(AttributionClass::AppObservedBurst));
+        assert!(!is_wire_attributed(AttributionClass::AppObservedBurst));
+
+        // Even if verified_kernel_burst is set, unknown tx_delta prevents VerifiedPathHold.
+        let unknown_tx_burst = CorrelateSample {
+            tx_delta_known: false,
+            verified_kernel_burst: true,
+            app_burst_observed: true,
+            ..clean_sample()
+        };
+        assert!(!has_verified_path_hold(&unknown_tx_burst, &th));
+        assert_eq!(
+            classify_event(&unknown_tx_burst, &th),
+            AttributionClass::AppObservedBurst
+        );
+    }
+
+    #[test]
+    fn partial_tx_coverage_missing_seq_classifies_unmatched_tx() {
+        let th = default_thresholds();
+        // One missing sequence has a confirmed TX record, another does not -> UnmatchedTx.
+        let sample = CorrelateSample {
+            tx_matched: true,
+            missing_seq: 1,
+            unconfirmed_missing_seq: 1,
+            rx_delta_us: 20_000,
+            verified_kernel_gap: true,
+            ..clean_sample()
+        };
+        assert_eq!(classify_event(&sample, &th), AttributionClass::UnmatchedTx);
+        assert!(!is_wire_attributed(classify_event(&sample, &th)));
+        assert!(is_indeterminate(classify_event(&sample, &th)));
+    }
+
+    #[test]
+    fn three_packet_verified_kernel_burst_and_verified_kernel_gap_classify_verified_path_hold() {
+        let th = default_thresholds();
+
+        // 3 packets paced at 2.5ms (tx_span=5000us) arriving over 1200us in kernel timestamps.
+        assert!(is_compressed_burst(5_000, 1_200, 3));
+        let burst_sample = CorrelateSample {
+            tx_delta_us: 2_500,
+            tx_delta_known: true,
+            rx_delta_us: 600,
+            verified_kernel_burst: true,
+            app_burst_observed: true,
+            ..clean_sample()
+        };
+        assert!(has_verified_path_hold(&burst_sample, &th));
+        assert_eq!(
+            classify_event(&burst_sample, &th),
+            AttributionClass::VerifiedPathHold
+        );
+        assert!(is_wire_attributed(AttributionClass::VerifiedPathHold));
+
+        // Verified kernel gap with matched 2.5ms TX spacing and 45ms kernel RX spacing.
+        let gap_sample = CorrelateSample {
+            tx_delta_us: 2_500,
+            tx_delta_known: true,
+            rx_delta_us: 45_000,
+            verified_kernel_gap: true,
+            ..clean_sample()
+        };
+        assert!(has_confirmed_added_rx_gap(45_000, 2_500, &th));
+        assert!(has_verified_path_hold(&gap_sample, &th));
+        assert_eq!(
+            classify_event(&gap_sample, &th),
+            AttributionClass::VerifiedPathHold
+        );
+
+        // Verified kernel gap with unknown TX spacing must NOT verify a path hold.
+        let unknown_tx_gap = CorrelateSample {
+            tx_delta_known: false,
+            ..gap_sample
+        };
+        assert!(!has_verified_path_hold(&unknown_tx_gap, &th));
+        assert_eq!(
+            classify_event(&unknown_tx_gap, &th),
+            AttributionClass::UnverifiedRxGap
+        );
     }
 
     #[test]
     fn delta_and_burst_compression_math_is_overflow_safe() {
+        let th = default_thresholds();
+
         assert_eq!(compute_send_late_us(1_000_000, 1_005_000), 0);
         assert_eq!(compute_send_late_us(1_042_999, 1_000_000), 42);
         assert_eq!(compute_gap_excess_us(2_000, 2_500), 0);
@@ -527,5 +902,32 @@ mod tests {
         assert!(!is_compressed_burst(10_000, 1_000, 2));
         assert!(!is_compressed_burst(0, 0, 5));
         assert!(!is_compressed_burst(u64::MAX, u64::MAX, 5));
+
+        assert_eq!(compute_added_rx_gap_us(2_000, 2_500), 0);
+        assert_eq!(compute_added_rx_gap_us(45_000, 2_500), 42_500);
+        assert_eq!(compute_added_rx_gap_us(0, u64::MAX), 0);
+
+        assert_eq!(added_gap_threshold_us(&th), 2_500);
+        let inverted_th = CorrelateThresholds {
+            expected_interval_us: 10_000,
+            rx_gap_threshold_us: 5_000,
+            ..th
+        };
+        assert_eq!(added_gap_threshold_us(&inverted_th), 0);
+
+        // Exact boundary checks for is_sender_gap and has_confirmed_added_rx_gap.
+        assert!(!is_sender_gap(5_000, &th));
+        assert!(is_sender_gap(5_001, &th));
+        let max_th = CorrelateThresholds {
+            expected_interval_us: u64::MAX,
+            tx_late_threshold_us: u64::MAX,
+            ..th
+        };
+        assert!(!is_sender_gap(u64::MAX, &max_th));
+
+        assert!(!has_confirmed_added_rx_gap(5_000, 2_500, &th));
+        assert!(has_confirmed_added_rx_gap(5_001, 2_500, &th));
+        assert!(!has_confirmed_added_rx_gap(2_500, 2_500, &inverted_th));
+        assert!(has_confirmed_added_rx_gap(2_501, 2_500, &inverted_th));
     }
 }
