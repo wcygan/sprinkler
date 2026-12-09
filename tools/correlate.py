@@ -235,7 +235,9 @@ def analyze_seq_matched(
     sole_session: int | None = next(iter(sessions_seen)) if len(sessions_seen) == 1 else None
 
     def match_tx(rx_rec: dict[str, Any], seq: int) -> tuple[dict[str, Any] | None, int | None]:
-        rx_sess = rx_rec.get("session_id")
+        rx_sess = rx_rec.get("wire_session_id")
+        if rx_sess is None:
+            rx_sess = rx_rec.get("session_id")
         if rx_sess is not None:
             sid = int(rx_sess)
             return tx_by_session_seq.get((sid, seq)), sid
@@ -258,22 +260,31 @@ def analyze_seq_matched(
     # First pass: track recovered late arrivals and unrecovered missing sequences per session.
     recovered_by_session: dict[int | None, set[int]] = {}
     session_resets = 0
+    stale_session_packets = 0
     late_recoveries = 0
     for rec in rx_records:
         ev = rec.get("event")
         if ev == "session_reset":
             session_resets += 1
+        elif ev == "stale_session_packet":
+            stale_session_packets += 1
         elif ev == "late_recovery":
             late_recoveries += 1
             if rec.get("recovered_missing") and "seq" in rec:
-                sid = int(rec["session_id"]) if rec.get("session_id") is not None else sole_session
+                raw_sid = rec.get("wire_session_id")
+                if raw_sid is None:
+                    raw_sid = rec.get("session_id")
+                sid = int(raw_sid) if raw_sid is not None else sole_session
                 recovered_by_session.setdefault(sid, set()).add(int(rec["seq"]))
 
     unrecovered_missing_by_session: dict[int | None, set[int]] = {}
     for rec in rx_records:
         if rec.get("event") != "missing_seq":
             continue
-        sid = int(rec["session_id"]) if rec.get("session_id") is not None else sole_session
+        raw_sid = rec.get("wire_session_id")
+        if raw_sid is None:
+            raw_sid = rec.get("session_id")
+        sid = int(raw_sid) if raw_sid is not None else sole_session
         lo = int(rec.get("from_seq", rec.get("seq", 0)))
         hi = int(rec.get("to_seq", lo))
         recov = recovered_by_session.get(sid, set())
@@ -296,7 +307,7 @@ def analyze_seq_matched(
 
     for rec in rx_records:
         ev = rec.get("event")
-        if ev in ("session_reset", "late_recovery"):
+        if ev in ("session_reset", "stale_session_packet", "late_recovery"):
             continue
 
         rx_queue_delay_us = _extract_rx_queue_delay_us(rec)
@@ -407,6 +418,7 @@ def analyze_seq_matched(
         "matched_by_seq": matched_by_seq,
         "unmatched_rx_events": unmatched_rx,
         "session_resets": session_resets,
+        "stale_session_packets": stale_session_packets,
         "late_recoveries": late_recoveries,
         "attribution_counts": counts,
         "events": events_out,

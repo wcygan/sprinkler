@@ -20,8 +20,24 @@ set_option maxRecDepth 2048
 
 namespace sprinkler_core
 
+/-- [sprinkler_core::bimodal::StreamHealth]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 28:0-33:1
+    Visibility: public -/
+@[discriminant isize]
+inductive bimodal.StreamHealth where
+| Active : bimodal.StreamHealth
+| Stalled : bimodal.StreamHealth
+
+/-- [sprinkler_core::bimodal::PeriodicHeartbeatKind]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 37:0-42:1
+    Visibility: public -/
+@[discriminant isize]
+inductive bimodal.PeriodicHeartbeatKind where
+| Periodic : bimodal.PeriodicHeartbeatKind
+| Stalled : bimodal.PeriodicHeartbeatKind
+
 /-- [sprinkler_core::bimodal::HoldClass]
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 15:0-22:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 46:0-53:1
     Visibility: public -/
 @[discriminant isize]
 inductive bimodal.HoldClass where
@@ -30,7 +46,7 @@ inductive bimodal.HoldClass where
 | TypeB : bimodal.HoldClass
 
 /-- [sprinkler_core::bimodal::SawtoothVerifierCore]
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 94:0-102:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 125:0-133:1
     Visibility: public -/
 structure bimodal.SawtoothVerifierCore where
   sample_count : Std.U64
@@ -40,6 +56,28 @@ structure bimodal.SawtoothVerifierCore where
   min_release_us : Std.U64
   max_release_us : Std.U64
   peak_delay_us : Std.U64
+
+/-- [sprinkler_core::bimodal::WatcherCoverageCore]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 260:0-278:1
+    Visibility: public -/
+structure bimodal.WatcherCoverageCore where
+  conn_gen : Std.U64
+  lines_read : Std.U64
+  holds_seen : Std.U64
+  bookmarks_written : Std.U64
+  heartbeats_written : Std.U64
+  stale_heartbeats_written : Std.U64
+  source_advances : Std.U64
+  last_event_unix_ns : Std.U64
+  connected_mono_ns : Std.U64
+  last_line_mono_ns : Std.U64
+  has_line : Bool
+  last_source_advance_mono_ns : Std.U64
+  has_source_advance : Bool
+  last_hb_mono_ns : Std.U64
+  has_heartbeat : Bool
+  lines_at_last_hb : Std.U64
+  source_advances_at_last_hb : Std.U64
 
 /-- [sprinkler_core::correlate::AttributionClass]
     Source: 'crates/sprinkler-core/src/correlate.rs', lines 21:0-28:1
@@ -143,48 +181,85 @@ structure histogram.GapHistogram where
   total : Std.U64
 
 /-- [sprinkler_core::pacer::AdvanceOutcome]
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 4:0-7:1
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 22:0-25:1
     Visibility: public -/
 @[discriminant isize]
 inductive pacer.AdvanceOutcome where
 | Normal : pacer.AdvanceOutcome
 | Slipped : pacer.AdvanceOutcome
 
+/-- [sprinkler_core::pacer::TimerCoalescingClass]
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 29:0-38:1
+    Visibility: public -/
+@[discriminant isize]
+inductive pacer.TimerCoalescingClass where
+| Healthy : pacer.TimerCoalescingClass
+| Elevated : pacer.TimerCoalescingClass
+| Coalesced : pacer.TimerCoalescingClass
+
 /-- [sprinkler_core::pacer::PacerScheduleCore]
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 10:0-14:1
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 41:0-45:1
     Visibility: public -/
 structure pacer.PacerScheduleCore where
   interval_ns : Std.U64
   next_deadline_ns : Std.U64
   slipped_slots : Std.U64
 
+/-- [sprinkler_core::rx_classify::KernelGap]
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 16:0-23:1
+    Visibility: public -/
+@[discriminant isize]
+inductive rx_classify.KernelGap where
+| Valid : Std.U64 → rx_classify.KernelGap
+| BackwardStep : rx_classify.KernelGap
+| Unavailable : rx_classify.KernelGap
+
 /-- [sprinkler_core::rx_classify::RxDropTracker]
-    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 18:0-21:1
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 161:0-164:1
     Visibility: public -/
 structure rx_classify.RxDropTracker where
   last_raw_drops : Std.U64
   total_drops : Std.U64
 
 /-- [sprinkler_core::rx_classify::RxAttribution]
-    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 52:0-68:1
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 195:0-214:1
     Visibility: public -/
 @[discriminant isize]
 inductive rx_classify.RxAttribution where
 | OnTime : rx_classify.RxAttribution
 | WireBurst : rx_classify.RxAttribution
 | VmReadDelay : rx_classify.RxAttribution
+| ClockStep : rx_classify.RxAttribution
 | RxSocketDrop : rx_classify.RxAttribution
 | WireLoss : rx_classify.RxAttribution
 
+/-- [sprinkler_core::rx_classify::RxPacketTiming]
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 259:0-272:1
+    Visibility: public -/
+structure rx_classify.RxPacketTiming where
+  kernel_gap : rx_classify.KernelGap
+  kernel_rx_gap_ns : Option Std.U64
+  queue_delay_ns : Option Std.U64
+  clock_step : Bool
+  attribution : rx_classify.RxAttribution
+
 /-- [sprinkler_core::sink::MissingWindow]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 13:0-16:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 15:0-18:1
     Visibility: public -/
 structure sink.MissingWindow where
   seqs : Array Std.U64 1024#usize
   len : Std.Usize
 
+/-- [sprinkler_core::sink::RetiredSessions]
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 68:0-72:1
+    Visibility: public -/
+structure sink.RetiredSessions where
+  ids : Array Std.U64 16#usize
+  len : Std.Usize
+  next_slot : Std.Usize
+
 /-- [sprinkler_core::sink::SeqOutcome]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 65:0-79:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 127:0-145:1
     Visibility: public -/
 @[discriminant isize]
 inductive sink.SeqOutcome where
@@ -193,9 +268,10 @@ inductive sink.SeqOutcome where
 | GapSkipped : Std.U64 → Std.U64 → Std.U64 → sink.SeqOutcome
 | LatePacket : Bool → sink.SeqOutcome
 | SessionReset : Std.U64 → sink.SeqOutcome
+| StaleSessionPacket : Std.U64 → Std.U64 → sink.SeqOutcome
 
 /-- [sprinkler_core::sink::SinkSeqState]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 116:0-125:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 191:0-203:1
     Visibility: public -/
 structure sink.SinkSeqState where
   received : Std.U64
@@ -203,12 +279,15 @@ structure sink.SinkSeqState where
   out_of_order : Std.U64
   invalid_magic : Std.U64
   session_resets : Std.U64
+  stale_session_packets : Std.U64
   highest_seq : Option Std.U64
   last_tx_ns : Option Std.U64
+  active_session_id : Option Std.U64
   missing_window : sink.MissingWindow
+  retired_sessions : sink.RetiredSessions
 
 /-- [sprinkler_core::sink::BurstRecordCore]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 245:0-254:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 357:0-366:1
     Visibility: public -/
 structure sink.BurstRecordCore where
   from_seq : Option Std.U64
@@ -221,7 +300,7 @@ structure sink.BurstRecordCore where
   last_tx_ns : Option Std.U64
 
 /-- [sprinkler_core::sink::BurstTrackerCore]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 258:0-268:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 370:0-380:1
     Visibility: public -/
 structure sink.BurstTrackerCore where
   active : Bool
@@ -263,10 +342,28 @@ structure time.UtcParts where
   subsec_ns : Std.U64
 
 /-- [sprinkler_core::wire::StampedHeader]
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 13:0-16:1
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 31:0-34:1
     Visibility: public -/
 structure wire.StampedHeader where
   seq : Std.U64
   tx_ns : Std.U64
+
+/-- [sprinkler_core::wire::StampedV2Meta]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 37:0-42:1
+    Visibility: public -/
+structure wire.StampedV2Meta where
+  flags : Std.U8
+  session_id : Std.U64
+  interval_us : Std.U32
+  intended_dscp : Std.U8
+
+/-- [sprinkler_core::wire::DecodedStampedHeader]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 45:0-50:1
+    Visibility: public -/
+structure wire.DecodedStampedHeader where
+  version : Std.U8
+  seq : Std.U64
+  tx_ns : Std.U64
+  v2 : Option wire.StampedV2Meta
 
 end sprinkler_core

@@ -1113,16 +1113,36 @@ fn rx_socket_drop_attribution_overrides_loss_and_delay() {
     assert_eq!(delta, 4);
     assert_eq!(tracker.total_drops, 4);
 
-    // Even with missing_seq_count > 0, high queue delay, and compressed kernel gap,
+    // Even with missing_seq_count > 0, clock_step, high queue delay, and compressed kernel gap,
     // a non-zero kernel socket drop delta must attribute to RxSocketDrop.
-    let attr = classify_rx_event(Some(50_000), 20_000_000, delta, 4, 1_250_000, 2_500_000);
+    let attr = classify_rx_event(
+        Some(50_000),
+        20_000_000,
+        delta,
+        4,
+        1_250_000,
+        2_500_000,
+        true,
+    );
     assert_eq!(attr, RxAttribution::RxSocketDrop);
 
     // Subsequent identical reading yields delta == 0; missing seqs now attribute to WireLoss.
     let delta2 = tracker.observe(4);
     assert_eq!(delta2, 0);
-    let attr2 = classify_rx_event(Some(50_000), 20_000_000, delta2, 2, 1_250_000, 2_500_000);
+    let attr2 = classify_rx_event(
+        Some(50_000),
+        20_000_000,
+        delta2,
+        2,
+        1_250_000,
+        2_500_000,
+        true,
+    );
     assert_eq!(attr2, RxAttribution::WireLoss);
+
+    // With zero drops and zero missing seqs, a clock step wins over VmReadDelay and WireBurst.
+    let attr3 = classify_rx_event(Some(50_000), 20_000_000, 0, 0, 1_250_000, 2_500_000, true);
+    assert_eq!(attr3, RxAttribution::ClockStep);
 }
 
 #[test]
@@ -1476,7 +1496,7 @@ fn watch_ladder_loopback_e2e_bookmarks_only_non_duplicate_type_b() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if let Ok(contents) = fs::read_to_string(&out_path)
-            && !contents.trim().is_empty()
+            && contents.contains("\"kind\":\"bookmark\"")
         {
             break;
         }
@@ -1499,6 +1519,14 @@ fn watch_ladder_loopback_e2e_bookmarks_only_non_duplicate_type_b() {
         String::from_utf8_lossy(&output.stderr)
     );
 
+    let summary: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid watch-ladder summary JSON");
+    assert!(summary["conn_gen"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(summary["bookmarks_written"].as_u64(), Some(1));
+    assert!(summary["heartbeats_written"].as_u64().unwrap_or(0) >= 2);
+    assert!(summary["lines_read"].as_u64().unwrap_or(0) >= 7);
+    assert!(summary["holds_seen"].as_u64().unwrap_or(0) >= 3);
+
     // Re-read final bookmark file after graceful exit.
     let raw = fs::read_to_string(&out_path).expect("read bookmarks file");
     let records: Vec<serde_json::Value> = raw
@@ -1507,17 +1535,39 @@ fn watch_ladder_loopback_e2e_bookmarks_only_non_duplicate_type_b() {
         .map(|l| serde_json::from_str(l).expect("valid bookmark JSONL"))
         .collect();
 
+    let bookmarks: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| r["kind"].as_str() == Some("bookmark"))
+        .collect();
+    let heartbeats: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| r["kind"].as_str() == Some("heartbeat"))
+        .collect();
+
     assert_eq!(
+        bookmarks.len() + heartbeats.len(),
         records.len(),
-        1,
-        "expected exactly 1 non-duplicate >=250ms bookmark, got: {records:?}"
+        "every record must have kind=bookmark or kind=heartbeat: {records:?}"
     );
-    let rec = &records[0];
+    assert_eq!(
+        bookmarks.len(),
+        1,
+        "expected exactly 1 non-duplicate >=250ms bookmark, got: {bookmarks:?}"
+    );
+    assert_eq!(
+        heartbeats.len() as u64,
+        summary["heartbeats_written"].as_u64().unwrap(),
+        "heartbeat line count must match summary.heartbeats_written"
+    );
+
+    let rec = bookmarks[0];
+    assert_eq!(rec["kind"].as_str(), Some("bookmark"));
     assert_eq!(rec["unix_ns"].as_u64(), Some(1_795_215_707_250_000_000));
     assert_eq!(rec["hold_class"].as_str(), Some("TypeB"));
     assert_eq!(rec["peak_ms"].as_f64(), Some(834.511));
     assert_eq!(rec["duration_ms"].as_f64(), Some(834.0));
     assert_eq!(rec["settled"].as_bool(), Some(true));
+    assert_eq!(rec["direction"].as_str(), Some("u"));
     assert_eq!(
         rec["raw_line"].as_str(),
         Some("h u 1795215707250 834 834511 chi,iowa,va f")
@@ -1526,5 +1576,202 @@ fn watch_ladder_loopback_e2e_bookmarks_only_non_duplicate_type_b() {
         rec["utc"].as_str().unwrap_or("").ends_with('Z'),
         "utc must be RFC 3339 UTC: {:?}",
         rec["utc"]
+    );
+    assert!(
+        rec["observed_utc"].as_str().unwrap_or("").ends_with('Z'),
+        "observed_utc must be RFC 3339 UTC: {:?}",
+        rec["observed_utc"]
+    );
+    assert!(rec["observed_unix_ns"].as_u64().unwrap_or(0) > 1_700_000_000_000_000_000);
+    assert!(rec["observation_lag_ms"].as_f64().is_some_and(|v| v >= 0.0));
+    assert!(rec["conn_gen"].as_u64().unwrap_or(0) >= 1);
+
+    // Connect heartbeat first, shutdown heartbeat last with final stream progress.
+    assert_eq!(heartbeats[0]["reason"].as_str(), Some("connect"));
+    assert_eq!(heartbeats[0]["conn_gen"].as_u64(), Some(1));
+    let shutdown_hb = heartbeats.last().unwrap();
+    assert_eq!(shutdown_hb["reason"].as_str(), Some("shutdown"));
+    assert_eq!(shutdown_hb["bookmarks_written"].as_u64(), Some(1));
+    assert_eq!(
+        shutdown_hb["last_event_utc"].as_str(),
+        Some("2026-11-20T23:01:52.000000000Z")
+    );
+    assert!(
+        shutdown_hb["uptime_secs"]
+            .as_f64()
+            .is_some_and(|v| v >= 0.0)
+    );
+}
+
+#[test]
+fn watch_ladder_periodic_heartbeats_and_reconnect_conn_gen() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = TempDir::new().expect("tempdir");
+    let out_path = dir.path().join("quiet-coverage.jsonl");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock quiet server");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_stop = Arc::new(AtomicBool::new(false));
+    let server_stop_bg = Arc::clone(&server_stop);
+
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking listener");
+
+    let server_handle = thread::spawn(move || {
+        let mut conn_num = 0u32;
+        while !server_stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    conn_num += 1;
+                    let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut req_buf = [0u8; 512];
+                    let _ = conn.read(&mut req_buf);
+
+                    let headers =
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n";
+                    let _ = conn.write_all(headers.as_bytes());
+                    if conn_num == 1 {
+                        // Quiet stream with zero holds; stay open across >=2 periodic heartbeat ticks, then drop.
+                        let _ = conn.write_all(
+                            b"b live-20261209-0100 20000 1796778000\nr 1796778010 gw=1000 modem=3100\n.\n",
+                        );
+                        let _ = conn.flush();
+                        let hold_until = Instant::now() + Duration::from_millis(260);
+                        while Instant::now() < hold_until && !server_stop_bg.load(Ordering::Relaxed)
+                        {
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                    } else {
+                        // Second generation sends a newer rung line and stays open until test stops.
+                        let _ = conn.write_all(b"r 1796778020 gw=1010 modem=3100\n.\n");
+                        let _ = conn.flush();
+                        while !server_stop_bg.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        conn_num
+    });
+
+    let url = format!("http://{addr}/ladder/live");
+    let bin = env!("CARGO_BIN_EXE_sprinkler");
+    let child = Command::new(bin)
+        .args([
+            "watch-ladder",
+            "--url",
+            &url,
+            "--out",
+            out_path.to_str().unwrap(),
+            "--heartbeat-interval",
+            "100ms",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sprinkler watch-ladder");
+
+    // Wait up to 4s until both a periodic heartbeat AND conn_gen >= 2 appear on disk.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(contents) = fs::read_to_string(&out_path)
+            && contents.contains("\"reason\":\"periodic\"")
+            && contents.contains("\"conn_gen\":2")
+        {
+            // Wait one extra heartbeat cycle on conn_gen 2 so r 1796778020 is read.
+            thread::sleep(Duration::from_millis(130));
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let _ = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    let output = child.wait_with_output().expect("wait watch-ladder");
+
+    server_stop.store(true, Ordering::Relaxed);
+    let served = server_handle.join().expect("join mock server");
+    assert!(served >= 2, "expected >=2 connections, got {served}");
+    assert!(
+        output.status.success(),
+        "watch-ladder should exit cleanly on SIGINT: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let summary: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid summary JSON");
+    assert_eq!(summary["bookmarks_written"].as_u64(), Some(0));
+    assert_eq!(summary["holds_seen"].as_u64(), Some(0));
+    assert!(summary["conn_gen"].as_u64().unwrap_or(0) >= 2);
+    assert!(summary["reconnects"].as_u64().unwrap_or(0) >= 1);
+    assert!(summary["heartbeats_written"].as_u64().unwrap_or(0) >= 4);
+
+    let raw = fs::read_to_string(&out_path).expect("read coverage file");
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid JSONL"))
+        .collect();
+
+    assert!(
+        records
+            .iter()
+            .all(|r| r["kind"].as_str() == Some("heartbeat")),
+        "zero-bookmark quiet run should emit only heartbeat records: {records:?}"
+    );
+    assert_eq!(
+        records.len() as u64,
+        summary["heartbeats_written"].as_u64().unwrap()
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r["reason"].as_str() == Some("connect") && r["conn_gen"].as_u64() == Some(1))
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r["reason"].as_str() == Some("periodic"))
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r["reason"].as_str() == Some("connect") && r["conn_gen"].as_u64() == Some(2))
+    );
+
+    // Verify monotonic conn_gen and uptime_secs across all heartbeats.
+    let mut prev_gen = 0u64;
+    let mut prev_uptime = 0.0f64;
+    for r in &records {
+        let g = r["conn_gen"].as_u64().expect("conn_gen");
+        let u = r["uptime_secs"].as_f64().expect("uptime_secs");
+        assert!(
+            g >= prev_gen,
+            "conn_gen must be monotonic: {g} < {prev_gen}"
+        );
+        assert!(
+            u >= prev_uptime,
+            "uptime_secs must be monotonic: {u} < {prev_uptime}"
+        );
+        prev_gen = g;
+        prev_uptime = u;
+    }
+
+    let last = records.last().unwrap();
+    assert_eq!(last["reason"].as_str(), Some("shutdown"));
+    assert!(last["lines_read"].as_u64().unwrap_or(0) >= 5);
+    assert_eq!(
+        last["last_event_utc"].as_str(),
+        Some(sprinkler::time::format_utc_rfc3339(1_796_778_020_000_000_000).as_str())
     );
 }

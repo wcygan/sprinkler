@@ -22,19 +22,43 @@ set_option maxRecDepth 2048
 namespace sprinkler_core
 
 /-- [sprinkler_core::bimodal::DEFAULT_VOID_LOW_US]
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 8:0-8:45
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 9:0-9:45
     Visibility: public -/
 @[global_simps, irreducible]
 def bimodal.DEFAULT_VOID_LOW_US : Std.U64 := 250000#u64
 
 /-- [sprinkler_core::bimodal::DEFAULT_TYPE_B_THRESHOLD_US]
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 11:0-11:53
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 12:0-12:53
     Visibility: public -/
 @[global_simps, irreducible]
 def bimodal.DEFAULT_TYPE_B_THRESHOLD_US : Std.U64 := 800000#u64
 
+/-- [sprinkler_core::bimodal::DEFAULT_HEARTBEAT_INTERVAL_SECS]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 15:0-15:52
+    Visibility: public -/
+@[global_simps, irreducible]
+def bimodal.DEFAULT_HEARTBEAT_INTERVAL_SECS : Std.U64 := 60#u64
+
+/-- [sprinkler_core::bimodal::DEFAULT_HEARTBEAT_INTERVAL_NS]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 18:0-18:62
+    Visibility: public -/
+@[global_simps, irreducible]
+def bimodal.DEFAULT_HEARTBEAT_INTERVAL_NS : Std.U64 := 60000000000#u64
+
+/-- [sprinkler_core::bimodal::DEFAULT_STALE_TIMEOUT_SECS]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 21:0-21:47
+    Visibility: public -/
+@[global_simps, irreducible]
+def bimodal.DEFAULT_STALE_TIMEOUT_SECS : Std.U64 := 15#u64
+
+/-- [sprinkler_core::bimodal::DEFAULT_STALE_TIMEOUT_NS]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 24:0-24:57
+    Visibility: public -/
+@[global_simps, irreducible]
+def bimodal.DEFAULT_STALE_TIMEOUT_NS : Std.U64 := 15000000000#u64
+
 /-- [sprinkler_core::bimodal::classify_hold_us]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 31:0-39:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 62:0-70:1
     Visibility: public -/
 def bimodal.classify_hold_us
   (peak_us : Std.U64) (type_b_threshold_us : Std.U64) (void_low_us : Std.U64) :
@@ -48,7 +72,7 @@ def bimodal.classify_hold_us
     else ok bimodal.HoldClass.TypeA
 
 /-- [sprinkler_core::bimodal::should_bookmark]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 49:0-66:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 80:0-97:1
     Visibility: public -/
 def bimodal.should_bookmark
   (event_unix_ns : Std.U64) (last_bookmark_unix_ns : Std.U64)
@@ -68,7 +92,7 @@ def bimodal.should_bookmark
         ok (i >= cooldown_ns)
 
 /-- [sprinkler_core::bimodal::verify_sawtooth_pair_us]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 75:0-86:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 106:0-117:1
     Visibility: public -/
 def bimodal.verify_sawtooth_pair_us
   (send_a_us : Std.U64) (delay_a_us : Std.U64) (send_b_us : Std.U64)
@@ -83,7 +107,7 @@ def bimodal.verify_sawtooth_pair_us
   ok (diff <= max_drain_window_us)
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::new]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 106:4-116:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 137:4-147:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.new
   : Result bimodal.SawtoothVerifierCore := do
@@ -99,7 +123,7 @@ def bimodal.SawtoothVerifierCore.new
     }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::observe]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 120:4-147:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 151:4-178:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.observe
   (self : bimodal.SawtoothVerifierCore) (send_us : Std.U64)
@@ -155,7 +179,7 @@ def bimodal.SawtoothVerifierCore.observe
       }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::observe_loss]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 151:4-153:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 182:4-184:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.observe_loss
   (self : bimodal.SawtoothVerifierCore) :
@@ -165,7 +189,7 @@ def bimodal.SawtoothVerifierCore.observe_loss
   ok { self with lost_count := i }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::drain_window_us]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 158:4-164:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 189:4-195:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.drain_window_us
   (self : bimodal.SawtoothVerifierCore) : Result Std.U64 := do
@@ -174,7 +198,7 @@ def bimodal.SawtoothVerifierCore.drain_window_us
   else ok (core.num.U64.saturating_sub self.max_release_us self.min_release_us)
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::is_zero_loss_sawtooth]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 169:4-173:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 200:4-204:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.is_zero_loss_sawtooth
   (self : bimodal.SawtoothVerifierCore) (min_samples : Std.U64)
@@ -189,6 +213,304 @@ def bimodal.SawtoothVerifierCore.is_zero_loss_sawtooth
       ok (i <= max_drain_window_us)
     else ok false
   else ok false
+
+/-- [sprinkler_core::bimodal::should_emit_heartbeat]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 221:0-229:1
+    Visibility: public -/
+def bimodal.should_emit_heartbeat
+  (last_hb_ns : Std.U64) (now_ns : Std.U64) (interval_ns : Std.U64) :
+  Result Bool
+  := do
+  if interval_ns = 0#u64
+  then ok false
+  else
+    if now_ns < last_hb_ns
+    then ok false
+    else let i ← now_ns - last_hb_ns
+         ok (i >= interval_ns)
+
+/-- [sprinkler_core::bimodal::compute_observation_lag_ns]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 234:0-236:1
+    Visibility: public -/
+def bimodal.compute_observation_lag_ns
+  (event_unix_ns : Std.U64) (observed_unix_ns : Std.U64) : Result Std.U64 := do
+  ok (core.num.U64.saturating_sub observed_unix_ns event_unix_ns)
+
+/-- [sprinkler_core::bimodal::compute_observation_lag_ms]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 242:0-244:1
+    Visibility: public -/
+def bimodal.compute_observation_lag_ms
+  (event_unix_ns : Std.U64) (observed_unix_ns : Std.U64) : Result Std.U64 := do
+  let i ← lift (core.num.U64.saturating_sub observed_unix_ns event_unix_ns)
+  i / 1000000#u64
+
+/-- [sprinkler_core::bimodal::stream_idle_ns]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 249:0-251:1
+    Visibility: public -/
+def bimodal.stream_idle_ns
+  (last_activity_mono_ns : Std.U64) (now_mono_ns : Std.U64) :
+  Result Std.U64
+  := do
+  ok (core.num.U64.saturating_sub now_mono_ns last_activity_mono_ns)
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::new]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 282:4-302:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.new : Result bimodal.WatcherCoverageCore := do
+  ok
+    {
+      conn_gen := 0#u64,
+      lines_read := 0#u64,
+      holds_seen := 0#u64,
+      bookmarks_written := 0#u64,
+      heartbeats_written := 0#u64,
+      stale_heartbeats_written := 0#u64,
+      source_advances := 0#u64,
+      last_event_unix_ns := 0#u64,
+      connected_mono_ns := 0#u64,
+      last_line_mono_ns := 0#u64,
+      has_line := false,
+      last_source_advance_mono_ns := 0#u64,
+      has_source_advance := false,
+      last_hb_mono_ns := 0#u64,
+      has_heartbeat := false,
+      lines_at_last_hb := 0#u64,
+      source_advances_at_last_hb := 0#u64
+    }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_connect]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 306:4-310:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.on_connect
+  (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64) :
+  Result (Std.U64 × bimodal.WatcherCoverageCore)
+  := do
+  let i ← lift (core.num.U64.saturating_add self.conn_gen 1#u64)
+  ok (i, { self with conn_gen := i, connected_mono_ns := now_mono_ns })
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_line]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 314:4-318:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.on_line
+  (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64) :
+  Result bimodal.WatcherCoverageCore
+  := do
+  let i ← lift (core.num.U64.saturating_add self.lines_read 1#u64)
+  ok
+    {
+      self
+        with
+        lines_read := i, last_line_mono_ns := now_mono_ns, has_line := true
+    }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::observe_event_time]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 324:4-334:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.observe_event_time
+  (self : bimodal.WatcherCoverageCore) (event_unix_ns : Std.U64)
+  (now_mono_ns : Std.U64) :
+  Result (Bool × bimodal.WatcherCoverageCore)
+  := do
+  if event_unix_ns > self.last_event_unix_ns
+  then
+    let i ← lift (core.num.U64.saturating_add self.source_advances 1#u64)
+    ok (true,
+      {
+        self
+          with
+          source_advances := i,
+          last_event_unix_ns := event_unix_ns,
+          last_source_advance_mono_ns := now_mono_ns,
+          has_source_advance := true
+      })
+  else ok (false, self)
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_hold]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 339:4-347:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.on_hold
+  (self : bimodal.WatcherCoverageCore) (event_unix_ns : Std.U64)
+  (now_mono_ns : Std.U64) :
+  Result bimodal.WatcherCoverageCore
+  := do
+  let i ← lift (core.num.U64.saturating_add self.holds_seen 1#u64)
+  if event_unix_ns > self.last_event_unix_ns
+  then
+    let i1 ← lift (core.num.U64.saturating_add self.source_advances 1#u64)
+    ok
+      {
+        self
+          with
+          holds_seen := i,
+          source_advances := i1,
+          last_event_unix_ns := event_unix_ns,
+          last_source_advance_mono_ns := now_mono_ns,
+          has_source_advance := true
+      }
+  else ok { self with holds_seen := i }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_bookmark]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 351:4-353:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.on_bookmark
+  (self : bimodal.WatcherCoverageCore) :
+  Result bimodal.WatcherCoverageCore
+  := do
+  let i ← lift (core.num.U64.saturating_add self.bookmarks_written 1#u64)
+  ok { self with bookmarks_written := i }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::heartbeat_due]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 357:4-365:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.heartbeat_due
+  (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64)
+  (interval_ns : Std.U64) :
+  Result Bool
+  := do
+  if interval_ns = 0#u64
+  then ok false
+  else
+    if self.has_heartbeat
+    then
+      bimodal.should_emit_heartbeat self.last_hb_mono_ns now_mono_ns
+        interval_ns
+    else ok true
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::lines_since_last_hb]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 369:4-371:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.lines_since_last_hb
+  (self : bimodal.WatcherCoverageCore) : Result Std.U64 := do
+  ok (core.num.U64.saturating_sub self.lines_read self.lines_at_last_hb)
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::source_advances_since_last_hb]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 375:4-378:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.source_advances_since_last_hb
+  (self : bimodal.WatcherCoverageCore) : Result Std.U64 := do
+  ok (core.num.U64.saturating_sub self.source_advances
+    self.source_advances_at_last_hb)
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::source_idle_ns]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 383:4-392:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.source_idle_ns
+  (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64) :
+  Result Std.U64
+  := do
+  let anchor ←
+    if self.has_source_advance
+    then
+      if self.last_source_advance_mono_ns >= self.connected_mono_ns
+      then ok self.last_source_advance_mono_ns
+      else ok self.connected_mono_ns
+    else ok self.connected_mono_ns
+  bimodal.stream_idle_ns anchor now_mono_ns
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::line_idle_ns]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 397:4-404:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.line_idle_ns
+  (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64) :
+  Result Std.U64
+  := do
+  let anchor ←
+    if self.has_line
+    then
+      if self.last_line_mono_ns >= self.connected_mono_ns
+      then ok self.last_line_mono_ns
+      else ok self.connected_mono_ns
+    else ok self.connected_mono_ns
+  bimodal.stream_idle_ns anchor now_mono_ns
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::classify_stream_health]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 409:4-424:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.classify_stream_health
+  (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64)
+  (freshness_deadline_ns : Std.U64) :
+  Result bimodal.StreamHealth
+  := do
+  if freshness_deadline_ns > 0#u64
+  then
+    let i ← bimodal.WatcherCoverageCore.source_idle_ns self now_mono_ns
+    if i >= freshness_deadline_ns
+    then ok bimodal.StreamHealth.Stalled
+    else
+      if self.has_source_advance
+      then ok bimodal.StreamHealth.Active
+      else
+        if self.has_heartbeat
+        then
+          if self.source_advances = self.source_advances_at_last_hb
+          then ok bimodal.StreamHealth.Stalled
+          else ok bimodal.StreamHealth.Active
+        else ok bimodal.StreamHealth.Active
+  else
+    if self.has_source_advance
+    then ok bimodal.StreamHealth.Active
+    else
+      if self.has_heartbeat
+      then
+        if self.source_advances = self.source_advances_at_last_hb
+        then ok bimodal.StreamHealth.Stalled
+        else ok bimodal.StreamHealth.Active
+      else ok bimodal.StreamHealth.Active
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::classify_periodic_heartbeat]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 435:4-447:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.classify_periodic_heartbeat
+  (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64)
+  (freshness_deadline_ns : Std.U64) :
+  Result bimodal.PeriodicHeartbeatKind
+  := do
+  if self.source_advances <= self.source_advances_at_last_hb
+  then ok bimodal.PeriodicHeartbeatKind.Stalled
+  else
+    if freshness_deadline_ns > 0#u64
+    then
+      let i ← bimodal.WatcherCoverageCore.source_idle_ns self now_mono_ns
+      if i >= freshness_deadline_ns
+      then ok bimodal.PeriodicHeartbeatKind.Stalled
+      else ok bimodal.PeriodicHeartbeatKind.Periodic
+    else ok bimodal.PeriodicHeartbeatKind.Periodic
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_heartbeat]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 451:4-460:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.on_heartbeat
+  (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64)
+  (is_stalled : Bool) :
+  Result bimodal.WatcherCoverageCore
+  := do
+  let i ← lift (core.num.U64.saturating_add self.heartbeats_written 1#u64)
+  if is_stalled
+  then
+    let i1 ←
+      lift (core.num.U64.saturating_add self.stale_heartbeats_written 1#u64)
+    ok
+      {
+        self
+          with
+          heartbeats_written := i,
+          stale_heartbeats_written := i1,
+          last_hb_mono_ns := now_mono_ns,
+          has_heartbeat := true,
+          lines_at_last_hb := self.lines_read,
+          source_advances_at_last_hb := self.source_advances
+      }
+  else
+    ok
+      {
+        self
+          with
+          heartbeats_written := i,
+          last_hb_mono_ns := now_mono_ns,
+          has_heartbeat := true,
+          lines_at_last_hb := self.lines_read,
+          source_advances_at_last_hb := self.source_advances
+      }
 
 /-- [sprinkler_core::correlate::classify_event]:
     Source: 'crates/sprinkler-core/src/correlate.rs', lines 62:0-79:1
@@ -336,7 +658,7 @@ def guardrails.clamp_auto_spin_lead
   else ok (platform_default_ns, false)
 
 /-- [sprinkler_core::wire::HEADER_LEN]
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 10:0-10:33
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 22:0-22:33
     Visibility: public -/
 @[global_simps, irreducible] def wire.HEADER_LEN : Std.Usize := 20#usize
 
@@ -1087,8 +1409,26 @@ def histogram.GapHistogram.Insts.CoreDefaultDefault : core.default.Default
   default := histogram.GapHistogram.Insts.CoreDefaultDefault.default
 }
 
+/-- [sprinkler_core::pacer::CALIBRATION_SLEEP_US]
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 5:0-5:44
+    Visibility: public -/
+@[global_simps, irreducible]
+def pacer.CALIBRATION_SLEEP_US : Std.U64 := 2000#u64
+
+/-- [sprinkler_core::pacer::MIN_STRICT_OVERSHOOT_THRESHOLD_US]
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 13:0-13:57
+    Visibility: public -/
+@[global_simps, irreducible]
+def pacer.MIN_STRICT_OVERSHOOT_THRESHOLD_US : Std.U64 := 1500#u64
+
+/-- [sprinkler_core::pacer::MAX_STRICT_OVERSHOOT_THRESHOLD_US]
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 19:0-19:57
+    Visibility: public -/
+@[global_simps, irreducible]
+def pacer.MAX_STRICT_OVERSHOOT_THRESHOLD_US : Std.U64 := 3000#u64
+
 /-- [sprinkler_core::pacer::{sprinkler_core::pacer::PacerScheduleCore}::new]:
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 18:4-24:5
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 49:4-55:5
     Visibility: public -/
 def pacer.PacerScheduleCore.new
   (start_ns : Std.U64) (interval_ns : Std.U64) :
@@ -1097,7 +1437,7 @@ def pacer.PacerScheduleCore.new
   ok { interval_ns, next_deadline_ns := start_ns, slipped_slots := 0#u64 }
 
 /-- [sprinkler_core::pacer::{sprinkler_core::pacer::PacerScheduleCore}::advance]:
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 32:4-42:5
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 63:4-73:5
     Visibility: public -/
 def pacer.PacerScheduleCore.advance
   (self : pacer.PacerScheduleCore) (now_ns : Std.U64) :
@@ -1116,34 +1456,192 @@ def pacer.PacerScheduleCore.advance
       { self with next_deadline_ns := normal_next })
 
 /-- [sprinkler_core::pacer::compute_wake_overshoot_ns]:
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 47:0-49:1
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 78:0-80:1
     Visibility: public -/
 def pacer.compute_wake_overshoot_ns
   (actual_ns : Std.U64) (target_ns : Std.U64) : Result Std.U64 := do
   ok (core.num.U64.saturating_sub actual_ns target_ns)
 
 /-- [sprinkler_core::pacer::is_long_gap]:
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 53:0-55:1
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 84:0-86:1
     Visibility: public -/
 def pacer.is_long_gap
   (gap_ns : Std.U64) (threshold_ns : Std.U64) : Result Bool := do
   ok (gap_ns > threshold_ns)
 
+/-- [sprinkler_core::pacer::strict_overshoot_threshold_us]:
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 95:0-104:1
+    Visibility: public -/
+def pacer.strict_overshoot_threshold_us
+  (interval_us : Std.U64) : Result Std.U64 := do
+  let i ← interval_us / 4#u64
+  let three_quarters ← lift (core.num.U64.saturating_sub interval_us i)
+  if three_quarters < pacer.MIN_STRICT_OVERSHOOT_THRESHOLD_US
+  then ok pacer.MIN_STRICT_OVERSHOOT_THRESHOLD_US
+  else
+    if three_quarters > pacer.MAX_STRICT_OVERSHOOT_THRESHOLD_US
+    then ok pacer.MAX_STRICT_OVERSHOOT_THRESHOLD_US
+    else ok three_quarters
+
+/-- [sprinkler_core::pacer::warn_overshoot_threshold_us]:
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 112:0-115:1
+    Visibility: public -/
+def pacer.warn_overshoot_threshold_us
+  (interval_us : Std.U64) : Result Std.U64 := do
+  let fail1 ← pacer.strict_overshoot_threshold_us interval_us
+  let i ← fail1 / 3#u64
+  ok (core.num.U64.saturating_sub fail1 i)
+
+/-- [sprinkler_core::pacer::classify_timer_overshoot_us]:
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 125:0-137:1
+    Visibility: public -/
+def pacer.classify_timer_overshoot_us
+  (overshoot_us : Std.U64) (warn_threshold_us : Std.U64)
+  (fail_threshold_us : Std.U64) :
+  Result pacer.TimerCoalescingClass
+  := do
+  if overshoot_us > fail_threshold_us
+  then ok pacer.TimerCoalescingClass.Coalesced
+  else
+    if overshoot_us > warn_threshold_us
+    then ok pacer.TimerCoalescingClass.Elevated
+    else ok pacer.TimerCoalescingClass.Healthy
+
+/-- [sprinkler_core::pacer::timer_preflight_strict_ok]:
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 144:0-150:1
+    Visibility: public -/
+def pacer.timer_preflight_strict_ok
+  (overshoot_us : Std.U64) (interval_us : Std.U64) (bg_throttled : Bool) :
+  Result Bool
+  := do
+  if bg_throttled
+  then ok false
+  else
+    let fail_threshold_us ← pacer.strict_overshoot_threshold_us interval_us
+    ok (overshoot_us <= fail_threshold_us)
+
+/-- [sprinkler_core::rx_classify::DEFAULT_CLOCK_STEP_TOLERANCE_NS]
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 12:0-12:59
+    Visibility: public -/
+@[global_simps, irreducible]
+def rx_classify.DEFAULT_CLOCK_STEP_TOLERANCE_NS : Std.U64 := 5000000#u64
+
 /-- [sprinkler_core::rx_classify::rx_queue_delay_ns]:
-    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 12:0-14:1
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 31:0-33:1
     Visibility: public -/
 def rx_classify.rx_queue_delay_ns
   (kernel_rx_ns : Std.U64) (userspace_rx_ns : Std.U64) : Result Std.U64 := do
   ok (core.num.U64.saturating_sub userspace_rx_ns kernel_rx_ns)
 
+/-- [sprinkler_core::rx_classify::checked_rx_queue_delay_ns]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 41:0-47:1
+    Visibility: public -/
+def rx_classify.checked_rx_queue_delay_ns
+  (kernel_rx_ns : Std.U64) (userspace_rx_ns : Std.U64) :
+  Result (Option Std.U64)
+  := do
+  if userspace_rx_ns >= kernel_rx_ns
+  then let i ← userspace_rx_ns - kernel_rx_ns
+       ok (some i)
+  else ok none
+
+/-- [sprinkler_core::rx_classify::checked_kernel_rx_gap_ns]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 55:0-72:1
+    Visibility: public -/
+def rx_classify.checked_kernel_rx_gap_ns
+  (prev_kernel_rx_ns : Option Std.U64) (cur_kernel_rx_ns : Option Std.U64) :
+  Result rx_classify.KernelGap
+  := do
+  match prev_kernel_rx_ns with
+  | none => ok rx_classify.KernelGap.Unavailable
+  | some prev =>
+    match cur_kernel_rx_ns with
+    | none => ok rx_classify.KernelGap.Unavailable
+    | some cur =>
+      if cur >= prev
+      then let i ← cur - prev
+           ok (rx_classify.KernelGap.Valid i)
+      else ok rx_classify.KernelGap.BackwardStep
+
+/-- [sprinkler_core::rx_classify::valid_kernel_gap]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 77:0-83:1
+    Visibility: public -/
+def rx_classify.valid_kernel_gap
+  (gap : rx_classify.KernelGap) : Result (Option Std.U64) := do
+  match gap with
+  | rx_classify.KernelGap.Valid g => ok (some g)
+  | rx_classify.KernelGap.BackwardStep => ok none
+  | rx_classify.KernelGap.Unavailable => ok none
+
+/-- [sprinkler_core::rx_classify::is_wall_clock_step]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 95:0-123:1
+    Visibility: public -/
+def rx_classify.is_wall_clock_step
+  (prev_userspace_rx_ns : Option Std.U64) (cur_userspace_rx_ns : Std.U64)
+  (mono_gap_ns : Option Std.U64) (tolerance_ns : Std.U64) :
+  Result Bool
+  := do
+  match prev_userspace_rx_ns with
+  | none => ok false
+  | some p =>
+    if cur_userspace_rx_ns < p
+    then ok true
+    else
+      if tolerance_ns = 0#u64
+      then ok false
+      else
+        match mono_gap_ns with
+        | none => ok false
+        | some mono =>
+          let wall_gap ← cur_userspace_rx_ns - p
+          let diff ←
+            if wall_gap >= mono
+            then wall_gap - mono
+            else mono - wall_gap
+          ok (diff > tolerance_ns)
+
+/-- [sprinkler_core::rx_classify::detect_rx_clock_step]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 133:0-157:1
+    Visibility: public -/
+def rx_classify.detect_rx_clock_step
+  (kernel_gap : rx_classify.KernelGap) (kernel_rx_ns : Option Std.U64)
+  (userspace_rx_ns : Std.U64) (prev_userspace_rx_ns : Option Std.U64)
+  (mono_gap_ns : Option Std.U64) (tolerance_ns : Std.U64) :
+  Result Bool
+  := do
+  match kernel_gap with
+  | rx_classify.KernelGap.Valid _ =>
+    match kernel_rx_ns with
+    | none =>
+      rx_classify.is_wall_clock_step prev_userspace_rx_ns userspace_rx_ns
+        mono_gap_ns tolerance_ns
+    | some k =>
+      if userspace_rx_ns < k
+      then ok true
+      else
+        rx_classify.is_wall_clock_step prev_userspace_rx_ns userspace_rx_ns
+          mono_gap_ns tolerance_ns
+  | rx_classify.KernelGap.BackwardStep => ok true
+  | rx_classify.KernelGap.Unavailable =>
+    match kernel_rx_ns with
+    | none =>
+      rx_classify.is_wall_clock_step prev_userspace_rx_ns userspace_rx_ns
+        mono_gap_ns tolerance_ns
+    | some k =>
+      if userspace_rx_ns < k
+      then ok true
+      else
+        rx_classify.is_wall_clock_step prev_userspace_rx_ns userspace_rx_ns
+          mono_gap_ns tolerance_ns
+
 /-- [sprinkler_core::rx_classify::{sprinkler_core::rx_classify::RxDropTracker}::new]:
-    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 24:4-29:5
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 167:4-172:5
     Visibility: public -/
 def rx_classify.RxDropTracker.new : Result rx_classify.RxDropTracker := do
   ok { last_raw_drops := 0#u64, total_drops := 0#u64 }
 
 /-- [sprinkler_core::rx_classify::{sprinkler_core::rx_classify::RxDropTracker}::observe]:
-    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 34:4-41:5
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 177:4-184:5
     Visibility: public -/
 def rx_classify.RxDropTracker.observe
   (self : rx_classify.RxDropTracker) (raw_drops : Std.U64) :
@@ -1158,14 +1656,14 @@ def rx_classify.RxDropTracker.observe
   else ok (delta, self)
 
 /-- [sprinkler_core::rx_classify::{impl core::default::Default for sprinkler_core::rx_classify::RxDropTracker}::default]:
-    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 45:4-47:5
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 188:4-190:5
     Visibility: public -/
 def rx_classify.RxDropTracker.Insts.CoreDefaultDefault.default
   : Result rx_classify.RxDropTracker := do
   rx_classify.RxDropTracker.new
 
 /-- Trait implementation: [sprinkler_core::rx_classify::{impl core::default::Default for sprinkler_core::rx_classify::RxDropTracker}]
-    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 44:0-48:1 -/
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 187:0-191:1 -/
 @[reducible]
 def rx_classify.RxDropTracker.Insts.CoreDefaultDefault : core.default.Default
   rx_classify.RxDropTracker := {
@@ -1173,12 +1671,13 @@ def rx_classify.RxDropTracker.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- [sprinkler_core::rx_classify::classify_rx_event]:
-    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 80:0-103:1
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 227:0-254:1
     Visibility: public -/
 def rx_classify.classify_rx_event
   (kernel_rx_gap_ns : Option Std.U64) (queue_delay_ns : Std.U64)
   (socket_drop_delta : Std.U64) (missing_seq_count : Std.U64)
-  (burst_gap_threshold_ns : Std.U64) (vm_delay_threshold_ns : Std.U64) :
+  (burst_gap_threshold_ns : Std.U64) (vm_delay_threshold_ns : Std.U64)
+  (clock_step : Bool) :
   Result rx_classify.RxAttribution
   := do
   if socket_drop_delta > 0#u64
@@ -1187,10 +1686,20 @@ def rx_classify.classify_rx_event
     if missing_seq_count > 0#u64
     then ok rx_classify.RxAttribution.WireLoss
     else
-      if vm_delay_threshold_ns > 0#u64
-      then
-        if queue_delay_ns >= vm_delay_threshold_ns
-        then ok rx_classify.RxAttribution.VmReadDelay
+      if clock_step
+      then ok rx_classify.RxAttribution.ClockStep
+      else
+        if vm_delay_threshold_ns > 0#u64
+        then
+          if queue_delay_ns >= vm_delay_threshold_ns
+          then ok rx_classify.RxAttribution.VmReadDelay
+          else
+            match kernel_rx_gap_ns with
+            | none => ok rx_classify.RxAttribution.OnTime
+            | some k_gap =>
+              if k_gap < burst_gap_threshold_ns
+              then ok rx_classify.RxAttribution.WireBurst
+              else ok rx_classify.RxAttribution.OnTime
         else
           match kernel_rx_gap_ns with
           | none => ok rx_classify.RxAttribution.OnTime
@@ -1198,47 +1707,73 @@ def rx_classify.classify_rx_event
             if k_gap < burst_gap_threshold_ns
             then ok rx_classify.RxAttribution.WireBurst
             else ok rx_classify.RxAttribution.OnTime
-      else
-        match kernel_rx_gap_ns with
-        | none => ok rx_classify.RxAttribution.OnTime
-        | some k_gap =>
-          if k_gap < burst_gap_threshold_ns
-          then ok rx_classify.RxAttribution.WireBurst
-          else ok rx_classify.RxAttribution.OnTime
+
+/-- [sprinkler_core::rx_classify::evaluate_rx_packet]:
+    Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 278:0-320:1
+    Visibility: public -/
+def rx_classify.evaluate_rx_packet
+  (prev_kernel_rx_ns : Option Std.U64) (cur_kernel_rx_ns : Option Std.U64)
+  (prev_userspace_rx_ns : Option Std.U64) (userspace_rx_ns : Std.U64)
+  (mono_gap_ns : Option Std.U64) (socket_drop_delta : Std.U64)
+  (missing_seq_count : Std.U64) (burst_gap_threshold_ns : Std.U64)
+  (vm_delay_threshold_ns : Std.U64) (clock_step_tolerance_ns : Std.U64) :
+  Result rx_classify.RxPacketTiming
+  := do
+  let kernel_gap ←
+    rx_classify.checked_kernel_rx_gap_ns prev_kernel_rx_ns cur_kernel_rx_ns
+  let kernel_rx_gap_ns ← rx_classify.valid_kernel_gap kernel_gap
+  let queue_delay_ns ←
+    match cur_kernel_rx_ns with
+    | none => ok none
+    | some k => rx_classify.checked_rx_queue_delay_ns k userspace_rx_ns
+  let clock_step ←
+    rx_classify.detect_rx_clock_step kernel_gap cur_kernel_rx_ns
+      userspace_rx_ns prev_userspace_rx_ns mono_gap_ns clock_step_tolerance_ns
+  let i ← lift (core.option.Option.unwrap_or queue_delay_ns 0#u64)
+  let attribution ←
+    rx_classify.classify_rx_event kernel_rx_gap_ns i socket_drop_delta
+      missing_seq_count burst_gap_threshold_ns vm_delay_threshold_ns clock_step
+  ok { kernel_gap, kernel_rx_gap_ns, queue_delay_ns, clock_step, attribution }
 
 /-- [sprinkler_core::sink::MISSING_WINDOW_CAP]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 7:0-7:43
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 8:0-8:43
     Visibility: public -/
 @[global_simps, irreducible]
 def sink.MISSING_WINDOW_CAP : Std.Usize := 1024#usize
 
+/-- [sprinkler_core::sink::RETIRED_SESSIONS_CAP]
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 9:0-9:43
+    Visibility: public -/
+@[global_simps, irreducible]
+def sink.RETIRED_SESSIONS_CAP : Std.Usize := 16#usize
+
 /-- [sprinkler_core::sink::SESSION_RESET_IDLE_NS]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 8:0-8:53
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 10:0-10:53
     Visibility: public -/
 @[global_simps, irreducible]
 def sink.SESSION_RESET_IDLE_NS : Std.U64 := 2000000000#u64
 
 /-- [sprinkler_core::sink::SESSION_RESET_MIN_HI]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 9:0-9:41
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 11:0-11:41
     Visibility: public -/
 @[global_simps, irreducible] def sink.SESSION_RESET_MIN_HI : Std.U64 := 64#u64
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::new]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 19:4-24:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 21:4-26:5
     Visibility: public -/
 def sink.MissingWindow.new : Result sink.MissingWindow := do
   let a := Array.repeat 1024#usize 0#u64
   ok { seqs := a, len := 0#usize }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::clear]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 26:4-28:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 28:4-30:5
     Visibility: public -/
 def sink.MissingWindow.clear
   (self : sink.MissingWindow) : Result sink.MissingWindow := do
   ok { self with len := 0#usize }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::insert]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 32:4-40:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 34:4-42:5
     Visibility: public -/
 def sink.MissingWindow.insert
   (self : sink.MissingWindow) (seq : Std.U64) :
@@ -1252,7 +1787,7 @@ def sink.MissingWindow.insert
   else ok (false, self)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::remove]: loop body 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 45:8-55:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 47:8-57:5
     Visibility: public -/
 @[rust_loop_body]
 def sink.MissingWindow.remove_loop.body
@@ -1274,7 +1809,7 @@ def sink.MissingWindow.remove_loop.body
   else ok (done (false, self.seqs, self.len))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::remove]: loop 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 45:8-55:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 47:8-57:5
     Visibility: public -/
 @[rust_loop]
 def sink.MissingWindow.remove_loop
@@ -1286,7 +1821,7 @@ def sink.MissingWindow.remove_loop
     i
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::MissingWindow}::remove]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 43:4-55:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 45:4-57:5
     Visibility: public -/
 def sink.MissingWindow.remove
   (self : sink.MissingWindow) (seq : Std.U64) :
@@ -1296,27 +1831,121 @@ def sink.MissingWindow.remove
   ok (b, { seqs := a, len := i })
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::MissingWindow}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 59:4-61:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 61:4-63:5
     Visibility: public -/
 def sink.MissingWindow.Insts.CoreDefaultDefault.default
   : Result sink.MissingWindow := do
   sink.MissingWindow.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::MissingWindow}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 58:0-62:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 60:0-64:1 -/
 @[reducible]
 def sink.MissingWindow.Insts.CoreDefaultDefault : core.default.Default
   sink.MissingWindow := {
   default := sink.MissingWindow.Insts.CoreDefaultDefault.default
 }
 
+/-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::new]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 75:4-81:5
+    Visibility: public -/
+def sink.RetiredSessions.new : Result sink.RetiredSessions := do
+  let a := Array.repeat 16#usize 0#u64
+  ok { ids := a, len := 0#usize, next_slot := 0#usize }
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::clear]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 83:4-86:5
+    Visibility: public -/
+def sink.RetiredSessions.clear
+  (self : sink.RetiredSessions) : Result sink.RetiredSessions := do
+  ok { self with len := 0#usize, next_slot := 0#usize }
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::contains]: loop body 0:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 91:8-98:5
+    Visibility: public -/
+@[rust_loop_body]
+def sink.RetiredSessions.contains_loop.body
+  (self : sink.RetiredSessions) (sid : Std.U64) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if i < self.len
+  then
+    let i1 ← Array.index_usize self.ids i
+    if i1 = sid
+    then ok (done true)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done false)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::contains]: loop 0:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 91:8-98:5
+    Visibility: public -/
+@[rust_loop]
+def sink.RetiredSessions.contains_loop
+  (self : sink.RetiredSessions) (sid : Std.U64) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => sink.RetiredSessions.contains_loop.body self sid i1)
+    i
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::contains]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 89:4-98:5
+    Visibility: public -/
+@[reducible]
+def sink.RetiredSessions.contains
+  (self : sink.RetiredSessions) (sid : Std.U64) : Result Bool := do
+  sink.RetiredSessions.contains_loop self sid 0#usize
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::insert]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 102:4-117:5
+    Visibility: public -/
+def sink.RetiredSessions.insert
+  (self : sink.RetiredSessions) (sid : Std.U64) :
+  Result sink.RetiredSessions
+  := do
+  let b ← sink.RetiredSessions.contains self sid
+  if b
+  then ok self
+  else
+    if self.len < sink.RETIRED_SESSIONS_CAP
+    then
+      let a ← Array.update self.ids self.len sid
+      let i ← self.len + 1#usize
+      ok { self with ids := a, len := i }
+    else
+      let (_, index_mut_back) ← Array.index_mut_usize self.ids self.next_slot
+      let i ← self.next_slot + 1#usize
+      if i < sink.RETIRED_SESSIONS_CAP
+      then
+        let a := index_mut_back sid
+        ok { self with ids := a, next_slot := i }
+      else
+        let a := index_mut_back sid
+        ok { self with ids := a, next_slot := 0#usize }
+
+/-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::RetiredSessions}::default]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 121:4-123:5
+    Visibility: public -/
+def sink.RetiredSessions.Insts.CoreDefaultDefault.default
+  : Result sink.RetiredSessions := do
+  sink.RetiredSessions.new
+
+/-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::RetiredSessions}]
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 120:0-124:1 -/
+@[reducible]
+def sink.RetiredSessions.Insts.CoreDefaultDefault : core.default.Default
+  sink.RetiredSessions := {
+  default := sink.RetiredSessions.Insts.CoreDefaultDefault.default
+}
+
 /-- [sprinkler_core::sink::should_reset_session]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 84:0-112:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 151:0-187:1
     Visibility: public -/
 def sink.should_reset_session
   (multi_session : Bool) (seq : Std.U64) (tx_ns : Std.U64)
   (highest_seq : Option Std.U64) (last_tx_ns : Option Std.U64)
-  (raw_rx_gap_ns : Option Std.U64) :
+  (raw_rx_gap_ns : Option Std.U64) (active_session_id : Option Std.U64)
+  (wire_session_id : Option Std.U64) :
   Result Bool
   := do
   if multi_session
@@ -1324,17 +1953,31 @@ def sink.should_reset_session
     match highest_seq with
     | none => ok false
     | some h =>
-      let idle_enough ←
-        match raw_rx_gap_ns with
-        | none => ok false
-        | some g => ok (g >= sink.SESSION_RESET_IDLE_NS)
-      if seq = 0#u64
-      then
-        if h >= sink.SESSION_RESET_MIN_HI
-        then ok true
-        else
-          if idle_enough
-          then ok true
+      match active_session_id with
+      | none =>
+        match wire_session_id with
+        | none =>
+          let idle_enough ←
+            match raw_rx_gap_ns with
+            | none => ok false
+            | some g => ok (g >= sink.SESSION_RESET_IDLE_NS)
+          if seq = 0#u64
+          then
+            if h >= sink.SESSION_RESET_MIN_HI
+            then ok true
+            else
+              if idle_enough
+              then ok true
+              else
+                if idle_enough
+                then
+                  if seq < h
+                  then
+                    match last_tx_ns with
+                    | none => ok false
+                    | some prev_tx => ok (tx_ns < prev_tx)
+                  else ok false
+                else ok false
           else
             if idle_enough
             then
@@ -1345,23 +1988,19 @@ def sink.should_reset_session
                 | some prev_tx => ok (tx_ns < prev_tx)
               else ok false
             else ok false
-      else
-        if idle_enough
-        then
-          if seq < h
-          then
-            match last_tx_ns with
-            | none => ok false
-            | some prev_tx => ok (tx_ns < prev_tx)
-          else ok false
-        else ok false
+        | some _ => ok true
+      | some active =>
+        match wire_session_id with
+        | none => ok true
+        | some incoming => ok (active != incoming)
   else ok false
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::new]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 128:4-139:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 206:4-220:5
     Visibility: public -/
 def sink.SinkSeqState.new : Result sink.SinkSeqState := do
   let mw ← sink.MissingWindow.new
+  let rs ← sink.RetiredSessions.new
   ok
     {
       received := 0#u64,
@@ -1369,13 +2008,16 @@ def sink.SinkSeqState.new : Result sink.SinkSeqState := do
       out_of_order := 0#u64,
       invalid_magic := 0#u64,
       session_resets := 0#u64,
+      stale_session_packets := 0#u64,
       highest_seq := none,
       last_tx_ns := none,
-      missing_window := mw
+      active_session_id := none,
+      missing_window := mw,
+      retired_sessions := rs
     }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_invalid_magic]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 143:4-146:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 224:4-227:5
     Visibility: public -/
 def sink.SinkSeqState.on_invalid_magic
   (self : sink.SinkSeqState) : Result sink.SinkSeqState := do
@@ -1384,7 +2026,7 @@ def sink.SinkSeqState.on_invalid_magic
   ok { self with received := i, invalid_magic := i1 }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 200:24-203:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop0.body
@@ -1401,7 +2043,7 @@ def sink.SinkSeqState.on_stamped_loop0.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 200:24-203:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop0
@@ -1413,7 +2055,7 @@ def sink.SinkSeqState.on_stamped_loop0
     (mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 1:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 200:24-203:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop1.body
@@ -1430,7 +2072,7 @@ def sink.SinkSeqState.on_stamped_loop1.body
   else ok (done mw)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 1:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 200:24-203:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop1
@@ -1441,70 +2083,1660 @@ def sink.SinkSeqState.on_stamped_loop1
     (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop1.body hi gap mw1 k1)
     (mw, k)
 
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 2:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop_body]
+def sink.SinkSeqState.on_stamped_loop2.body
+  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
+  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  := do
+  if k < gap
+  then
+    let i ← hi + 1#u64
+    let i1 ← i + k
+    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let k1 ← k + 1#u64
+    ok (cont (mw1, k1))
+  else ok (done mw)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 2:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop]
+def sink.SinkSeqState.on_stamped_loop2
+  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
+  Result sink.MissingWindow
+  := do
+  loop
+    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop2.body hi gap mw1 k1)
+    (mw, k)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 3:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop_body]
+def sink.SinkSeqState.on_stamped_loop3.body
+  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
+  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  := do
+  if k < gap
+  then
+    let i ← hi + 1#u64
+    let i1 ← i + k
+    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let k1 ← k + 1#u64
+    ok (cont (mw1, k1))
+  else ok (done mw)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 3:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop]
+def sink.SinkSeqState.on_stamped_loop3
+  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
+  Result sink.MissingWindow
+  := do
+  loop
+    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop3.body hi gap mw1 k1)
+    (mw, k)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 4:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop_body]
+def sink.SinkSeqState.on_stamped_loop4.body
+  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
+  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  := do
+  if k < gap
+  then
+    let i ← hi + 1#u64
+    let i1 ← i + k
+    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let k1 ← k + 1#u64
+    ok (cont (mw1, k1))
+  else ok (done mw)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 4:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop]
+def sink.SinkSeqState.on_stamped_loop4
+  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
+  Result sink.MissingWindow
+  := do
+  loop
+    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop4.body hi gap mw1 k1)
+    (mw, k)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 5:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop_body]
+def sink.SinkSeqState.on_stamped_loop5.body
+  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
+  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  := do
+  if k < gap
+  then
+    let i ← hi + 1#u64
+    let i1 ← i + k
+    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let k1 ← k + 1#u64
+    ok (cont (mw1, k1))
+  else ok (done mw)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 5:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop]
+def sink.SinkSeqState.on_stamped_loop5
+  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
+  Result sink.MissingWindow
+  := do
+  loop
+    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop5.body hi gap mw1 k1)
+    (mw, k)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 6:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop_body]
+def sink.SinkSeqState.on_stamped_loop6.body
+  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
+  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  := do
+  if k < gap
+  then
+    let i ← hi + 1#u64
+    let i1 ← i + k
+    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let k1 ← k + 1#u64
+    ok (cont (mw1, k1))
+  else ok (done mw)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 6:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop]
+def sink.SinkSeqState.on_stamped_loop6
+  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
+  Result sink.MissingWindow
+  := do
+  loop
+    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop6.body hi gap mw1 k1)
+    (mw, k)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 7:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop_body]
+def sink.SinkSeqState.on_stamped_loop7.body
+  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
+  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  := do
+  if k < gap
+  then
+    let i ← hi + 1#u64
+    let i1 ← i + k
+    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let k1 ← k + 1#u64
+    ok (cont (mw1, k1))
+  else ok (done mw)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 7:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop]
+def sink.SinkSeqState.on_stamped_loop7
+  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
+  Result sink.MissingWindow
+  := do
+  loop
+    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop7.body hi gap mw1 k1)
+    (mw, k)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 8:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop_body]
+def sink.SinkSeqState.on_stamped_loop8.body
+  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
+  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  := do
+  if k < gap
+  then
+    let i ← hi + 1#u64
+    let i1 ← i + k
+    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let k1 ← k + 1#u64
+    ok (cont (mw1, k1))
+  else ok (done mw)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 8:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop]
+def sink.SinkSeqState.on_stamped_loop8
+  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
+  Result sink.MissingWindow
+  := do
+  loop
+    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop8.body hi gap mw1 k1)
+    (mw, k)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 9:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop_body]
+def sink.SinkSeqState.on_stamped_loop9.body
+  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
+  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  := do
+  if k < gap
+  then
+    let i ← hi + 1#u64
+    let i1 ← i + k
+    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let k1 ← k + 1#u64
+    ok (cont (mw1, k1))
+  else ok (done mw)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 9:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop]
+def sink.SinkSeqState.on_stamped_loop9
+  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
+  Result sink.MissingWindow
+  := do
+  loop
+    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop9.body hi gap mw1 k1)
+    (mw, k)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 10:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop_body]
+def sink.SinkSeqState.on_stamped_loop10.body
+  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
+  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  := do
+  if k < gap
+  then
+    let i ← hi + 1#u64
+    let i1 ← i + k
+    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let k1 ← k + 1#u64
+    ok (cont (mw1, k1))
+  else ok (done mw)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 10:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop]
+def sink.SinkSeqState.on_stamped_loop10
+  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
+  Result sink.MissingWindow
+  := do
+  loop
+    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop10.body hi gap mw1 k1)
+    (mw, k)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 11:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop_body]
+def sink.SinkSeqState.on_stamped_loop11.body
+  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
+  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  := do
+  if k < gap
+  then
+    let i ← hi + 1#u64
+    let i1 ← i + k
+    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let k1 ← k + 1#u64
+    ok (cont (mw1, k1))
+  else ok (done mw)
+
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 11:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:24-315:25
+    Visibility: public -/
+@[rust_loop]
+def sink.SinkSeqState.on_stamped_loop11
+  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
+  Result sink.MissingWindow
+  := do
+  loop
+    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop11.body hi gap mw1 k1)
+    (mw, k)
+
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 150:4-234:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 231:4-346:5
     Visibility: public -/
 def sink.SinkSeqState.on_stamped
   (self : sink.SinkSeqState) (seq : Std.U64) (tx_ns : Std.U64)
-  (multi_session : Bool) (raw_rx_gap_ns : Option Std.U64) :
+  (multi_session : Bool) (raw_rx_gap_ns : Option Std.U64)
+  (wire_session_id : Option Std.U64) :
   Result ((sink.SeqOutcome × (Option Std.U64)) × sink.SinkSeqState)
   := do
   let i ← lift (core.num.U64.saturating_add self.received 1#u64)
-  let b ←
-    sink.should_reset_session multi_session seq tx_ns self.highest_seq
-      self.last_tx_ns raw_rx_gap_ns
-  if b
+  if multi_session
   then
-    let prev_hi ← lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
-    let i1 ← lift (core.num.U64.saturating_add self.session_resets 1#u64)
-    let mw ← sink.MissingWindow.clear self.missing_window
-    ok ((sink.SeqOutcome.SessionReset prev_hi, none),
-      {
-        self
-          with
-          received := i,
-          session_resets := i1,
-          highest_seq := (some seq),
-          last_tx_ns := (some tx_ns),
-          missing_window := mw
-      })
-  else
     match self.highest_seq with
     | none =>
-      ok ((sink.SeqOutcome.FirstPacket, none),
+      let b ←
+        sink.should_reset_session multi_session seq tx_ns self.highest_seq
+          self.last_tx_ns raw_rx_gap_ns self.active_session_id wire_session_id
+      if b
+      then
+        let (rs, wire_session_id1) ←
+          match self.active_session_id with
+          | none => ok (self.retired_sessions, wire_session_id)
+          | some old_sid =>
+            do
+            let retire ←
+              match wire_session_id with
+              | none => ok true
+              | some in_sid => ok (in_sid != old_sid)
+            let rs1 ←
+              if retire
+              then sink.RetiredSessions.insert self.retired_sessions old_sid
+              else ok self.retired_sessions
+            ok (rs1, wire_session_id)
+        let prev_hi ←
+          lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
+        let i1 ← lift (core.num.U64.saturating_add self.session_resets 1#u64)
+        let mw ← sink.MissingWindow.clear self.missing_window
+        ok ((sink.SeqOutcome.SessionReset prev_hi, none),
+          {
+            self
+              with
+              received := i,
+              session_resets := i1,
+              highest_seq := (some seq),
+              last_tx_ns := (some tx_ns),
+              active_session_id := wire_session_id1,
+              missing_window := mw,
+              retired_sessions := rs
+          })
+      else
+        match self.highest_seq with
+        | none =>
+          ok ((sink.SeqOutcome.FirstPacket, none),
+            {
+              self
+                with
+                received := i,
+                highest_seq := (some seq),
+                last_tx_ns := (some tx_ns),
+                active_session_id := wire_session_id
+            })
+        | some hi =>
+          let i1 ← lift (core.num.U64.saturating_add hi 1#u64)
+          if seq = i1
+          then
+            if hi < core.num.U64.MAX
+            then
+              match self.last_tx_ns with
+              | none =>
+                ok ((sink.SeqOutcome.InOrder, none),
+                  {
+                    self
+                      with
+                      received := i,
+                      highest_seq := (some seq),
+                      last_tx_ns := (some tx_ns)
+                  })
+              | some prev_tx =>
+                let i2 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                ok ((sink.SeqOutcome.InOrder, some i2),
+                  {
+                    self
+                      with
+                      received := i,
+                      highest_seq := (some seq),
+                      last_tx_ns := (some tx_ns)
+                  })
+            else
+              if seq > hi
+              then
+                let i2 ← seq - hi
+                let gap ← i2 - 1#u64
+                let i3 ← lift (core.num.U64.saturating_add self.missing gap)
+                let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+                if gap <= i4
+                then
+                  let mw ←
+                    sink.SinkSeqState.on_stamped_loop0 self.missing_window hi
+                      gap 0#u64
+                  let tx_gap_ns ←
+                    match self.last_tx_ns with
+                    | none => ok none
+                    | some prev_tx =>
+                      do
+                      let i5 ←
+                        lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                      ok (some i5)
+                  let i5 ← hi + 1#u64
+                  let i6 ← seq - 1#u64
+                  ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                    {
+                      self
+                        with
+                        received := i,
+                        missing := i3,
+                        highest_seq := (some seq),
+                        last_tx_ns := (some tx_ns),
+                        missing_window := mw
+                    })
+                else
+                  let tx_gap_ns ←
+                    match self.last_tx_ns with
+                    | none => ok none
+                    | some prev_tx =>
+                      do
+                      let i5 ←
+                        lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                      ok (some i5)
+                  let i5 ← hi + 1#u64
+                  let i6 ← seq - 1#u64
+                  ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                    {
+                      self
+                        with
+                        received := i,
+                        missing := i3,
+                        highest_seq := (some seq),
+                        last_tx_ns := (some tx_ns)
+                    })
+              else
+                let i2 ←
+                  lift (core.num.U64.saturating_add self.out_of_order 1#u64)
+                let (recovered, mw) ←
+                  sink.MissingWindow.remove self.missing_window seq
+                if recovered
+                then
+                  let i3 ←
+                    lift (core.num.U64.saturating_sub self.missing 1#u64)
+                  ok ((sink.SeqOutcome.LatePacket recovered, none),
+                    {
+                      self
+                        with
+                        received := i,
+                        missing := i3,
+                        out_of_order := i2,
+                        missing_window := mw
+                    })
+                else
+                  ok ((sink.SeqOutcome.LatePacket recovered, none),
+                    {
+                      self
+                        with
+                        received := i, out_of_order := i2, missing_window := mw
+                    })
+          else
+            if seq > hi
+            then
+              let i2 ← seq - hi
+              let gap ← i2 - 1#u64
+              let i3 ← lift (core.num.U64.saturating_add self.missing gap)
+              let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+              if gap <= i4
+              then
+                let mw ←
+                  sink.SinkSeqState.on_stamped_loop1 self.missing_window hi gap
+                    0#u64
+                let tx_gap_ns ←
+                  match self.last_tx_ns with
+                  | none => ok none
+                  | some prev_tx =>
+                    do
+                    let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                    ok (some i5)
+                let i5 ← hi + 1#u64
+                let i6 ← seq - 1#u64
+                ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                  {
+                    self
+                      with
+                      received := i,
+                      missing := i3,
+                      highest_seq := (some seq),
+                      last_tx_ns := (some tx_ns),
+                      missing_window := mw
+                  })
+              else
+                let tx_gap_ns ←
+                  match self.last_tx_ns with
+                  | none => ok none
+                  | some prev_tx =>
+                    do
+                    let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                    ok (some i5)
+                let i5 ← hi + 1#u64
+                let i6 ← seq - 1#u64
+                ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                  {
+                    self
+                      with
+                      received := i,
+                      missing := i3,
+                      highest_seq := (some seq),
+                      last_tx_ns := (some tx_ns)
+                  })
+            else
+              let i2 ←
+                lift (core.num.U64.saturating_add self.out_of_order 1#u64)
+              let (recovered, mw) ←
+                sink.MissingWindow.remove self.missing_window seq
+              if recovered
+              then
+                let i3 ←
+                  lift (core.num.U64.saturating_sub self.missing 1#u64)
+                ok ((sink.SeqOutcome.LatePacket recovered, none),
+                  {
+                    self
+                      with
+                      received := i,
+                      missing := i3,
+                      out_of_order := i2,
+                      missing_window := mw
+                  })
+              else
+                ok ((sink.SeqOutcome.LatePacket recovered, none),
+                  {
+                    self
+                      with
+                      received := i, out_of_order := i2, missing_window := mw
+                  })
+    | some _ =>
+      match self.active_session_id with
+      | none =>
+        let b ←
+          sink.should_reset_session multi_session seq tx_ns self.highest_seq
+            self.last_tx_ns raw_rx_gap_ns self.active_session_id
+            wire_session_id
+        if b
+        then
+          let (rs, wire_session_id1) ←
+            match self.active_session_id with
+            | none => ok (self.retired_sessions, wire_session_id)
+            | some old_sid =>
+              do
+              let retire ←
+                match wire_session_id with
+                | none => ok true
+                | some in_sid => ok (in_sid != old_sid)
+              let rs1 ←
+                if retire
+                then sink.RetiredSessions.insert self.retired_sessions old_sid
+                else ok self.retired_sessions
+              ok (rs1, wire_session_id)
+          let prev_hi ←
+            lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
+          let i1 ←
+            lift (core.num.U64.saturating_add self.session_resets 1#u64)
+          let mw ← sink.MissingWindow.clear self.missing_window
+          ok ((sink.SeqOutcome.SessionReset prev_hi, none),
+            {
+              self
+                with
+                received := i,
+                session_resets := i1,
+                highest_seq := (some seq),
+                last_tx_ns := (some tx_ns),
+                active_session_id := wire_session_id1,
+                missing_window := mw,
+                retired_sessions := rs
+            })
+        else
+          match self.highest_seq with
+          | none =>
+            ok ((sink.SeqOutcome.FirstPacket, none),
+              {
+                self
+                  with
+                  received := i,
+                  highest_seq := (some seq),
+                  last_tx_ns := (some tx_ns),
+                  active_session_id := wire_session_id
+              })
+          | some hi =>
+            let i1 ← lift (core.num.U64.saturating_add hi 1#u64)
+            if seq = i1
+            then
+              if hi < core.num.U64.MAX
+              then
+                match self.last_tx_ns with
+                | none =>
+                  ok ((sink.SeqOutcome.InOrder, none),
+                    {
+                      self
+                        with
+                        received := i,
+                        highest_seq := (some seq),
+                        last_tx_ns := (some tx_ns)
+                    })
+                | some prev_tx =>
+                  let i2 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                  ok ((sink.SeqOutcome.InOrder, some i2),
+                    {
+                      self
+                        with
+                        received := i,
+                        highest_seq := (some seq),
+                        last_tx_ns := (some tx_ns)
+                    })
+              else
+                if seq > hi
+                then
+                  let i2 ← seq - hi
+                  let gap ← i2 - 1#u64
+                  let i3 ←
+                    lift (core.num.U64.saturating_add self.missing gap)
+                  let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+                  if gap <= i4
+                  then
+                    let mw ←
+                      sink.SinkSeqState.on_stamped_loop2 self.missing_window hi
+                        gap 0#u64
+                    let tx_gap_ns ←
+                      match self.last_tx_ns with
+                      | none => ok none
+                      | some prev_tx =>
+                        do
+                        let i5 ←
+                          lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                        ok (some i5)
+                    let i5 ← hi + 1#u64
+                    let i6 ← seq - 1#u64
+                    ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                      {
+                        self
+                          with
+                          received := i,
+                          missing := i3,
+                          highest_seq := (some seq),
+                          last_tx_ns := (some tx_ns),
+                          missing_window := mw
+                      })
+                  else
+                    let tx_gap_ns ←
+                      match self.last_tx_ns with
+                      | none => ok none
+                      | some prev_tx =>
+                        do
+                        let i5 ←
+                          lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                        ok (some i5)
+                    let i5 ← hi + 1#u64
+                    let i6 ← seq - 1#u64
+                    ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                      {
+                        self
+                          with
+                          received := i,
+                          missing := i3,
+                          highest_seq := (some seq),
+                          last_tx_ns := (some tx_ns)
+                      })
+                else
+                  let i2 ←
+                    lift (core.num.U64.saturating_add self.out_of_order 1#u64)
+                  let (recovered, mw) ←
+                    sink.MissingWindow.remove self.missing_window seq
+                  if recovered
+                  then
+                    let i3 ←
+                      lift (core.num.U64.saturating_sub self.missing 1#u64)
+                    ok ((sink.SeqOutcome.LatePacket recovered, none),
+                      {
+                        self
+                          with
+                          received := i,
+                          missing := i3,
+                          out_of_order := i2,
+                          missing_window := mw
+                      })
+                  else
+                    ok ((sink.SeqOutcome.LatePacket recovered, none),
+                      {
+                        self
+                          with
+                          received := i,
+                          out_of_order := i2,
+                          missing_window := mw
+                      })
+            else
+              if seq > hi
+              then
+                let i2 ← seq - hi
+                let gap ← i2 - 1#u64
+                let i3 ← lift (core.num.U64.saturating_add self.missing gap)
+                let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+                if gap <= i4
+                then
+                  let mw ←
+                    sink.SinkSeqState.on_stamped_loop3 self.missing_window hi
+                      gap 0#u64
+                  let tx_gap_ns ←
+                    match self.last_tx_ns with
+                    | none => ok none
+                    | some prev_tx =>
+                      do
+                      let i5 ←
+                        lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                      ok (some i5)
+                  let i5 ← hi + 1#u64
+                  let i6 ← seq - 1#u64
+                  ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                    {
+                      self
+                        with
+                        received := i,
+                        missing := i3,
+                        highest_seq := (some seq),
+                        last_tx_ns := (some tx_ns),
+                        missing_window := mw
+                    })
+                else
+                  let tx_gap_ns ←
+                    match self.last_tx_ns with
+                    | none => ok none
+                    | some prev_tx =>
+                      do
+                      let i5 ←
+                        lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                      ok (some i5)
+                  let i5 ← hi + 1#u64
+                  let i6 ← seq - 1#u64
+                  ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                    {
+                      self
+                        with
+                        received := i,
+                        missing := i3,
+                        highest_seq := (some seq),
+                        last_tx_ns := (some tx_ns)
+                    })
+              else
+                let i2 ←
+                  lift (core.num.U64.saturating_add self.out_of_order 1#u64)
+                let (recovered, mw) ←
+                  sink.MissingWindow.remove self.missing_window seq
+                if recovered
+                then
+                  let i3 ←
+                    lift (core.num.U64.saturating_sub self.missing 1#u64)
+                  ok ((sink.SeqOutcome.LatePacket recovered, none),
+                    {
+                      self
+                        with
+                        received := i,
+                        missing := i3,
+                        out_of_order := i2,
+                        missing_window := mw
+                    })
+                else
+                  ok ((sink.SeqOutcome.LatePacket recovered, none),
+                    {
+                      self
+                        with
+                        received := i, out_of_order := i2, missing_window := mw
+                    })
+      | some active_sid =>
+        match wire_session_id with
+        | none =>
+          let b ←
+            sink.should_reset_session multi_session seq tx_ns self.highest_seq
+              self.last_tx_ns raw_rx_gap_ns self.active_session_id
+              wire_session_id
+          if b
+          then
+            let (rs, wire_session_id1) ←
+              match self.active_session_id with
+              | none => ok (self.retired_sessions, wire_session_id)
+              | some old_sid =>
+                do
+                let retire ←
+                  match wire_session_id with
+                  | none => ok true
+                  | some in_sid => ok (in_sid != old_sid)
+                let rs1 ←
+                  if retire
+                  then
+                    sink.RetiredSessions.insert self.retired_sessions old_sid
+                  else ok self.retired_sessions
+                ok (rs1, wire_session_id)
+            let prev_hi ←
+              lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
+            let i1 ←
+              lift (core.num.U64.saturating_add self.session_resets 1#u64)
+            let mw ← sink.MissingWindow.clear self.missing_window
+            ok ((sink.SeqOutcome.SessionReset prev_hi, none),
+              {
+                self
+                  with
+                  received := i,
+                  session_resets := i1,
+                  highest_seq := (some seq),
+                  last_tx_ns := (some tx_ns),
+                  active_session_id := wire_session_id1,
+                  missing_window := mw,
+                  retired_sessions := rs
+              })
+          else
+            match self.highest_seq with
+            | none =>
+              ok ((sink.SeqOutcome.FirstPacket, none),
+                {
+                  self
+                    with
+                    received := i,
+                    highest_seq := (some seq),
+                    last_tx_ns := (some tx_ns),
+                    active_session_id := wire_session_id
+                })
+            | some hi =>
+              let i1 ← lift (core.num.U64.saturating_add hi 1#u64)
+              if seq = i1
+              then
+                if hi < core.num.U64.MAX
+                then
+                  match self.last_tx_ns with
+                  | none =>
+                    ok ((sink.SeqOutcome.InOrder, none),
+                      {
+                        self
+                          with
+                          received := i,
+                          highest_seq := (some seq),
+                          last_tx_ns := (some tx_ns)
+                      })
+                  | some prev_tx =>
+                    let i2 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                    ok ((sink.SeqOutcome.InOrder, some i2),
+                      {
+                        self
+                          with
+                          received := i,
+                          highest_seq := (some seq),
+                          last_tx_ns := (some tx_ns)
+                      })
+                else
+                  if seq > hi
+                  then
+                    let i2 ← seq - hi
+                    let gap ← i2 - 1#u64
+                    let i3 ←
+                      lift (core.num.U64.saturating_add self.missing gap)
+                    let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+                    if gap <= i4
+                    then
+                      let mw ←
+                        sink.SinkSeqState.on_stamped_loop4 self.missing_window
+                          hi gap 0#u64
+                      let tx_gap_ns ←
+                        match self.last_tx_ns with
+                        | none => ok none
+                        | some prev_tx =>
+                          do
+                          let i5 ←
+                            lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                          ok (some i5)
+                      let i5 ← hi + 1#u64
+                      let i6 ← seq - 1#u64
+                      ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                        {
+                          self
+                            with
+                            received := i,
+                            missing := i3,
+                            highest_seq := (some seq),
+                            last_tx_ns := (some tx_ns),
+                            missing_window := mw
+                        })
+                    else
+                      let tx_gap_ns ←
+                        match self.last_tx_ns with
+                        | none => ok none
+                        | some prev_tx =>
+                          do
+                          let i5 ←
+                            lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                          ok (some i5)
+                      let i5 ← hi + 1#u64
+                      let i6 ← seq - 1#u64
+                      ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                        {
+                          self
+                            with
+                            received := i,
+                            missing := i3,
+                            highest_seq := (some seq),
+                            last_tx_ns := (some tx_ns)
+                        })
+                  else
+                    let i2 ←
+                      lift (core.num.U64.saturating_add self.out_of_order
+                        1#u64)
+                    let (recovered, mw) ←
+                      sink.MissingWindow.remove self.missing_window seq
+                    if recovered
+                    then
+                      let i3 ←
+                        lift (core.num.U64.saturating_sub self.missing 1#u64)
+                      ok ((sink.SeqOutcome.LatePacket recovered, none),
+                        {
+                          self
+                            with
+                            received := i,
+                            missing := i3,
+                            out_of_order := i2,
+                            missing_window := mw
+                        })
+                    else
+                      ok ((sink.SeqOutcome.LatePacket recovered, none),
+                        {
+                          self
+                            with
+                            received := i,
+                            out_of_order := i2,
+                            missing_window := mw
+                        })
+              else
+                if seq > hi
+                then
+                  let i2 ← seq - hi
+                  let gap ← i2 - 1#u64
+                  let i3 ←
+                    lift (core.num.U64.saturating_add self.missing gap)
+                  let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+                  if gap <= i4
+                  then
+                    let mw ←
+                      sink.SinkSeqState.on_stamped_loop5 self.missing_window hi
+                        gap 0#u64
+                    let tx_gap_ns ←
+                      match self.last_tx_ns with
+                      | none => ok none
+                      | some prev_tx =>
+                        do
+                        let i5 ←
+                          lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                        ok (some i5)
+                    let i5 ← hi + 1#u64
+                    let i6 ← seq - 1#u64
+                    ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                      {
+                        self
+                          with
+                          received := i,
+                          missing := i3,
+                          highest_seq := (some seq),
+                          last_tx_ns := (some tx_ns),
+                          missing_window := mw
+                      })
+                  else
+                    let tx_gap_ns ←
+                      match self.last_tx_ns with
+                      | none => ok none
+                      | some prev_tx =>
+                        do
+                        let i5 ←
+                          lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                        ok (some i5)
+                    let i5 ← hi + 1#u64
+                    let i6 ← seq - 1#u64
+                    ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                      {
+                        self
+                          with
+                          received := i,
+                          missing := i3,
+                          highest_seq := (some seq),
+                          last_tx_ns := (some tx_ns)
+                      })
+                else
+                  let i2 ←
+                    lift (core.num.U64.saturating_add self.out_of_order 1#u64)
+                  let (recovered, mw) ←
+                    sink.MissingWindow.remove self.missing_window seq
+                  if recovered
+                  then
+                    let i3 ←
+                      lift (core.num.U64.saturating_sub self.missing 1#u64)
+                    ok ((sink.SeqOutcome.LatePacket recovered, none),
+                      {
+                        self
+                          with
+                          received := i,
+                          missing := i3,
+                          out_of_order := i2,
+                          missing_window := mw
+                      })
+                  else
+                    ok ((sink.SeqOutcome.LatePacket recovered, none),
+                      {
+                        self
+                          with
+                          received := i,
+                          out_of_order := i2,
+                          missing_window := mw
+                      })
+        | some in_sid =>
+          if in_sid != active_sid
+          then
+            let b ←
+              sink.RetiredSessions.contains self.retired_sessions in_sid
+            if b
+            then
+              let i1 ←
+                lift (core.num.U64.saturating_add self.stale_session_packets
+                  1#u64)
+              ok ((sink.SeqOutcome.StaleSessionPacket in_sid active_sid, none),
+                { self with received := i, stale_session_packets := i1 })
+            else
+              let b1 ←
+                sink.should_reset_session multi_session seq tx_ns
+                  self.highest_seq self.last_tx_ns raw_rx_gap_ns
+                  self.active_session_id wire_session_id
+              if b1
+              then
+                let (rs, wire_session_id1) ←
+                  match self.active_session_id with
+                  | none => ok (self.retired_sessions, wire_session_id)
+                  | some old_sid =>
+                    do
+                    let retire ←
+                      match wire_session_id with
+                      | none => ok true
+                      | some in_sid1 => ok (in_sid1 != old_sid)
+                    let rs1 ←
+                      if retire
+                      then
+                        sink.RetiredSessions.insert self.retired_sessions
+                          old_sid
+                      else ok self.retired_sessions
+                    ok (rs1, wire_session_id)
+                let prev_hi ←
+                  lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
+                let i1 ←
+                  lift (core.num.U64.saturating_add self.session_resets 1#u64)
+                let mw ← sink.MissingWindow.clear self.missing_window
+                ok ((sink.SeqOutcome.SessionReset prev_hi, none),
+                  {
+                    self
+                      with
+                      received := i,
+                      session_resets := i1,
+                      highest_seq := (some seq),
+                      last_tx_ns := (some tx_ns),
+                      active_session_id := wire_session_id1,
+                      missing_window := mw,
+                      retired_sessions := rs
+                  })
+              else
+                match self.highest_seq with
+                | none =>
+                  ok ((sink.SeqOutcome.FirstPacket, none),
+                    {
+                      self
+                        with
+                        received := i,
+                        highest_seq := (some seq),
+                        last_tx_ns := (some tx_ns),
+                        active_session_id := wire_session_id
+                    })
+                | some hi =>
+                  let i1 ← lift (core.num.U64.saturating_add hi 1#u64)
+                  if seq = i1
+                  then
+                    if hi < core.num.U64.MAX
+                    then
+                      match self.last_tx_ns with
+                      | none =>
+                        ok ((sink.SeqOutcome.InOrder, none),
+                          {
+                            self
+                              with
+                              received := i,
+                              highest_seq := (some seq),
+                              last_tx_ns := (some tx_ns)
+                          })
+                      | some prev_tx =>
+                        let i2 ←
+                          lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                        ok ((sink.SeqOutcome.InOrder, some i2),
+                          {
+                            self
+                              with
+                              received := i,
+                              highest_seq := (some seq),
+                              last_tx_ns := (some tx_ns)
+                          })
+                    else
+                      if seq > hi
+                      then
+                        let i2 ← seq - hi
+                        let gap ← i2 - 1#u64
+                        let i3 ←
+                          lift (core.num.U64.saturating_add self.missing gap)
+                        let i4 ←
+                          lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+                        if gap <= i4
+                        then
+                          let mw ←
+                            sink.SinkSeqState.on_stamped_loop6
+                              self.missing_window hi gap 0#u64
+                          let tx_gap_ns ←
+                            match self.last_tx_ns with
+                            | none => ok none
+                            | some prev_tx =>
+                              do
+                              let i5 ←
+                                lift (core.num.U64.saturating_sub tx_ns
+                                  prev_tx)
+                              ok (some i5)
+                          let i5 ← hi + 1#u64
+                          let i6 ← seq - 1#u64
+                          ok ((sink.SeqOutcome.GapSkipped i5 i6 gap,
+                            tx_gap_ns),
+                            {
+                              self
+                                with
+                                received := i,
+                                missing := i3,
+                                highest_seq := (some seq),
+                                last_tx_ns := (some tx_ns),
+                                missing_window := mw
+                            })
+                        else
+                          let tx_gap_ns ←
+                            match self.last_tx_ns with
+                            | none => ok none
+                            | some prev_tx =>
+                              do
+                              let i5 ←
+                                lift (core.num.U64.saturating_sub tx_ns
+                                  prev_tx)
+                              ok (some i5)
+                          let i5 ← hi + 1#u64
+                          let i6 ← seq - 1#u64
+                          ok ((sink.SeqOutcome.GapSkipped i5 i6 gap,
+                            tx_gap_ns),
+                            {
+                              self
+                                with
+                                received := i,
+                                missing := i3,
+                                highest_seq := (some seq),
+                                last_tx_ns := (some tx_ns)
+                            })
+                      else
+                        let i2 ←
+                          lift (core.num.U64.saturating_add self.out_of_order
+                            1#u64)
+                        let (recovered, mw) ←
+                          sink.MissingWindow.remove self.missing_window seq
+                        if recovered
+                        then
+                          let i3 ←
+                            lift (core.num.U64.saturating_sub self.missing
+                              1#u64)
+                          ok ((sink.SeqOutcome.LatePacket recovered, none),
+                            {
+                              self
+                                with
+                                received := i,
+                                missing := i3,
+                                out_of_order := i2,
+                                missing_window := mw
+                            })
+                        else
+                          ok ((sink.SeqOutcome.LatePacket recovered, none),
+                            {
+                              self
+                                with
+                                received := i,
+                                out_of_order := i2,
+                                missing_window := mw
+                            })
+                  else
+                    if seq > hi
+                    then
+                      let i2 ← seq - hi
+                      let gap ← i2 - 1#u64
+                      let i3 ←
+                        lift (core.num.U64.saturating_add self.missing gap)
+                      let i4 ←
+                        lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+                      if gap <= i4
+                      then
+                        let mw ←
+                          sink.SinkSeqState.on_stamped_loop7
+                            self.missing_window hi gap 0#u64
+                        let tx_gap_ns ←
+                          match self.last_tx_ns with
+                          | none => ok none
+                          | some prev_tx =>
+                            do
+                            let i5 ←
+                              lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                            ok (some i5)
+                        let i5 ← hi + 1#u64
+                        let i6 ← seq - 1#u64
+                        ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                          {
+                            self
+                              with
+                              received := i,
+                              missing := i3,
+                              highest_seq := (some seq),
+                              last_tx_ns := (some tx_ns),
+                              missing_window := mw
+                          })
+                      else
+                        let tx_gap_ns ←
+                          match self.last_tx_ns with
+                          | none => ok none
+                          | some prev_tx =>
+                            do
+                            let i5 ←
+                              lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                            ok (some i5)
+                        let i5 ← hi + 1#u64
+                        let i6 ← seq - 1#u64
+                        ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                          {
+                            self
+                              with
+                              received := i,
+                              missing := i3,
+                              highest_seq := (some seq),
+                              last_tx_ns := (some tx_ns)
+                          })
+                    else
+                      let i2 ←
+                        lift (core.num.U64.saturating_add self.out_of_order
+                          1#u64)
+                      let (recovered, mw) ←
+                        sink.MissingWindow.remove self.missing_window seq
+                      if recovered
+                      then
+                        let i3 ←
+                          lift (core.num.U64.saturating_sub self.missing 1#u64)
+                        ok ((sink.SeqOutcome.LatePacket recovered, none),
+                          {
+                            self
+                              with
+                              received := i,
+                              missing := i3,
+                              out_of_order := i2,
+                              missing_window := mw
+                          })
+                      else
+                        ok ((sink.SeqOutcome.LatePacket recovered, none),
+                          {
+                            self
+                              with
+                              received := i,
+                              out_of_order := i2,
+                              missing_window := mw
+                          })
+          else
+            let b ←
+              sink.should_reset_session multi_session seq tx_ns
+                self.highest_seq self.last_tx_ns raw_rx_gap_ns
+                self.active_session_id wire_session_id
+            if b
+            then
+              let (rs, wire_session_id1) ←
+                match self.active_session_id with
+                | none => ok (self.retired_sessions, wire_session_id)
+                | some old_sid =>
+                  do
+                  let retire ←
+                    match wire_session_id with
+                    | none => ok true
+                    | some in_sid1 => ok (in_sid1 != old_sid)
+                  let rs1 ←
+                    if retire
+                    then
+                      sink.RetiredSessions.insert self.retired_sessions old_sid
+                    else ok self.retired_sessions
+                  ok (rs1, wire_session_id)
+              let prev_hi ←
+                lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
+              let i1 ←
+                lift (core.num.U64.saturating_add self.session_resets 1#u64)
+              let mw ← sink.MissingWindow.clear self.missing_window
+              ok ((sink.SeqOutcome.SessionReset prev_hi, none),
+                {
+                  self
+                    with
+                    received := i,
+                    session_resets := i1,
+                    highest_seq := (some seq),
+                    last_tx_ns := (some tx_ns),
+                    active_session_id := wire_session_id1,
+                    missing_window := mw,
+                    retired_sessions := rs
+                })
+            else
+              match self.highest_seq with
+              | none =>
+                ok ((sink.SeqOutcome.FirstPacket, none),
+                  {
+                    self
+                      with
+                      received := i,
+                      highest_seq := (some seq),
+                      last_tx_ns := (some tx_ns),
+                      active_session_id := wire_session_id
+                  })
+              | some hi =>
+                let i1 ← lift (core.num.U64.saturating_add hi 1#u64)
+                if seq = i1
+                then
+                  if hi < core.num.U64.MAX
+                  then
+                    match self.last_tx_ns with
+                    | none =>
+                      ok ((sink.SeqOutcome.InOrder, none),
+                        {
+                          self
+                            with
+                            received := i,
+                            highest_seq := (some seq),
+                            last_tx_ns := (some tx_ns)
+                        })
+                    | some prev_tx =>
+                      let i2 ←
+                        lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                      ok ((sink.SeqOutcome.InOrder, some i2),
+                        {
+                          self
+                            with
+                            received := i,
+                            highest_seq := (some seq),
+                            last_tx_ns := (some tx_ns)
+                        })
+                  else
+                    if seq > hi
+                    then
+                      let i2 ← seq - hi
+                      let gap ← i2 - 1#u64
+                      let i3 ←
+                        lift (core.num.U64.saturating_add self.missing gap)
+                      let i4 ←
+                        lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+                      if gap <= i4
+                      then
+                        let mw ←
+                          sink.SinkSeqState.on_stamped_loop8
+                            self.missing_window hi gap 0#u64
+                        let tx_gap_ns ←
+                          match self.last_tx_ns with
+                          | none => ok none
+                          | some prev_tx =>
+                            do
+                            let i5 ←
+                              lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                            ok (some i5)
+                        let i5 ← hi + 1#u64
+                        let i6 ← seq - 1#u64
+                        ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                          {
+                            self
+                              with
+                              received := i,
+                              missing := i3,
+                              highest_seq := (some seq),
+                              last_tx_ns := (some tx_ns),
+                              missing_window := mw
+                          })
+                      else
+                        let tx_gap_ns ←
+                          match self.last_tx_ns with
+                          | none => ok none
+                          | some prev_tx =>
+                            do
+                            let i5 ←
+                              lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                            ok (some i5)
+                        let i5 ← hi + 1#u64
+                        let i6 ← seq - 1#u64
+                        ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                          {
+                            self
+                              with
+                              received := i,
+                              missing := i3,
+                              highest_seq := (some seq),
+                              last_tx_ns := (some tx_ns)
+                          })
+                    else
+                      let i2 ←
+                        lift (core.num.U64.saturating_add self.out_of_order
+                          1#u64)
+                      let (recovered, mw) ←
+                        sink.MissingWindow.remove self.missing_window seq
+                      if recovered
+                      then
+                        let i3 ←
+                          lift (core.num.U64.saturating_sub self.missing 1#u64)
+                        ok ((sink.SeqOutcome.LatePacket recovered, none),
+                          {
+                            self
+                              with
+                              received := i,
+                              missing := i3,
+                              out_of_order := i2,
+                              missing_window := mw
+                          })
+                      else
+                        ok ((sink.SeqOutcome.LatePacket recovered, none),
+                          {
+                            self
+                              with
+                              received := i,
+                              out_of_order := i2,
+                              missing_window := mw
+                          })
+                else
+                  if seq > hi
+                  then
+                    let i2 ← seq - hi
+                    let gap ← i2 - 1#u64
+                    let i3 ←
+                      lift (core.num.U64.saturating_add self.missing gap)
+                    let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+                    if gap <= i4
+                    then
+                      let mw ←
+                        sink.SinkSeqState.on_stamped_loop9 self.missing_window
+                          hi gap 0#u64
+                      let tx_gap_ns ←
+                        match self.last_tx_ns with
+                        | none => ok none
+                        | some prev_tx =>
+                          do
+                          let i5 ←
+                            lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                          ok (some i5)
+                      let i5 ← hi + 1#u64
+                      let i6 ← seq - 1#u64
+                      ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                        {
+                          self
+                            with
+                            received := i,
+                            missing := i3,
+                            highest_seq := (some seq),
+                            last_tx_ns := (some tx_ns),
+                            missing_window := mw
+                        })
+                    else
+                      let tx_gap_ns ←
+                        match self.last_tx_ns with
+                        | none => ok none
+                        | some prev_tx =>
+                          do
+                          let i5 ←
+                            lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                          ok (some i5)
+                      let i5 ← hi + 1#u64
+                      let i6 ← seq - 1#u64
+                      ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                        {
+                          self
+                            with
+                            received := i,
+                            missing := i3,
+                            highest_seq := (some seq),
+                            last_tx_ns := (some tx_ns)
+                        })
+                  else
+                    let i2 ←
+                      lift (core.num.U64.saturating_add self.out_of_order
+                        1#u64)
+                    let (recovered, mw) ←
+                      sink.MissingWindow.remove self.missing_window seq
+                    if recovered
+                    then
+                      let i3 ←
+                        lift (core.num.U64.saturating_sub self.missing 1#u64)
+                      ok ((sink.SeqOutcome.LatePacket recovered, none),
+                        {
+                          self
+                            with
+                            received := i,
+                            missing := i3,
+                            out_of_order := i2,
+                            missing_window := mw
+                        })
+                    else
+                      ok ((sink.SeqOutcome.LatePacket recovered, none),
+                        {
+                          self
+                            with
+                            received := i,
+                            out_of_order := i2,
+                            missing_window := mw
+                        })
+  else
+    let b ←
+      sink.should_reset_session multi_session seq tx_ns self.highest_seq
+        self.last_tx_ns raw_rx_gap_ns self.active_session_id wire_session_id
+    if b
+    then
+      let (rs, wire_session_id1) ←
+        match self.active_session_id with
+        | none => ok (self.retired_sessions, wire_session_id)
+        | some old_sid =>
+          do
+          let retire ←
+            match wire_session_id with
+            | none => ok true
+            | some in_sid => ok (in_sid != old_sid)
+          let rs1 ←
+            if retire
+            then sink.RetiredSessions.insert self.retired_sessions old_sid
+            else ok self.retired_sessions
+          ok (rs1, wire_session_id)
+      let prev_hi ←
+        lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
+      let i1 ← lift (core.num.U64.saturating_add self.session_resets 1#u64)
+      let mw ← sink.MissingWindow.clear self.missing_window
+      ok ((sink.SeqOutcome.SessionReset prev_hi, none),
         {
           self
             with
             received := i,
+            session_resets := i1,
             highest_seq := (some seq),
-            last_tx_ns := (some tx_ns)
+            last_tx_ns := (some tx_ns),
+            active_session_id := wire_session_id1,
+            missing_window := mw,
+            retired_sessions := rs
         })
-    | some hi =>
-      let i1 ← lift (core.num.U64.saturating_add hi 1#u64)
-      if seq = i1
-      then
-        if hi < core.num.U64.MAX
+    else
+      match self.highest_seq with
+      | none =>
+        ok ((sink.SeqOutcome.FirstPacket, none),
+          {
+            self
+              with
+              received := i,
+              highest_seq := (some seq),
+              last_tx_ns := (some tx_ns),
+              active_session_id := wire_session_id
+          })
+      | some hi =>
+        let i1 ← lift (core.num.U64.saturating_add hi 1#u64)
+        if seq = i1
         then
-          match self.last_tx_ns with
-          | none =>
-            ok ((sink.SeqOutcome.InOrder, none),
-              {
-                self
-                  with
-                  received := i,
-                  highest_seq := (some seq),
-                  last_tx_ns := (some tx_ns)
-              })
-          | some prev_tx =>
-            let i2 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
-            ok ((sink.SeqOutcome.InOrder, some i2),
-              {
-                self
-                  with
-                  received := i,
-                  highest_seq := (some seq),
-                  last_tx_ns := (some tx_ns)
-              })
+          if hi < core.num.U64.MAX
+          then
+            match self.last_tx_ns with
+            | none =>
+              ok ((sink.SeqOutcome.InOrder, none),
+                {
+                  self
+                    with
+                    received := i,
+                    highest_seq := (some seq),
+                    last_tx_ns := (some tx_ns)
+                })
+            | some prev_tx =>
+              let i2 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+              ok ((sink.SeqOutcome.InOrder, some i2),
+                {
+                  self
+                    with
+                    received := i,
+                    highest_seq := (some seq),
+                    last_tx_ns := (some tx_ns)
+                })
+          else
+            if seq > hi
+            then
+              let i2 ← seq - hi
+              let gap ← i2 - 1#u64
+              let i3 ← lift (core.num.U64.saturating_add self.missing gap)
+              let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
+              if gap <= i4
+              then
+                let mw ←
+                  sink.SinkSeqState.on_stamped_loop10 self.missing_window hi
+                    gap 0#u64
+                let tx_gap_ns ←
+                  match self.last_tx_ns with
+                  | none => ok none
+                  | some prev_tx =>
+                    do
+                    let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                    ok (some i5)
+                let i5 ← hi + 1#u64
+                let i6 ← seq - 1#u64
+                ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                  {
+                    self
+                      with
+                      received := i,
+                      missing := i3,
+                      highest_seq := (some seq),
+                      last_tx_ns := (some tx_ns),
+                      missing_window := mw
+                  })
+              else
+                let tx_gap_ns ←
+                  match self.last_tx_ns with
+                  | none => ok none
+                  | some prev_tx =>
+                    do
+                    let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                    ok (some i5)
+                let i5 ← hi + 1#u64
+                let i6 ← seq - 1#u64
+                ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                  {
+                    self
+                      with
+                      received := i,
+                      missing := i3,
+                      highest_seq := (some seq),
+                      last_tx_ns := (some tx_ns)
+                  })
+            else
+              let i2 ←
+                lift (core.num.U64.saturating_add self.out_of_order 1#u64)
+              let (recovered, mw) ←
+                sink.MissingWindow.remove self.missing_window seq
+              if recovered
+              then
+                let i3 ←
+                  lift (core.num.U64.saturating_sub self.missing 1#u64)
+                ok ((sink.SeqOutcome.LatePacket recovered, none),
+                  {
+                    self
+                      with
+                      received := i,
+                      missing := i3,
+                      out_of_order := i2,
+                      missing_window := mw
+                  })
+              else
+                ok ((sink.SeqOutcome.LatePacket recovered, none),
+                  {
+                    self
+                      with
+                      received := i, out_of_order := i2, missing_window := mw
+                  })
         else
           if seq > hi
           then
@@ -1515,7 +3747,7 @@ def sink.SinkSeqState.on_stamped
             if gap <= i4
             then
               let mw ←
-                sink.SinkSeqState.on_stamped_loop0 self.missing_window hi gap
+                sink.SinkSeqState.on_stamped_loop11 self.missing_window hi gap
                   0#u64
               let tx_gap_ns ←
                 match self.last_tx_ns with
@@ -1579,89 +3811,16 @@ def sink.SinkSeqState.on_stamped
                     with
                     received := i, out_of_order := i2, missing_window := mw
                 })
-      else
-        if seq > hi
-        then
-          let i2 ← seq - hi
-          let gap ← i2 - 1#u64
-          let i3 ← lift (core.num.U64.saturating_add self.missing gap)
-          let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
-          if gap <= i4
-          then
-            let mw ←
-              sink.SinkSeqState.on_stamped_loop1 self.missing_window hi gap
-                0#u64
-            let tx_gap_ns ←
-              match self.last_tx_ns with
-              | none => ok none
-              | some prev_tx =>
-                do
-                let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                ok (some i5)
-            let i5 ← hi + 1#u64
-            let i6 ← seq - 1#u64
-            ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
-              {
-                self
-                  with
-                  received := i,
-                  missing := i3,
-                  highest_seq := (some seq),
-                  last_tx_ns := (some tx_ns),
-                  missing_window := mw
-              })
-          else
-            let tx_gap_ns ←
-              match self.last_tx_ns with
-              | none => ok none
-              | some prev_tx =>
-                do
-                let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                ok (some i5)
-            let i5 ← hi + 1#u64
-            let i6 ← seq - 1#u64
-            ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
-              {
-                self
-                  with
-                  received := i,
-                  missing := i3,
-                  highest_seq := (some seq),
-                  last_tx_ns := (some tx_ns)
-              })
-        else
-          let i2 ← lift (core.num.U64.saturating_add self.out_of_order 1#u64)
-          let (recovered, mw) ←
-            sink.MissingWindow.remove self.missing_window seq
-          if recovered
-          then
-            let i3 ← lift (core.num.U64.saturating_sub self.missing 1#u64)
-            ok ((sink.SeqOutcome.LatePacket recovered, none),
-              {
-                self
-                  with
-                  received := i,
-                  missing := i3,
-                  out_of_order := i2,
-                  missing_window := mw
-              })
-          else
-            ok ((sink.SeqOutcome.LatePacket recovered, none),
-              {
-                self
-                  with
-                  received := i, out_of_order := i2, missing_window := mw
-              })
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::SinkSeqState}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 238:4-240:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 350:4-352:5
     Visibility: public -/
 def sink.SinkSeqState.Insts.CoreDefaultDefault.default
   : Result sink.SinkSeqState := do
   sink.SinkSeqState.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::SinkSeqState}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 237:0-241:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 349:0-353:1 -/
 @[reducible]
 def sink.SinkSeqState.Insts.CoreDefaultDefault : core.default.Default
   sink.SinkSeqState := {
@@ -1669,7 +3828,7 @@ def sink.SinkSeqState.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::BurstTrackerCore}::new]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 271:4-283:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 383:4-395:5
     Visibility: public -/
 def sink.BurstTrackerCore.new : Result sink.BurstTrackerCore := do
   ok
@@ -1686,7 +3845,7 @@ def sink.BurstTrackerCore.new : Result sink.BurstTrackerCore := do
     }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::BurstTrackerCore}::flush]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 286:4-303:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 398:4-415:5
     Visibility: public -/
 def sink.BurstTrackerCore.flush
   (self : sink.BurstTrackerCore) :
@@ -1714,7 +3873,7 @@ def sink.BurstTrackerCore.flush
   ok (out, self1)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::BurstTrackerCore}::observe]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 307:4-342:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 419:4-454:5
     Visibility: public -/
 def sink.BurstTrackerCore.observe
   (self : sink.BurstTrackerCore) (gap_ns : Std.U64) (threshold_ns : Std.U64)
@@ -1756,14 +3915,14 @@ def sink.BurstTrackerCore.observe
     else ok (none, self)
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::BurstTrackerCore}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 346:4-348:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 458:4-460:5
     Visibility: public -/
 def sink.BurstTrackerCore.Insts.CoreDefaultDefault.default
   : Result sink.BurstTrackerCore := do
   sink.BurstTrackerCore.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::BurstTrackerCore}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 345:0-349:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 457:0-461:1 -/
 @[reducible]
 def sink.BurstTrackerCore.Insts.CoreDefaultDefault : core.default.Default
   sink.BurstTrackerCore := {
@@ -1919,14 +4078,39 @@ def time.unix_ns_to_utc_parts (unix_ns : Std.U64) : Result time.UtcParts := do
     }
 
 /-- [sprinkler_core::wire::MAGIC]
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 9:0-9:52
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 21:0-21:52
     Visibility: public -/
 @[global_simps, irreducible]
 def wire.MAGIC : Array Std.U8 4#usize :=
   Array.make 4#usize [ 83#u8, 80#u8, 82#u8, 75#u8 ]
 
+/-- [sprinkler_core::wire::V2_HEADER_LEN]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 23:0-23:36
+    Visibility: public -/
+@[global_simps, irreducible] def wire.V2_HEADER_LEN : Std.Usize := 34#usize
+
+/-- [sprinkler_core::wire::WIRE_VERSION_V1]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 24:0-24:34
+    Visibility: public -/
+@[global_simps, irreducible] def wire.WIRE_VERSION_V1 : Std.U8 := 1#u8
+
+/-- [sprinkler_core::wire::WIRE_VERSION_V2]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 25:0-25:34
+    Visibility: public -/
+@[global_simps, irreducible] def wire.WIRE_VERSION_V2 : Std.U8 := 2#u8
+
+/-- [sprinkler_core::wire::V2_FLAGS_NONE]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 26:0-26:32
+    Visibility: public -/
+@[global_simps, irreducible] def wire.V2_FLAGS_NONE : Std.U8 := 0#u8
+
+/-- [sprinkler_core::wire::V2_VERSION_FLAGS]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 28:0-28:38
+    Visibility: public -/
+@[global_simps, irreducible] def wire.V2_VERSION_FLAGS : Std.U8 := 32#u8
+
 /-- [sprinkler_core::wire::write_u64_be]:
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 19:0-28:1 -/
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 53:0-62:1 -/
 def wire.write_u64_be
   (buf : Slice Std.U8) (offset : Std.Usize) (val : Std.U64) :
   Result (Slice Std.U8)
@@ -1971,7 +4155,7 @@ def wire.write_u64_be
   Slice.update buf7 i28 i29
 
 /-- [sprinkler_core::wire::read_u64_be]:
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 31:0-40:1 -/
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 65:0-74:1 -/
 def wire.read_u64_be
   (buf : Slice Std.U8) (offset : Std.Usize) : Result Std.U64 := do
   let i ← Slice.index_usize buf offset
@@ -2012,8 +4196,79 @@ def wire.read_u64_be
   let i35 ← lift (UScalar.cast .U64 i34)
   ok (i32 ||| i35)
 
+/-- [sprinkler_core::wire::write_u32_be]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 77:0-82:1 -/
+def wire.write_u32_be
+  (buf : Slice Std.U8) (offset : Std.Usize) (val : Std.U32) :
+  Result (Slice Std.U8)
+  := do
+  let i ← val >>> 24#i32
+  let i1 ← lift (i &&& 255#u32)
+  let i2 ← lift (UScalar.cast .U8 i1)
+  let buf1 ← Slice.update buf offset i2
+  let i3 ← val >>> 16#i32
+  let i4 ← lift (i3 &&& 255#u32)
+  let i5 ← offset + 1#usize
+  let i6 ← lift (UScalar.cast .U8 i4)
+  let buf2 ← Slice.update buf1 i5 i6
+  let i7 ← val >>> 8#i32
+  let i8 ← lift (i7 &&& 255#u32)
+  let i9 ← offset + 2#usize
+  let i10 ← lift (UScalar.cast .U8 i8)
+  let buf3 ← Slice.update buf2 i9 i10
+  let i11 ← lift (val &&& 255#u32)
+  let i12 ← offset + 3#usize
+  let i13 ← lift (UScalar.cast .U8 i11)
+  Slice.update buf3 i12 i13
+
+/-- [sprinkler_core::wire::read_u32_be]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 85:0-90:1 -/
+def wire.read_u32_be
+  (buf : Slice Std.U8) (offset : Std.Usize) : Result Std.U32 := do
+  let i ← Slice.index_usize buf offset
+  let i1 ← lift (UScalar.cast .U32 i)
+  let i2 ← i1 <<< 24#i32
+  let i3 ← offset + 1#usize
+  let i4 ← Slice.index_usize buf i3
+  let i5 ← lift (UScalar.cast .U32 i4)
+  let i6 ← i5 <<< 16#i32
+  let i7 ← lift (i2 ||| i6)
+  let i8 ← offset + 2#usize
+  let i9 ← Slice.index_usize buf i8
+  let i10 ← lift (UScalar.cast .U32 i9)
+  let i11 ← i10 <<< 8#i32
+  let i12 ← lift (i7 ||| i11)
+  let i13 ← offset + 3#usize
+  let i14 ← Slice.index_usize buf i13
+  let i15 ← lift (UScalar.cast .U32 i14)
+  ok (i12 ||| i15)
+
+/-- [sprinkler_core::wire::interval_ns_to_wire_us]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 95:0-102:1
+    Visibility: public -/
+def wire.interval_ns_to_wire_us (interval_ns : Std.U64) : Result Std.U32 := do
+  let i ← lift (core.num.U64.saturating_add interval_ns 500#u64)
+  let us ← i / 1000#u64
+  let i1 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+  if us > i1
+  then ok core.num.U32.MAX
+  else ok (UScalar.cast .U32 us)
+
+/-- [sprinkler_core::wire::tos_to_dscp]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 107:0-109:1
+    Visibility: public -/
+def wire.tos_to_dscp (tos : Std.U8) : Result Std.U8 := do
+  tos >>> 2#i32
+
+/-- [sprinkler_core::wire::is_dscp_remarked]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 114:0-116:1
+    Visibility: public -/
+def wire.is_dscp_remarked
+  (intended_dscp : Std.U8) (received_dscp : Std.U8) : Result Bool := do
+  ok (intended_dscp != received_dscp)
+
 /-- [sprinkler_core::wire::encode_stamped]:
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 48:0-59:1
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 124:0-135:1
     Visibility: public -/
 def wire.encode_stamped
   (buf : Slice Std.U8) (seq : Std.U64) (tx_ns : Std.U64) :
@@ -2032,7 +4287,7 @@ def wire.encode_stamped
     ok (true, buf6)
 
 /-- [sprinkler_core::wire::decode_stamped]:
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 64:0-74:1
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 140:0-150:1
     Visibility: public -/
 def wire.decode_stamped
   (buf : Slice Std.U8) : Result (Option wire.StampedHeader) := do
@@ -2059,5 +4314,100 @@ def wire.decode_stamped
             let seq ← wire.read_u64_be buf 4#usize
             let tx_ns ← wire.read_u64_be buf 12#usize
             ok (some { seq, tx_ns })
+
+/-- [sprinkler_core::wire::encode_stamped_v2]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 158:0-180:1
+    Visibility: public -/
+def wire.encode_stamped_v2
+  (buf : Slice Std.U8) (seq : Std.U64) (tx_ns : Std.U64) (session_id : Std.U64)
+  (interval_us : Std.U32) (intended_dscp : Std.U8) :
+  Result (Bool × (Slice Std.U8))
+  := do
+  let i := Slice.len buf
+  if i < wire.V2_HEADER_LEN
+  then ok (false, buf)
+  else
+    let buf1 ← Slice.update buf 0#usize 83#u8
+    let buf2 ← Slice.update buf1 1#usize 80#u8
+    let buf3 ← Slice.update buf2 2#usize 82#u8
+    let buf4 ← Slice.update buf3 3#usize 75#u8
+    let buf5 ← wire.write_u64_be buf4 4#usize seq
+    let buf6 ← wire.write_u64_be buf5 12#usize tx_ns
+    let buf7 ← Slice.update buf6 20#usize wire.V2_VERSION_FLAGS
+    let buf8 ← wire.write_u64_be buf7 21#usize session_id
+    let buf9 ← wire.write_u32_be buf8 29#usize interval_us
+    let buf10 ← Slice.update buf9 33#usize intended_dscp
+    ok (true, buf10)
+
+/-- [sprinkler_core::wire::encode_stamped_auto]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 187:0-202:1
+    Visibility: public -/
+def wire.encode_stamped_auto
+  (buf : Slice Std.U8) (seq : Std.U64) (tx_ns : Std.U64) (session_id : Std.U64)
+  (interval_us : Std.U32) (intended_dscp : Std.U8) :
+  Result (Std.U8 × (Slice Std.U8))
+  := do
+  let (b, buf1) ←
+    wire.encode_stamped_v2 buf seq tx_ns session_id interval_us intended_dscp
+  if b
+  then ok (wire.WIRE_VERSION_V2, buf1)
+  else
+    let (b1, buf2) ← wire.encode_stamped buf1 seq tx_ns
+    if b1
+    then ok (wire.WIRE_VERSION_V1, buf2)
+    else ok (0#u8, buf2)
+
+/-- [sprinkler_core::wire::decode_stamped_packet]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 209:0-244:1
+    Visibility: public -/
+def wire.decode_stamped_packet
+  (buf : Slice Std.U8) : Result (Option wire.DecodedStampedHeader) := do
+  let i := Slice.len buf
+  if i < wire.HEADER_LEN
+  then ok none
+  else
+    let i1 ← Slice.index_usize buf 0#usize
+    if i1 != 83#u8
+    then ok none
+    else
+      let i2 ← Slice.index_usize buf 1#usize
+      if i2 != 80#u8
+      then ok none
+      else
+        let i3 ← Slice.index_usize buf 2#usize
+        if i3 != 82#u8
+        then ok none
+        else
+          let i4 ← Slice.index_usize buf 3#usize
+          if i4 != 75#u8
+          then ok none
+          else
+            let seq ← wire.read_u64_be buf 4#usize
+            let tx_ns ← wire.read_u64_be buf 12#usize
+            let i5 := Slice.len buf
+            if i5 >= wire.V2_HEADER_LEN
+            then
+              let marker ← Slice.index_usize buf 20#usize
+              let i6 ← marker >>> 4#i32
+              if i6 = wire.WIRE_VERSION_V2
+              then
+                let flags ← lift (marker &&& 15#u8)
+                let session_id ← wire.read_u64_be buf 21#usize
+                let interval_us ← wire.read_u32_be buf 29#usize
+                let intended_dscp ← Slice.index_usize buf 33#usize
+                ok (some
+                  {
+                    version := wire.WIRE_VERSION_V2,
+                    seq,
+                    tx_ns,
+                    v2 :=
+                      (some { flags, session_id, interval_us, intended_dscp })
+                  })
+              else
+                ok (some
+                  { version := wire.WIRE_VERSION_V1, seq, tx_ns, v2 := none })
+            else
+              ok (some
+                { version := wire.WIRE_VERSION_V1, seq, tx_ns, v2 := none })
 
 end sprinkler_core

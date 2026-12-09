@@ -1,0 +1,711 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use tempfile::TempDir;
+
+use sprinkler::config::{ConfigOverrides, Dscp, PayloadMode, RawConfig, resolve_and_validate};
+use sprinkler::net::create_tx_socket;
+use sprinkler::pacer::run_pacer;
+use sprinkler::sink::{SinkOptions, bind_sink_socket, run_sink_on_socket};
+use sprinkler::wire::{encode_stamped, encode_stamped_v2};
+
+#[test]
+fn pacer_and_sink_loopback_v2_metadata_and_dscp_match() {
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let overrides = ConfigOverrides {
+        target: Some(sink_addr.to_string()),
+        bind: Some("127.0.0.1:0".to_string()),
+        interval: Some("2.5ms".to_string()),
+        payload_bytes: Some(41),
+        payload_mode: Some(PayloadMode::Stamped),
+        duration: Some("400ms".to_string()),
+        dscp: Some("cs1".to_string()),
+        report_interval: Some("0s".to_string()),
+        ..Default::default()
+    };
+    let cfg = resolve_and_validate(RawConfig::default(), None, &overrides).expect("validate");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                expect_interval: Some(cfg.interval),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 0.0,
+                ..Default::default()
+            },
+            sink_stop_bg,
+        )
+    });
+
+    let sender = run_pacer(cfg, Arc::new(AtomicBool::new(false)), false).expect("pacer");
+    thread::sleep(Duration::from_millis(40));
+    sink_stop.store(true, Ordering::Relaxed);
+    let receiver = sink_handle.join().expect("join").expect("sink");
+
+    assert!(receiver.received >= 50);
+    assert_eq!(receiver.invalid_magic, 0);
+    assert_eq!(receiver.v2_packets, receiver.received);
+    assert_eq!(receiver.wire_session_id, Some(sender.session_id));
+    assert_eq!(receiver.wire_interval_us, Some(2_500));
+    assert_eq!(receiver.intended_dscp, Some(8));
+    assert_eq!(receiver.dscp_mismatches, 0);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert!(receiver.recv_tos_enabled);
+        assert_eq!(receiver.received_tos_packets, receiver.received);
+        assert_eq!(receiver.received_dscp, Some(8));
+        assert_eq!(
+            receiver.received_dscp_counts.get(&8),
+            Some(&receiver.received)
+        );
+    }
+}
+
+#[test]
+fn pacer_short_20b_stamped_falls_back_cleanly_to_v1() {
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let overrides = ConfigOverrides {
+        target: Some(sink_addr.to_string()),
+        bind: Some("127.0.0.1:0".to_string()),
+        interval: Some("2.5ms".to_string()),
+        payload_bytes: Some(20),
+        payload_mode: Some(PayloadMode::Stamped),
+        duration: Some("250ms".to_string()),
+        dscp: Some("cs1".to_string()),
+        report_interval: Some("0s".to_string()),
+        ..Default::default()
+    };
+    let cfg = resolve_and_validate(RawConfig::default(), None, &overrides).expect("validate");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                expect_bytes: Some(20),
+                expect_stamped: true,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 0.0,
+                ..Default::default()
+            },
+            sink_stop_bg,
+        )
+    });
+
+    let _sender = run_pacer(cfg, Arc::new(AtomicBool::new(false)), false).expect("pacer");
+    thread::sleep(Duration::from_millis(40));
+    sink_stop.store(true, Ordering::Relaxed);
+    let receiver = sink_handle.join().expect("join").expect("sink");
+
+    assert!(receiver.received >= 20);
+    assert_eq!(receiver.invalid_magic, 0);
+    assert_eq!(receiver.missing, 0);
+    assert_eq!(receiver.size_mismatches, 0);
+    assert_eq!(receiver.v2_packets, 0);
+    assert_eq!(receiver.wire_session_id, None);
+    assert_eq!(receiver.wire_interval_us, None);
+    assert_eq!(receiver.intended_dscp, None);
+    assert_eq!(receiver.dscp_mismatches, 0);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert!(receiver.recv_tos_enabled);
+        assert_eq!(receiver.received_tos_packets, receiver.received);
+        assert_eq!(receiver.received_dscp, Some(8));
+        assert_eq!(
+            receiver.received_dscp_counts.get(&8),
+            Some(&receiver.received)
+        );
+    }
+}
+
+#[test]
+fn sink_detects_dscp_bleaching_and_records_v2_fields_in_events_and_summary() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("v2-bleached-events.jsonl");
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let log_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_millis(5)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 100.0,
+                event_log_path: Some(log_clone),
+                multi_session: false,
+            },
+            sink_stop_bg,
+        )
+    });
+
+    // Send v2 packets claiming intended_dscp = 8 (CS1) over a CS0 (0x00) socket
+    // to simulate in-path ISP DSCP bleaching (CS1 -> CS0).
+    let (tx, applied_tos) =
+        create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS0, None).expect("tx");
+    assert_eq!(applied_tos, 0x00);
+
+    let sid: u64 = 1_796_700_000_000_000_001;
+    let interval_us: u32 = 5_000;
+    let intended_dscp: u8 = Dscp::CS1.codepoint();
+    let mut pkt = [0u8; 41];
+
+    // seq 0, seq 1
+    assert!(encode_stamped_v2(
+        &mut pkt,
+        0,
+        0,
+        sid,
+        interval_us,
+        intended_dscp
+    ));
+    tx.send_to(&pkt, sink_addr).unwrap();
+    thread::sleep(Duration::from_millis(2));
+
+    assert!(encode_stamped_v2(
+        &mut pkt,
+        1,
+        5_000_000,
+        sid,
+        interval_us,
+        intended_dscp
+    ));
+    tx.send_to(&pkt, sink_addr).unwrap();
+    thread::sleep(Duration::from_millis(2));
+
+    // Skip seq 2, 3 -> send seq 4 (MissingSeq)
+    assert!(encode_stamped_v2(
+        &mut pkt,
+        4,
+        20_000_000,
+        sid,
+        interval_us,
+        intended_dscp
+    ));
+    tx.send_to(&pkt, sink_addr).unwrap();
+    thread::sleep(Duration::from_millis(2));
+
+    // Late seq 2 (LateRecovery)
+    assert!(encode_stamped_v2(
+        &mut pkt,
+        2,
+        10_000_000,
+        sid,
+        interval_us,
+        intended_dscp
+    ));
+    tx.send_to(&pkt, sink_addr).unwrap();
+
+    // Pause 30ms -> burst seq 5..=8 (RxLongGap + RxBurst)
+    thread::sleep(Duration::from_millis(30));
+    for s in 5..=8u64 {
+        assert!(encode_stamped_v2(
+            &mut pkt,
+            s,
+            s * 5_000_000,
+            sid,
+            interval_us,
+            intended_dscp
+        ));
+        tx.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    thread::sleep(Duration::from_millis(40));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink");
+
+    assert!(summary.passed, "bleaching is telemetry, not a sink failure");
+    assert_eq!(summary.received, 8);
+    assert_eq!(summary.v2_packets, 8);
+    assert_eq!(summary.wire_session_id, Some(sid));
+    assert_eq!(summary.wire_interval_us, Some(interval_us));
+    assert_eq!(summary.intended_dscp, Some(intended_dscp));
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert!(summary.recv_tos_enabled);
+        assert_eq!(summary.received_tos_packets, 8);
+        assert_eq!(summary.received_dscp, Some(0));
+        assert_eq!(summary.dscp_mismatches, 8);
+        assert_eq!(summary.received_dscp_counts.get(&0), Some(&8));
+    }
+
+    let raw = fs::read_to_string(&event_log_path).expect("read event log");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    assert_eq!(lines.len() as u64, summary.event_log_entries.unwrap() + 1);
+
+    for kind in ["missing_seq", "late_recovery", "rx_long_gap", "rx_burst"] {
+        let ev = lines
+            .iter()
+            .find(|v| v["event"].as_str() == Some(kind))
+            .unwrap_or_else(|| panic!("expected {kind} event"));
+        assert_eq!(ev["wire_session_id"].as_u64(), Some(sid));
+        assert_eq!(ev["wire_interval_us"].as_u64(), Some(interval_us as u64));
+        assert_eq!(ev["intended_dscp"].as_u64(), Some(intended_dscp as u64));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(ev["received_dscp"].as_u64(), Some(0));
+            assert_eq!(ev["received_tos"].as_u64(), Some(0));
+        }
+    }
+
+    let summary_line = &lines.last().unwrap()["summary"];
+    assert_eq!(summary_line["wire_session_id"].as_u64(), Some(sid));
+    assert_eq!(
+        summary_line["wire_interval_us"].as_u64(),
+        Some(interval_us as u64)
+    );
+    assert_eq!(
+        summary_line["intended_dscp"].as_u64(),
+        Some(intended_dscp as u64)
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(summary_line["received_dscp"].as_u64(), Some(0));
+        assert_eq!(summary_line["dscp_mismatches"].as_u64(), Some(8));
+        assert_eq!(summary_line["received_dscp_counts"]["0"].as_u64(), Some(8));
+    }
+}
+
+#[test]
+fn sink_tracks_mixed_dscp_counts_and_ipv6_tclass() {
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 0.0,
+                ..Default::default()
+            },
+            sink_stop_bg,
+        )
+    });
+
+    let (tx_cs1, _) =
+        create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS1, None).expect("tx cs1");
+    let (tx_cs0, _) =
+        create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS0, None).expect("tx cs0");
+    let (tx_le, _) =
+        create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::LE, None).expect("tx le");
+
+    let sid = 999_888_777u64;
+    let mut pkt = [0u8; 41];
+    let mut seq = 0u64;
+
+    // 5 matching CS1 packets
+    for _ in 0..5 {
+        encode_stamped_v2(&mut pkt, seq, seq * 2_500_000, sid, 2_500, 8);
+        tx_cs1.send_to(&pkt, sink_addr).unwrap();
+        seq += 1;
+    }
+    // 3 bleached packets (intended CS1=8, sent as CS0=0)
+    for _ in 0..3 {
+        encode_stamped_v2(&mut pkt, seq, seq * 2_500_000, sid, 2_500, 8);
+        tx_cs0.send_to(&pkt, sink_addr).unwrap();
+        seq += 1;
+    }
+    // 2 matching LE packets
+    for _ in 0..2 {
+        encode_stamped_v2(&mut pkt, seq, seq * 2_500_000, sid, 2_500, 1);
+        tx_le.send_to(&pkt, sink_addr).unwrap();
+        seq += 1;
+    }
+
+    thread::sleep(Duration::from_millis(40));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink");
+
+    assert_eq!(summary.received, 10);
+    assert_eq!(summary.v2_packets, 10);
+    assert_eq!(summary.intended_dscp, Some(1));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(summary.received_dscp, Some(1));
+        assert_eq!(summary.dscp_mismatches, 3);
+        assert_eq!(summary.received_dscp_counts.get(&8), Some(&5));
+        assert_eq!(summary.received_dscp_counts.get(&0), Some(&3));
+        assert_eq!(summary.received_dscp_counts.get(&1), Some(&2));
+    }
+
+    // Also verify IPv6 loopback pacer -> sink carries v2 + IPV6_RECVTCLASS when available.
+    let v6_bind: SocketAddr = "[::1]:0".parse().unwrap();
+    if let Ok((v6_sock, v6_addr)) = bind_sink_socket(v6_bind) {
+        let v6_overrides = ConfigOverrides {
+            target: Some(v6_addr.to_string()),
+            bind: Some("[::1]:0".to_string()),
+            interval: Some("2.5ms".to_string()),
+            payload_bytes: Some(41),
+            payload_mode: Some(PayloadMode::Stamped),
+            duration: Some("200ms".to_string()),
+            dscp: Some("cs1".to_string()),
+            report_interval: Some("0s".to_string()),
+            ..Default::default()
+        };
+        let v6_cfg =
+            resolve_and_validate(RawConfig::default(), None, &v6_overrides).expect("v6 validate");
+        let v6_stop = Arc::new(AtomicBool::new(false));
+        let v6_stop_bg = Arc::clone(&v6_stop);
+        let v6_handle = thread::spawn(move || {
+            run_sink_on_socket(
+                v6_sock,
+                SinkOptions {
+                    bind: v6_addr,
+                    expect_bytes: Some(41),
+                    expect_stamped: true,
+                    max_long_gap_pct: 100.0,
+                    max_loss_pct: 0.0,
+                    ..Default::default()
+                },
+                v6_stop_bg,
+            )
+        });
+        let v6_sender = run_pacer(v6_cfg, Arc::new(AtomicBool::new(false)), false).expect("v6 tx");
+        thread::sleep(Duration::from_millis(40));
+        v6_stop.store(true, Ordering::Relaxed);
+        let v6_rx = v6_handle.join().expect("v6 join").expect("v6 rx");
+
+        assert!(v6_rx.received >= 10);
+        assert_eq!(v6_rx.v2_packets, v6_rx.received);
+        assert_eq!(v6_rx.wire_session_id, Some(v6_sender.session_id));
+        assert_eq!(v6_rx.intended_dscp, Some(8));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert!(v6_rx.recv_tos_enabled);
+            assert_eq!(v6_rx.received_dscp, Some(8));
+            assert_eq!(v6_rx.dscp_mismatches, 0);
+        }
+    }
+}
+
+#[test]
+fn selftest_json_exposes_v2_wire_and_dscp_fields() {
+    let bin = env!("CARGO_BIN_EXE_sprinkler");
+    let out = Command::new(bin)
+        .args(["selftest", "--duration", "1s", "--json"])
+        .output()
+        .expect("run selftest");
+    assert!(
+        out.status.success(),
+        "selftest failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    let sender_sid = json["sender"]["session_id"].as_u64().expect("session_id");
+    let recv = &json["receiver"];
+    let received = recv["received"].as_u64().expect("received");
+
+    assert!(received > 100);
+    assert_eq!(recv["v2_packets"].as_u64(), Some(received));
+    assert_eq!(recv["wire_session_id"].as_u64(), Some(sender_sid));
+    assert_eq!(recv["wire_interval_us"].as_u64(), Some(2_500));
+    assert_eq!(recv["intended_dscp"].as_u64(), Some(8));
+    assert_eq!(recv["dscp_mismatches"].as_u64(), Some(0));
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(recv["recv_tos_enabled"].as_bool(), Some(true));
+        assert_eq!(recv["received_tos_packets"].as_u64(), Some(received));
+        assert_eq!(recv["received_dscp"].as_u64(), Some(8));
+        assert_eq!(recv["received_dscp_counts"]["8"].as_u64(), Some(received));
+    }
+}
+
+#[test]
+fn v2_multi_session_missing_seq0_resets_cleanly_over_udp() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("v2-session-boundary.jsonl");
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let log_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_millis(2)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 0.0,
+                event_log_path: Some(log_clone),
+                multi_session: true,
+            },
+            sink_stop_bg,
+        )
+    });
+
+    // Adversarial repro: same UDP sender switches from session 101 (seq 0..=63, CS1)
+    // to session 202 (seq 1..=5, CS0, omitting seq 0) ~3 ms apart.
+    let (tx_cs1, _) =
+        create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS1, None).expect("tx cs1");
+    let (tx_cs0, _) =
+        create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS0, None).expect("tx cs0");
+    let mut pkt = [0u8; 41];
+
+    for seq in 0..=63u64 {
+        assert!(encode_stamped_v2(
+            &mut pkt,
+            seq,
+            seq * 1_667_000,
+            101,
+            1_667,
+            Dscp::CS1.codepoint()
+        ));
+        tx_cs1.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    thread::sleep(Duration::from_millis(3));
+
+    for seq in 1..=5u64 {
+        assert!(encode_stamped_v2(
+            &mut pkt,
+            seq,
+            seq * 2_500_000,
+            202,
+            2_500,
+            Dscp::CS0.codepoint()
+        ));
+        tx_cs0.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    thread::sleep(Duration::from_millis(50));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink");
+
+    assert!(summary.passed, "sink failed: {:?}", summary.failures);
+    assert_eq!(summary.received, 69);
+    assert_eq!(summary.v2_packets, 69);
+    assert_eq!(summary.missing, 0);
+    assert_eq!(summary.out_of_order, 0);
+    assert_eq!(summary.session_resets, 1);
+    assert_eq!(summary.stale_session_packets, 0);
+    assert_eq!(summary.wire_session_id, Some(202));
+    assert_eq!(summary.wire_interval_us, Some(2_500));
+    assert_eq!(summary.intended_dscp, Some(0));
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(summary.dscp_mismatches, 0);
+        assert_eq!(summary.received_dscp_counts.get(&8), Some(&64));
+        assert_eq!(summary.received_dscp_counts.get(&0), Some(&5));
+    }
+
+    let raw = fs::read_to_string(&event_log_path).expect("read event log");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    let reset_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("session_reset"))
+        .expect("expected session_reset event");
+    assert_eq!(reset_ev["seq"].as_u64(), Some(1));
+    assert_eq!(reset_ev["from_seq"].as_u64(), Some(63));
+    assert_eq!(reset_ev["wire_session_id"].as_u64(), Some(202));
+}
+
+#[test]
+fn v2_multi_session_delayed_previous_session_straggler_does_not_corrupt_active_session() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("v2-stale-straggler.jsonl");
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let log_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_millis(2)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 0.0,
+                event_log_path: Some(log_clone),
+                multi_session: true,
+            },
+            sink_stop_bg,
+        )
+    });
+
+    let (tx, _) = create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS1, None).expect("tx");
+    let mut pkt = [0u8; 41];
+
+    // Session 101: seq 0..=10
+    for seq in 0..=10u64 {
+        assert!(encode_stamped_v2(
+            &mut pkt,
+            seq,
+            seq * 2_000_000,
+            101,
+            2_000,
+            Dscp::CS1.codepoint()
+        ));
+        tx.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    // Session 202 starts at seq 1..=5 (omitting seq 0)
+    for seq in 1..=5u64 {
+        assert!(encode_stamped_v2(
+            &mut pkt,
+            seq,
+            seq * 2_500_000,
+            202,
+            2_500,
+            Dscp::CS1.codepoint()
+        ));
+        tx.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    // Delayed straggler from retired session 101 arrives mid-session 202
+    assert!(encode_stamped_v2(
+        &mut pkt,
+        9,
+        9 * 2_000_000,
+        101,
+        2_000,
+        Dscp::CS1.codepoint()
+    ));
+    tx.send_to(&pkt, sink_addr).unwrap();
+
+    // Session 202 continues cleanly at seq 6..=8
+    for seq in 6..=8u64 {
+        assert!(encode_stamped_v2(
+            &mut pkt,
+            seq,
+            seq * 2_500_000,
+            202,
+            2_500,
+            Dscp::CS1.codepoint()
+        ));
+        tx.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    thread::sleep(Duration::from_millis(50));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink");
+
+    assert!(summary.passed, "sink failed: {:?}", summary.failures);
+    assert_eq!(summary.received, 20);
+    assert_eq!(summary.missing, 0);
+    assert_eq!(summary.out_of_order, 0);
+    assert_eq!(summary.session_resets, 1);
+    assert_eq!(summary.stale_session_packets, 1);
+    assert_eq!(summary.wire_session_id, Some(202));
+    assert_eq!(summary.wire_interval_us, Some(2_500));
+
+    let raw = fs::read_to_string(&event_log_path).expect("read event log");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    let stale_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("stale_session_packet"))
+        .expect("expected stale_session_packet event");
+    assert_eq!(stale_ev["wire_session_id"].as_u64(), Some(101));
+    assert_eq!(stale_ev["seq"].as_u64(), Some(9));
+}
+
+#[test]
+fn v1_fallback_multi_session_resets_cleanly_over_udp() {
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: None,
+                expect_bytes: Some(20),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 0.0,
+                event_log_path: None,
+                multi_session: true,
+            },
+            sink_stop_bg,
+        )
+    });
+
+    let (tx, _) = create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS0, None).expect("tx");
+    let mut pkt = [0u8; 20];
+
+    // v1 session 1: seq 0..=64 (hi >= 64)
+    for seq in 0..=64u64 {
+        assert!(encode_stamped(&mut pkt, seq, seq * 1_000_000));
+        tx.send_to(&pkt, sink_addr).unwrap();
+    }
+    // v1 session 2: seq 0..=4 -> resets via legacy v1 heuristic
+    for seq in 0..=4u64 {
+        assert!(encode_stamped(&mut pkt, seq, seq * 1_000_000));
+        tx.send_to(&pkt, sink_addr).unwrap();
+    }
+
+    thread::sleep(Duration::from_millis(50));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink");
+
+    assert!(summary.passed, "sink failed: {:?}", summary.failures);
+    assert_eq!(summary.received, 70);
+    assert_eq!(summary.v2_packets, 0);
+    assert_eq!(summary.missing, 0);
+    assert_eq!(summary.out_of_order, 0);
+    assert_eq!(summary.session_resets, 1);
+    assert_eq!(summary.stale_session_packets, 0);
+    assert_eq!(summary.wire_session_id, None);
+}

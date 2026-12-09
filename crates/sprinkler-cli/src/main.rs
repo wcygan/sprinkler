@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand};
 
 use sprinkler::config::{ConfigOverrides, PayloadMode, load_raw_config, resolve_and_validate};
 use sprinkler::duration::parse_duration;
-use sprinkler::pacer::{LiveStats, run_pacer_with_stats};
+use sprinkler::pacer::{LiveStats, run_pacer_with_stats_strict};
 use sprinkler::probe::{ProbeOptions, run_probe};
 use sprinkler::selftest::run_selftest;
 use sprinkler::sink::{
@@ -25,7 +25,8 @@ use sprinkler::ui::{
     format_sink_summary_pretty,
 };
 use sprinkler::watch_ladder::{
-    DEFAULT_COOLDOWN_SECS, DEFAULT_LADDER_URL, DEFAULT_THRESHOLD_MS, WatchLadderOptions,
+    DEFAULT_COOLDOWN_SECS, DEFAULT_HEARTBEAT_INTERVAL_STR, DEFAULT_LADDER_URL,
+    DEFAULT_STALE_TIMEOUT_STR, DEFAULT_THRESHOLD_MS, WatchLadderOptions,
     format_watch_summary_pretty, run_watch_ladder,
 };
 
@@ -346,6 +347,12 @@ struct WatchLadderArgs {
     /// Minimum deduplication cooldown in seconds between bookmarks
     #[arg(long, default_value_t = DEFAULT_COOLDOWN_SECS)]
     cooldown_secs: u64,
+    /// Periodic stream-progress heartbeat interval (e.g. 60s, 0s to disable periodic heartbeats)
+    #[arg(long, default_value = DEFAULT_HEARTBEAT_INTERVAL_STR)]
+    heartbeat_interval: String,
+    /// Maximum time since the last advancing Ladder source timestamp before flagging heartbeats stalled (e.g. 15s, 0s to disable)
+    #[arg(long, default_value = DEFAULT_STALE_TIMEOUT_STR)]
+    freshness_deadline: String,
     /// Also bookmark download ('d') holds in addition to upload ('u') holds
     #[arg(long)]
     include_download: bool,
@@ -566,10 +573,12 @@ fn handle_run(args: RunArgs) -> ExitCode {
         let tx_stats = Arc::clone(&stats);
         let tx_done = Arc::clone(&done);
 
+        let tx_strict = args.strict;
         let tx_handle = match thread::Builder::new()
             .name("sprinkler-tx".to_string())
             .spawn(move || {
-                let res = run_pacer_with_stats(tx_cfg, tx_shutdown, tx_stats, false);
+                let res =
+                    run_pacer_with_stats_strict(tx_cfg, tx_shutdown, tx_stats, false, tx_strict);
                 tx_done.store(true, Ordering::Relaxed);
                 res
             }) {
@@ -593,7 +602,7 @@ fn handle_run(args: RunArgs) -> ExitCode {
         }
     } else {
         let stats = Arc::new(LiveStats::default());
-        run_pacer_with_stats(cfg, shutdown, stats, true)
+        run_pacer_with_stats_strict(cfg, shutdown, stats, true, args.strict)
     };
 
     match result {
@@ -938,12 +947,28 @@ fn handle_watch_ladder(args: WatchLadderArgs) -> ExitCode {
         eprintln!("error: --threshold-ms must be finite and >= 0");
         return ExitCode::from(2);
     }
+    let heartbeat_interval = match parse_duration(&args.heartbeat_interval) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: invalid --heartbeat-interval: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let freshness_deadline = match parse_duration(&args.freshness_deadline) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: invalid --freshness-deadline: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let opts = WatchLadderOptions {
         url: args.url,
         out_path: args.out,
         threshold_ms: args.threshold_ms,
         cooldown_secs: args.cooldown_secs,
         include_download: args.include_download,
+        heartbeat_interval,
+        freshness_deadline,
         ..Default::default()
     };
     let shutdown = install_signal_flag();

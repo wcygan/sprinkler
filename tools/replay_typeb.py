@@ -289,13 +289,28 @@ def replay_bookmarks_jsonl(
     counts = {"TypeA": 0, "Void": 0, "TypeB": 0}
     settled_count = 0
     provisional_count = 0
+    heartbeat_count = 0
+    max_conn_gen = 0
+    coverage_start_utc: str | None = None
+    coverage_end_utc: str | None = None
 
     with path.open("r", encoding="utf-8") as fh:
-        for idx, line in enumerate(fh, start=1):
+        for line in fh:
             line = line.strip()
             if not line:
                 continue
             obj = json.loads(line)
+            if obj.get("kind") == "heartbeat":
+                heartbeat_count += 1
+                obs_utc = obj.get("observed_utc")
+                if isinstance(obs_utc, str) and obs_utc:
+                    if coverage_start_utc is None:
+                        coverage_start_utc = obs_utc
+                    coverage_end_utc = obs_utc
+                conn_gen = int(obj.get("conn_gen", 0) or 0)
+                if conn_gen > max_conn_gen:
+                    max_conn_gen = conn_gen
+                continue
             peak_ms = float(obj["peak_ms"])
             duration_ms = float(obj.get("duration_ms", 0.0))
             settled = bool(obj.get("settled", False))
@@ -305,11 +320,18 @@ def replay_bookmarks_jsonl(
                 provisional_count += 1
             hold_class = classify_peak_ms(peak_ms, void_low_ms=void_low_ms, type_b_ms=type_b_ms)
             counts[hold_class] += 1
+            conn_gen_val = obj.get("conn_gen")
+            if isinstance(conn_gen_val, int) and conn_gen_val > max_conn_gen:
+                max_conn_gen = conn_gen_val
             events.append(
                 {
-                    "event_index": idx,
+                    "event_index": len(events) + 1,
                     "start_utc": obj.get("utc", ""),
                     "unix_ns": obj.get("unix_ns"),
+                    "observed_utc": obj.get("observed_utc"),
+                    "observed_unix_ns": obj.get("observed_unix_ns"),
+                    "observation_lag_ms": obj.get("observation_lag_ms"),
+                    "conn_gen": conn_gen_val,
                     "peak_ms": round(peak_ms, 3),
                     "duration_ms": round(duration_ms, 3),
                     "settled": settled,
@@ -333,6 +355,10 @@ def replay_bookmarks_jsonl(
         "event_count": len(events),
         "settled_count": settled_count,
         "provisional_count": provisional_count,
+        "heartbeat_count": heartbeat_count,
+        "max_conn_gen": max_conn_gen,
+        "coverage_start_utc": coverage_start_utc,
+        "coverage_end_utc": coverage_end_utc,
         "class_counts": counts,
         "events": events,
     }
@@ -417,6 +443,12 @@ def format_markdown(report: dict[str, Any]) -> str:
             f"- **Pass breakdown:** settled=`{report['settled_count']}`, "
             f"provisional=`{report['provisional_count']}`"
         )
+        if report.get("heartbeat_count", 0) > 0:
+            lines.append(
+                f"- **Coverage heartbeats:** `{report['heartbeat_count']}` "
+                f"(max `conn_gen={report['max_conn_gen']}`, "
+                f"window `{report['coverage_start_utc']}` → `{report['coverage_end_utc']}`)"
+            )
         lines.append("")
         lines.append("| # | UTC | Class | Peak (ms) | Duration (ms) | Settled | Servers |")
         lines.append("|---:|---|---|---:|---:|---|---|")

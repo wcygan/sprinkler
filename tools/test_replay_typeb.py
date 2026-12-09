@@ -134,7 +134,67 @@ class TestReplayTypeB(unittest.TestCase):
         self.assertEqual(report["event_count"], 2)
         self.assertEqual(report["settled_count"], 1)
         self.assertEqual(report["provisional_count"], 1)
+        self.assertEqual(report["heartbeat_count"], 0)
         self.assertEqual(report["class_counts"], {"TypeA": 0, "Void": 1, "TypeB": 1})
+
+    def test_watch_ladder_jsonl_with_heartbeats_and_observation_lag(self) -> None:
+        records = [
+            {
+                "kind": "heartbeat",
+                "reason": "connect",
+                "observed_utc": "2026-11-20T23:00:00.000000000Z",
+                "observed_unix_ns": 1_795_215_600_000_000_000,
+                "conn_gen": 1,
+                "lines_read": 0,
+                "holds_seen": 0,
+                "bookmarks_written": 0,
+                "uptime_secs": 0.01,
+            },
+            {
+                "kind": "bookmark",
+                "utc": "2026-11-20T23:01:47.250000000Z",
+                "unix_ns": 1_795_215_707_250_000_000,
+                "observed_utc": "2026-11-20T23:01:54.500000000Z",
+                "observed_unix_ns": 1_795_215_714_500_000_000,
+                "observation_lag_ms": 7250.0,
+                "conn_gen": 1,
+                "hold_class": "TypeB",
+                "peak_ms": 834.511,
+                "duration_ms": 834.0,
+                "settled": True,
+                "direction": "u",
+                "servers": "chi,iowa,va",
+                "raw_line": "h u 1795215707250 834 834511 chi,iowa,va f",
+            },
+            {
+                "kind": "heartbeat",
+                "reason": "shutdown",
+                "observed_utc": "2026-11-20T23:05:00.000000000Z",
+                "observed_unix_ns": 1_795_215_900_000_000_000,
+                "conn_gen": 2,
+                "lines_read": 150,
+                "holds_seen": 4,
+                "bookmarks_written": 1,
+                "last_event_utc": "2026-11-20T23:04:59.000000000Z",
+                "uptime_secs": 300.0,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            jsonl_path = Path(tmp) / "bookmarks_with_hb.jsonl"
+            jsonl_path.write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+            )
+            report = replay_typeb.detect_and_replay(jsonl_path)
+
+        self.assertEqual(report["event_count"], 1)
+        self.assertEqual(report["heartbeat_count"], 2)
+        self.assertEqual(report["max_conn_gen"], 2)
+        self.assertEqual(report["coverage_start_utc"], "2026-11-20T23:00:00.000000000Z")
+        self.assertEqual(report["coverage_end_utc"], "2026-11-20T23:05:00.000000000Z")
+        self.assertEqual(report["events"][0]["observation_lag_ms"], 7250.0)
+        self.assertEqual(report["events"][0]["conn_gen"], 1)
+        md = replay_typeb.format_markdown(report)
+        self.assertIn("Coverage heartbeats", md)
 
 
 if __name__ == "__main__":

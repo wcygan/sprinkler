@@ -322,6 +322,7 @@ pub fn format_sink_summary_pretty(s: &SinkSummary) -> String {
     let ooo_text = s.out_of_order.to_string();
     let sm_text = s.size_mismatches.to_string();
     let im_text = s.invalid_magic.to_string();
+    let ssp_text = s.stale_session_packets.to_string();
     let rxl_text = format!("{} ({:.3}%)", s.rx_long_gaps, s.rx_long_gap_pct);
 
     let mut lines = vec![
@@ -338,12 +339,13 @@ pub fn format_sink_summary_pretty(s: &SinkSummary) -> String {
         row(
             "packets",
             format!(
-                "received={}  missing={}  out_of_order={}  size_mismatches={}  invalid_magic={}",
+                "received={}  missing={}  out_of_order={}  size_mismatches={}  invalid_magic={}  stale_session={}",
                 p.bold_cyan(&s.received.to_string()),
                 p.zero_or_red(s.missing, &miss_text),
                 p.zero_or_red(s.out_of_order, &ooo_text),
                 p.zero_or_red(s.size_mismatches, &sm_text),
                 p.zero_or_red(s.invalid_magic, &im_text),
+                p.zero_or_red(s.stale_session_packets, &ssp_text),
             ),
         ),
         row(
@@ -381,12 +383,31 @@ pub fn format_sink_summary_pretty(s: &SinkSummary) -> String {
         row(
             "attribution",
             format!(
-                "on_time={}  wire_burst={}  vm_read_delay={}  rx_socket_drop={}  wire_loss={}",
+                "on_time={}  wire_burst={}  vm_read_delay={}  clock_step={}  rx_socket_drop={}  wire_loss={}",
                 s.attribution.on_time,
                 s.attribution.wire_burst,
                 s.attribution.vm_read_delay,
+                s.attribution.clock_step,
                 s.attribution.rx_socket_drop,
                 s.attribution.wire_loss,
+            ),
+        ),
+        row(
+            "wire_dscp",
+            format!(
+                "v2={}/{}  intended={}  received={}  mismatches={}  recv_tos={} ({}/{})",
+                s.v2_packets,
+                s.received,
+                s.intended_dscp
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "n/a".to_string()),
+                s.received_dscp
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "n/a".to_string()),
+                p.zero_or_red(s.dscp_mismatches, &s.dscp_mismatches.to_string()),
+                if s.recv_tos_enabled { "on" } else { "off" },
+                s.received_tos_packets,
+                s.received,
             ),
         ),
     ];
