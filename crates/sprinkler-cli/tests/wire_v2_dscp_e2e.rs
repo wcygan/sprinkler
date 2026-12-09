@@ -1185,3 +1185,387 @@ fn v2_multi_session_257_delayed_boundary_packets_exposes_overflow_and_correlator
         Some(1)
     );
 }
+
+#[test]
+fn v2_delayed_duplicate_packet_never_becomes_verified_path_hold() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("v2-delayed-dup-rx.jsonl");
+    let tx_log_path = dir.path().join("v2-delayed-dup-tx.jsonl");
+    let stalls_path = dir.path().join("v2-delayed-dup-stalls.jsonl");
+
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let log_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_micros(2_500)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 100.0,
+                event_log_path: Some(log_clone),
+                multi_session: false,
+            },
+            sink_stop_bg,
+        )
+    });
+
+    // Give the sink thread time to enter recvmsg so dequeue delay stays low.
+    thread::sleep(Duration::from_millis(15));
+
+    let (tx, _) = create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS1, None).expect("tx");
+    let mut pkt = [0u8; 41];
+    let sid: u64 = 1_796_710_000_000_000_001;
+    let interval_us: u32 = 2_500;
+    let dscp = Dscp::CS1.codepoint();
+
+    // Exact localhost repro: seq 0, seq 1 (~2.5 ms apart), then duplicate seq 1 (~50 ms later).
+    assert!(encode_stamped_v2(&mut pkt, 0, 0, sid, interval_us, dscp));
+    tx.send_to(&pkt, sink_addr).unwrap();
+    thread::sleep(Duration::from_micros(2_500));
+
+    assert!(encode_stamped_v2(
+        &mut pkt,
+        1,
+        2_500_000,
+        sid,
+        interval_us,
+        dscp
+    ));
+    tx.send_to(&pkt, sink_addr).unwrap();
+
+    thread::sleep(Duration::from_millis(50));
+    assert!(encode_stamped_v2(
+        &mut pkt,
+        1,
+        2_500_000,
+        sid,
+        interval_us,
+        dscp
+    ));
+    tx.send_to(&pkt, sink_addr).unwrap();
+
+    thread::sleep(Duration::from_millis(40));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink");
+
+    assert_eq!(summary.received, 3);
+    assert_eq!(summary.missing, 0);
+    assert_eq!(summary.out_of_order, 1);
+    assert_eq!(summary.rx_long_gaps, 0);
+
+    let raw = fs::read_to_string(&event_log_path).expect("read event log");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    let dup_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("late_recovery"))
+        .expect("expected late_recovery event for delayed duplicate");
+    assert_eq!(dup_ev["seq"].as_u64(), Some(1));
+    assert_eq!(dup_ev["prev_seq"].as_u64(), Some(1));
+    assert_eq!(dup_ev["prev_wire_session_id"].as_u64(), Some(sid));
+    assert_eq!(dup_ev["rx_packet_kind"].as_str(), Some("duplicate"));
+    assert_eq!(dup_ev["recovered_missing"].as_bool(), Some(false));
+    assert!(
+        lines
+            .iter()
+            .all(|v| v["event"].as_str() != Some("rx_long_gap")),
+        "duplicate arrival must not emit spurious rx_long_gap: {lines:?}"
+    );
+
+    let dup_unix_ns = dup_ev["unix_ns"].as_u64().expect("dup unix_ns");
+
+    // Matching clean TX log for seq 0 and seq 1 (2.5 ms apart).
+    let base_ns: u64 = 1_765_600_000_000_000_000;
+    let tx_lines = [
+        format!(
+            r#"{{"seq":0,"session_id":{sid},"scheduled_unix_ns":{},"actual_unix_ns":{},"send_late_us":15,"payload_bytes":41,"dscp":8}}"#,
+            base_ns,
+            base_ns + 15_000
+        ),
+        format!(
+            r#"{{"seq":1,"session_id":{sid},"scheduled_unix_ns":{},"actual_unix_ns":{},"send_late_us":15,"payload_bytes":41,"dscp":8}}"#,
+            base_ns + 2_500_000,
+            base_ns + 2_515_000
+        ),
+        format!(r#"{{"summary":{{"session_id":{sid},"interval_us":2500.0,"packets_sent":2}}}}"#),
+    ];
+    fs::write(&tx_log_path, tx_lines.join("\n") + "\n").expect("write tx log");
+    fs::write(
+        &stalls_path,
+        format!(
+            r#"{{"start_unix_ns":{},"end_unix_ns":{},"peak_ms":50.0}}"#,
+            dup_unix_ns.saturating_sub(1_000_000),
+            dup_unix_ns.saturating_add(1_000_000)
+        ) + "\n",
+    )
+    .expect("write stalls");
+
+    let correlate_py = format!("{}/../../tools/correlate.py", env!("CARGO_MANIFEST_DIR"));
+
+    // 1. Sequence-matched mode
+    let seq_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--tx-log",
+            tx_log_path.to_str().unwrap(),
+            "--rx-log",
+            event_log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py seq");
+    assert!(
+        seq_out.status.success(),
+        "correlate.py seq failed: {}",
+        String::from_utf8_lossy(&seq_out.stderr)
+    );
+    let seq_corr: serde_json::Value =
+        serde_json::from_slice(&seq_out.stdout).expect("parse seq json");
+    assert_eq!(
+        seq_corr["attribution_counts"]["VerifiedPathHold"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        seq_corr["attribution_counts"]["DuplicateOrReorder"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(seq_corr["duplicate_rx_packets"].as_u64(), Some(1));
+    assert_eq!(
+        seq_corr["events"][0]["attribution"].as_str(),
+        Some("DuplicateOrReorder")
+    );
+    assert_eq!(seq_corr["events"][0]["added_rx_gap_us"].as_u64(), Some(0));
+    assert_eq!(
+        seq_corr["events"][0]["rx_adjacency_valid"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        seq_corr["events"][0]["duplicate_or_reorder"].as_bool(),
+        Some(true)
+    );
+
+    // 2. Legacy UTC mode
+    let utc_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--event-log",
+            event_log_path.to_str().unwrap(),
+            "--stalls",
+            stalls_path.to_str().unwrap(),
+            "--pad-ms",
+            "20",
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py utc");
+    assert!(
+        utc_out.status.success(),
+        "correlate.py utc failed: {}",
+        String::from_utf8_lossy(&utc_out.stderr)
+    );
+    let utc_corr: serde_json::Value =
+        serde_json::from_slice(&utc_out.stdout).expect("parse utc json");
+    assert_eq!(utc_corr["duplicate_rx_packets"].as_u64(), Some(1));
+    assert_eq!(
+        utc_corr["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        utc_corr["stall_classifications"]["duplicate_or_reorder_association"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        utc_corr["stall_classifications"]["kernel_verified_hold_or_burst_association"].as_u64(),
+        Some(0)
+    );
+}
+
+#[test]
+fn v2_genuine_delayed_first_arrival_becomes_verified_path_hold() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("v2-genuine-hold-rx.jsonl");
+    let tx_log_path = dir.path().join("v2-genuine-hold-tx.jsonl");
+
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let log_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_micros(2_500)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 100.0,
+                event_log_path: Some(log_clone),
+                multi_session: false,
+            },
+            sink_stop_bg,
+        )
+    });
+
+    // Give the sink thread time to enter recvmsg so dequeue delay stays low.
+    thread::sleep(Duration::from_millis(15));
+
+    let (tx, _) = create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS1, None).expect("tx");
+    let mut pkt = [0u8; 41];
+    let sid: u64 = 1_796_710_000_000_000_002;
+    let interval_us: u32 = 2_500;
+    let dscp = Dscp::CS1.codepoint();
+
+    // seq 0, seq 1 (~2.5 ms apart), then genuine delayed first arrival of seq 2
+    // (stamped 2.5 ms after seq 1, held ~50 ms in path before delivery).
+    assert!(encode_stamped_v2(&mut pkt, 0, 0, sid, interval_us, dscp));
+    tx.send_to(&pkt, sink_addr).unwrap();
+    thread::sleep(Duration::from_micros(2_500));
+
+    assert!(encode_stamped_v2(
+        &mut pkt,
+        1,
+        2_500_000,
+        sid,
+        interval_us,
+        dscp
+    ));
+    tx.send_to(&pkt, sink_addr).unwrap();
+
+    thread::sleep(Duration::from_millis(50));
+    assert!(encode_stamped_v2(
+        &mut pkt,
+        2,
+        5_000_000,
+        sid,
+        interval_us,
+        dscp
+    ));
+    tx.send_to(&pkt, sink_addr).unwrap();
+
+    thread::sleep(Duration::from_millis(40));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink");
+
+    assert_eq!(summary.received, 3);
+    assert_eq!(summary.missing, 0);
+    assert_eq!(summary.out_of_order, 0);
+    assert_eq!(summary.rx_long_gaps, 1);
+
+    let raw = fs::read_to_string(&event_log_path).expect("read event log");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    let gap_ev = lines
+        .iter()
+        .find(|v| v["event"].as_str() == Some("rx_long_gap"))
+        .expect("expected rx_long_gap event on seq 2");
+    assert_eq!(gap_ev["seq"].as_u64(), Some(2));
+    assert_eq!(gap_ev["prev_seq"].as_u64(), Some(1));
+    assert_eq!(gap_ev["prev_wire_session_id"].as_u64(), Some(sid));
+    assert_eq!(gap_ev["rx_packet_kind"].as_str(), Some("in_order"));
+    assert_eq!(gap_ev["clock_continuity"].as_bool(), Some(true));
+    assert_eq!(gap_ev["tx_gap_us"].as_f64(), Some(2_500.0));
+
+    // Matching clean TX log for seq 0, 1, 2 (2.5 ms apart).
+    let base_ns: u64 = 1_765_600_000_000_000_000;
+    let tx_lines = [
+        format!(
+            r#"{{"seq":0,"session_id":{sid},"scheduled_unix_ns":{},"actual_unix_ns":{},"send_late_us":15,"payload_bytes":41,"dscp":8}}"#,
+            base_ns,
+            base_ns + 15_000
+        ),
+        format!(
+            r#"{{"seq":1,"session_id":{sid},"scheduled_unix_ns":{},"actual_unix_ns":{},"send_late_us":15,"payload_bytes":41,"dscp":8}}"#,
+            base_ns + 2_500_000,
+            base_ns + 2_515_000
+        ),
+        format!(
+            r#"{{"seq":2,"session_id":{sid},"scheduled_unix_ns":{},"actual_unix_ns":{},"send_late_us":15,"payload_bytes":41,"dscp":8}}"#,
+            base_ns + 5_000_000,
+            base_ns + 5_015_000
+        ),
+        format!(r#"{{"summary":{{"session_id":{sid},"interval_us":2500.0,"packets_sent":3}}}}"#),
+    ];
+    fs::write(&tx_log_path, tx_lines.join("\n") + "\n").expect("write tx log");
+
+    let correlate_py = format!("{}/../../tools/correlate.py", env!("CARGO_MANIFEST_DIR"));
+    let seq_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--tx-log",
+            tx_log_path.to_str().unwrap(),
+            "--rx-log",
+            event_log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py seq");
+    assert!(
+        seq_out.status.success(),
+        "correlate.py seq failed: {}",
+        String::from_utf8_lossy(&seq_out.stderr)
+    );
+    let seq_corr: serde_json::Value =
+        serde_json::from_slice(&seq_out.stdout).expect("parse seq json");
+    assert_eq!(seq_corr["duplicate_rx_packets"].as_u64(), Some(0));
+    assert_eq!(
+        seq_corr["attribution_counts"]["DuplicateOrReorder"].as_u64(),
+        Some(0)
+    );
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert_eq!(
+            seq_corr["attribution_counts"]["VerifiedPathHold"].as_u64(),
+            Some(1),
+            "expected VerifiedPathHold for genuine delayed seq 2: {seq_corr}"
+        );
+        let ev = &seq_corr["events"][0];
+        assert_eq!(ev["prev_seq"].as_u64(), Some(1));
+        assert_eq!(ev["rx_adjacency_valid"].as_bool(), Some(true));
+        assert_eq!(ev["duplicate_or_reorder"].as_bool(), Some(false));
+        assert!(
+            ev["added_rx_gap_us"].as_u64().unwrap_or(0) >= 35_000,
+            "expected added_rx_gap_us >= 35000, got: {ev}"
+        );
+
+        let utc_out = Command::new("python3")
+            .args([
+                &correlate_py,
+                "--event-log",
+                event_log_path.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("run correlate.py utc");
+        assert!(
+            utc_out.status.success(),
+            "correlate.py utc failed: {}",
+            String::from_utf8_lossy(&utc_out.stderr)
+        );
+        let utc_corr: serde_json::Value =
+            serde_json::from_slice(&utc_out.stdout).expect("parse utc json");
+        assert_eq!(
+            utc_corr["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(utc_corr["duplicate_rx_packets"].as_u64(), Some(0));
+    }
+}

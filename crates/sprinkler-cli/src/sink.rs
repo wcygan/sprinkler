@@ -144,6 +144,16 @@ impl From<RxAttribution> for RxAttributionJson {
     }
 }
 
+/// Sequence-frontier packet kind recorded on sink events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RxPacketKindJson {
+    InOrder,
+    GapSkipped,
+    Duplicate,
+    LateRecovery,
+}
+
 /// Per-category packet attribution totals in `SinkSummary`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct AttributionCounts {
@@ -184,6 +194,10 @@ struct SinkEventRaw {
     rx_socket_drops: u64,
     attribution: RxAttributionJson,
     seq: Option<u64>,
+    prev_seq: Option<u64>,
+    prev_wire_session_id: Option<u64>,
+    rx_packet_kind: Option<RxPacketKindJson>,
+    clock_continuity: Option<bool>,
     tx_ns: Option<u64>,
     from_seq: Option<u64>,
     to_seq: Option<u64>,
@@ -222,6 +236,14 @@ pub struct SinkEventRecord {
     pub attribution: RxAttributionJson,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_wire_session_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_packet_kind: Option<RxPacketKindJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_continuity: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -438,6 +460,10 @@ fn spawn_event_logger(path: PathBuf) -> io::Result<EventLoggerHandle> {
                             rx_socket_drops: raw.rx_socket_drops,
                             attribution: raw.attribution,
                             seq: raw.seq,
+                            prev_seq: raw.prev_seq,
+                            prev_wire_session_id: raw.prev_wire_session_id,
+                            rx_packet_kind: raw.rx_packet_kind,
+                            clock_continuity: raw.clock_continuity,
                             tx_ns: raw.tx_ns,
                             from_seq: raw.from_seq,
                             to_seq: raw.to_seq,
@@ -523,6 +549,25 @@ struct BurstMeta {
     received_tos: Option<u8>,
 }
 
+/// Computes conservative `RxLongGap` attribution and clock continuity across the
+/// `[prev_pkt, cur_pkt]` pair so a gap immediately following a clock step never
+/// reports `on_time` or `wire_burst`.
+#[inline]
+fn classify_rx_long_gap_attribution(
+    pkt_attr: RxAttribution,
+    prev_pkt_clock_step: bool,
+    pkt_clock_step: bool,
+    socket_drop_delta: u64,
+) -> (RxAttribution, bool) {
+    let gap_clock_step = prev_pkt_clock_step || pkt_clock_step;
+    let attr = if gap_clock_step && socket_drop_delta == 0 {
+        RxAttribution::ClockStep
+    } else {
+        pkt_attr
+    };
+    (attr, !gap_clock_step)
+}
+
 fn emit_burst(
     rec: BurstRecordCore,
     meta: BurstMeta,
@@ -594,6 +639,10 @@ fn emit_burst(
                 rx_socket_drops: meta.socket_drops,
                 attribution,
                 seq: rec.from_seq,
+                prev_seq: None,
+                prev_wire_session_id: None,
+                rx_packet_kind: None,
+                clock_continuity: Some(!meta.clock_step),
                 tx_ns: rec.first_tx_ns,
                 from_seq: rec.from_seq,
                 to_seq: rec.to_seq,
@@ -800,6 +849,7 @@ pub fn run_sink_on_socket_with_stats(
         let mut cur_wire_session_id: Option<u64> = None;
         let mut cur_wire_interval_us: Option<u32> = None;
         let mut cur_intended_dscp: Option<u8> = None;
+        let mut cur_rx_packet_kind: Option<RxPacketKindJson> = None;
         let mut missing_seq_count: u64 = 0;
 
         if let Some(hdr) = decoded {
@@ -879,6 +929,10 @@ pub fn run_sink_on_socket_with_stats(
                             rx_socket_drops: socket_drop_delta,
                             attribution: RxAttributionJson::from(stale_timing.attribution),
                             seq: Some(hdr.seq),
+                            prev_seq: None,
+                            prev_wire_session_id: None,
+                            rx_packet_kind: None,
+                            clock_continuity: None,
                             tx_ns: Some(hdr.tx_ns),
                             from_seq: None,
                             to_seq: None,
@@ -987,6 +1041,10 @@ pub fn run_sink_on_socket_with_stats(
                             rx_socket_drops: socket_drop_delta,
                             attribution: RxAttributionJson::from(reset_timing.attribution),
                             seq: Some(hdr.seq),
+                            prev_seq: None,
+                            prev_wire_session_id: None,
+                            rx_packet_kind: None,
+                            clock_continuity: None,
                             tx_ns: Some(hdr.tx_ns),
                             from_seq: Some(prev_highest_seq),
                             to_seq: None,
@@ -1022,33 +1080,31 @@ pub fn run_sink_on_socket_with_stats(
                 cur_tx_gap_us = Some(tx_gap_ns as f64 / 1000.0);
             }
 
-            if let SeqOutcome::GapSkipped { gap, .. } = outcome {
-                missing_seq_count = gap;
-            }
-
-            let pkt_attr = classify_rx_event(
-                kernel_rx_gap_ns,
-                queue_delay_ns.unwrap_or(0),
-                socket_drop_delta,
-                missing_seq_count,
-                burst_thresh_for_classify,
-                vm_delay_threshold_ns,
-                pkt_clock_step,
-            );
-            let pkt_attr_json = RxAttributionJson::from(pkt_attr);
-
             match outcome {
                 SeqOutcome::FirstPacket
-                | SeqOutcome::InOrder
                 | SeqOutcome::SessionReset { .. }
                 | SeqOutcome::StaleSessionPacket { .. } => {}
+                SeqOutcome::InOrder => {
+                    cur_rx_packet_kind = Some(RxPacketKindJson::InOrder);
+                }
                 SeqOutcome::GapSkipped {
                     from_seq,
                     to_seq,
                     gap,
                 } => {
+                    cur_rx_packet_kind = Some(RxPacketKindJson::GapSkipped);
+                    missing_seq_count = gap;
                     stats.missing.store(seq_state.missing, Ordering::Relaxed);
                     if let Some(ref etx) = event_tx {
+                        let pkt_attr = classify_rx_event(
+                            kernel_rx_gap_ns,
+                            queue_delay_ns.unwrap_or(0),
+                            socket_drop_delta,
+                            missing_seq_count,
+                            burst_thresh_for_classify,
+                            vm_delay_threshold_ns,
+                            pkt_clock_step,
+                        );
                         expected_events += 1;
                         if etx
                             .send(SinkEventRaw {
@@ -1060,8 +1116,12 @@ pub fn run_sink_on_socket_with_stats(
                                 userspace_rx_unix_ns,
                                 rx_queue_delay_us,
                                 rx_socket_drops: socket_drop_delta,
-                                attribution: pkt_attr_json,
+                                attribution: RxAttributionJson::from(pkt_attr),
                                 seq: Some(hdr.seq),
+                                prev_seq: prev_pkt_seq,
+                                prev_wire_session_id: prev_pkt_wire_session_id,
+                                rx_packet_kind: Some(RxPacketKindJson::GapSkipped),
+                                clock_continuity: Some(!prev_pkt_clock_step && !pkt_clock_step),
                                 tx_ns: Some(hdr.tx_ns),
                                 from_seq: Some(from_seq),
                                 to_seq: Some(to_seq),
@@ -1094,8 +1154,39 @@ pub fn run_sink_on_socket_with_stats(
                     if recovered_missing {
                         stats.missing.store(seq_state.missing, Ordering::Relaxed);
                     }
+                    // Duplicate or out-of-order late arrival is not a new frontier packet:
+                    // evaluate only dequeue-local timing so its arrival gap never counts as
+                    // wire_burst, never emits a spurious rx_long_gap, and never mutates the
+                    // active frontier (rx_gap_hist, last_* timestamps, burst tracker, prev_pkt_*).
+                    let late_timing = evaluate_rx_packet(
+                        None,
+                        kernel_rx_unix_ns,
+                        None,
+                        userspace_rx_unix_ns,
+                        None,
+                        socket_drop_delta,
+                        0,
+                        burst_thresh_for_classify,
+                        vm_delay_threshold_ns,
+                        DEFAULT_CLOCK_STEP_TOLERANCE_NS,
+                    );
+                    if late_timing.clock_step {
+                        stats.clock_steps.fetch_add(1, Ordering::Relaxed);
+                    } else if let Some(qd) = late_timing.queue_delay_ns {
+                        rx_queue_delay_hist.record_ns(qd);
+                        if qd > max_rx_queue_delay_ns {
+                            max_rx_queue_delay_ns = qd;
+                        }
+                        stats.update_max_rx_queue_delay(qd);
+                    }
+                    attribution_counts.record(late_timing.attribution);
                     if let Some(ref etx) = event_tx {
                         expected_events += 1;
+                        let packet_kind = if recovered_missing {
+                            RxPacketKindJson::LateRecovery
+                        } else {
+                            RxPacketKindJson::Duplicate
+                        };
                         if etx
                             .send(SinkEventRaw {
                                 kind: SinkEventKind::LateRecovery,
@@ -1104,10 +1195,16 @@ pub fn run_sink_on_socket_with_stats(
                                 kernel_rx_unix_ns,
                                 last_kernel_rx_unix_ns: None,
                                 userspace_rx_unix_ns,
-                                rx_queue_delay_us,
+                                rx_queue_delay_us: late_timing
+                                    .queue_delay_ns
+                                    .map(|d| d as f64 / 1000.0),
                                 rx_socket_drops: socket_drop_delta,
-                                attribution: pkt_attr_json,
+                                attribution: RxAttributionJson::from(late_timing.attribution),
                                 seq: Some(hdr.seq),
+                                prev_seq: prev_pkt_seq,
+                                prev_wire_session_id: prev_pkt_wire_session_id,
+                                rx_packet_kind: Some(packet_kind),
+                                clock_continuity: Some(!prev_pkt_clock_step && !pkt_clock_step),
                                 tx_ns: Some(hdr.tx_ns),
                                 from_seq: None,
                                 to_seq: None,
@@ -1132,6 +1229,7 @@ pub fn run_sink_on_socket_with_stats(
                             event_send_failed = true;
                         }
                     }
+                    continue;
                 }
             }
         } else {
@@ -1267,6 +1365,16 @@ pub fn run_sink_on_socket_with_stats(
             }
         }
 
+        let gap_prev_seq = prev_pkt_seq;
+        let gap_prev_wire_session_id = prev_pkt_wire_session_id;
+        let (gap_attr, gap_clock_continuous) = classify_rx_long_gap_attribution(
+            pkt_attr,
+            prev_pkt_clock_step,
+            pkt_clock_step,
+            socket_drop_delta,
+        );
+        let gap_clock_continuity = Some(gap_clock_continuous);
+
         prev_pkt_seq = cur_seq;
         prev_pkt_tx_ns = cur_tx_ns;
         prev_pkt_t_ns = t_ns;
@@ -1293,8 +1401,12 @@ pub fn run_sink_on_socket_with_stats(
                     userspace_rx_unix_ns,
                     rx_queue_delay_us,
                     rx_socket_drops: socket_drop_delta,
-                    attribution: RxAttributionJson::from(pkt_attr),
+                    attribution: RxAttributionJson::from(gap_attr),
                     seq: cur_seq,
+                    prev_seq: gap_prev_seq,
+                    prev_wire_session_id: gap_prev_wire_session_id,
+                    rx_packet_kind: cur_rx_packet_kind,
+                    clock_continuity: gap_clock_continuity,
                     tx_ns: cur_tx_ns,
                     from_seq: None,
                     to_seq: None,
@@ -1634,5 +1746,231 @@ mod tests {
         let ev_unstamped_wide =
             emit_burst_once(unstamped_rec, single_short_meta, burst_thresh, vm_thresh);
         assert_eq!(ev_unstamped_wide.attribution, RxAttributionJson::OnTime);
+    }
+
+    #[test]
+    fn classify_rx_long_gap_attribution_handles_predecessor_clock_step() {
+        // Neither predecessor nor current packet had a clock step -> preserve pkt_attr, continuity=true.
+        assert_eq!(
+            classify_rx_long_gap_attribution(RxAttribution::OnTime, false, false, 0),
+            (RxAttribution::OnTime, true)
+        );
+        assert_eq!(
+            classify_rx_long_gap_attribution(RxAttribution::WireBurst, false, false, 0),
+            (RxAttribution::WireBurst, true)
+        );
+
+        // Predecessor clock step conservatively marks gap ClockStep when socket drops == 0.
+        assert_eq!(
+            classify_rx_long_gap_attribution(RxAttribution::OnTime, true, false, 0),
+            (RxAttribution::ClockStep, false)
+        );
+        assert_eq!(
+            classify_rx_long_gap_attribution(RxAttribution::WireBurst, true, false, 0),
+            (RxAttribution::ClockStep, false)
+        );
+        assert_eq!(
+            classify_rx_long_gap_attribution(RxAttribution::WireLoss, true, false, 0),
+            (RxAttribution::ClockStep, false)
+        );
+
+        // Current-packet clock step also marks ClockStep with continuity=false.
+        assert_eq!(
+            classify_rx_long_gap_attribution(RxAttribution::OnTime, false, true, 0),
+            (RxAttribution::ClockStep, false)
+        );
+
+        // Socket drops still outrank ClockStep while reporting broken clock continuity.
+        assert_eq!(
+            classify_rx_long_gap_attribution(RxAttribution::RxSocketDrop, true, false, 3),
+            (RxAttribution::RxSocketDrop, false)
+        );
+    }
+
+    #[test]
+    fn delayed_duplicate_isolated_from_frontier_and_rx_long_gap_emits_predecessor() {
+        use crate::wire::{V2_HEADER_LEN, encode_stamped_v2};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Delayed duplicate arrives 25 ms after seq 1 (long-gap threshold = 10 ms):
+        //    must emit LateRecovery (rx_packet_kind=duplicate), never RxLongGap,
+        //    never increment rx_long_gaps, and never count as wire_burst.
+        let dup_log = dir.path().join("dup.jsonl");
+        let (sink_sock, sink_addr) =
+            bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_rx = Arc::clone(&stop);
+        let dup_log_rx = dup_log.clone();
+        let handle = thread::spawn(move || {
+            run_sink_on_socket(
+                sink_sock,
+                SinkOptions {
+                    bind: sink_addr,
+                    duration: None,
+                    expect_interval: Some(Duration::from_millis(5)),
+                    expect_bytes: Some(V2_HEADER_LEN),
+                    expect_stamped: true,
+                    long_gap_multiplier: 2.0,
+                    max_long_gap_pct: 100.0,
+                    max_loss_pct: 100.0,
+                    event_log_path: Some(dup_log_rx),
+                    multi_session: true,
+                },
+                stop_rx,
+            )
+        });
+
+        let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+        let mut pkt = [0u8; V2_HEADER_LEN];
+        let sid = 0x1234_5678u64;
+        assert!(encode_stamped_v2(&mut pkt, 0, 0, sid, 5_000, 0));
+        tx.send_to(&pkt, sink_addr).unwrap();
+        thread::sleep(Duration::from_millis(2));
+        assert!(encode_stamped_v2(&mut pkt, 1, 5_000_000, sid, 5_000, 0));
+        tx.send_to(&pkt, sink_addr).unwrap();
+        thread::sleep(Duration::from_millis(25));
+        // Duplicate seq 1 after 25 ms pause.
+        tx.send_to(&pkt, sink_addr).unwrap();
+        thread::sleep(Duration::from_millis(30));
+
+        stop.store(true, Ordering::Relaxed);
+        let summary = handle.join().expect("join").expect("sink ok");
+        assert_eq!(summary.received, 3);
+        assert_eq!(summary.out_of_order, 1);
+        assert_eq!(summary.rx_long_gaps, 0);
+        assert_eq!(summary.attribution.wire_burst, 0);
+        let attr_total = summary.attribution.on_time
+            + summary.attribution.wire_burst
+            + summary.attribution.vm_read_delay
+            + summary.attribution.clock_step
+            + summary.attribution.rx_socket_drop
+            + summary.attribution.wire_loss;
+        assert_eq!(attr_total, summary.received);
+
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&dup_log)
+            .expect("read dup log")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json"))
+            .collect();
+        assert!(
+            !lines
+                .iter()
+                .any(|v| v["event"].as_str() == Some("rx_long_gap")),
+            "delayed duplicate must not emit rx_long_gap"
+        );
+        let dup_ev = lines
+            .iter()
+            .find(|v| v["event"].as_str() == Some("late_recovery"))
+            .expect("late_recovery event for duplicate");
+        assert_eq!(dup_ev["seq"].as_u64(), Some(1));
+        assert_eq!(dup_ev["prev_seq"].as_u64(), Some(1));
+        assert_eq!(dup_ev["wire_session_id"].as_u64(), Some(sid));
+        assert_eq!(dup_ev["prev_wire_session_id"].as_u64(), Some(sid));
+        assert_eq!(dup_ev["rx_packet_kind"].as_str(), Some("duplicate"));
+        assert_eq!(dup_ev["recovered_missing"].as_bool(), Some(false));
+        assert_eq!(dup_ev["clock_continuity"].as_bool(), Some(true));
+
+        // 2. Late recovery (seq 2 after seq 4) preserves frontier prev_seq=4 for seq 5,
+        //    and subsequent InOrder & GapSkipped RxLongGaps emit full predecessor identity.
+        let frontier_log = dir.path().join("frontier.jsonl");
+        let (sink_sock2, sink_addr2) =
+            bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink2");
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let stop2_rx = Arc::clone(&stop2);
+        let frontier_log_rx = frontier_log.clone();
+        let handle2 = thread::spawn(move || {
+            run_sink_on_socket(
+                sink_sock2,
+                SinkOptions {
+                    bind: sink_addr2,
+                    duration: None,
+                    expect_interval: Some(Duration::from_millis(5)),
+                    expect_bytes: Some(V2_HEADER_LEN),
+                    expect_stamped: true,
+                    long_gap_multiplier: 2.0,
+                    max_long_gap_pct: 100.0,
+                    max_loss_pct: 100.0,
+                    event_log_path: Some(frontier_log_rx),
+                    multi_session: true,
+                },
+                stop2_rx,
+            )
+        });
+
+        let sid2 = 0xCAFE_BABEu64;
+        assert!(encode_stamped_v2(&mut pkt, 0, 0, sid2, 5_000, 0));
+        tx.send_to(&pkt, sink_addr2).unwrap();
+        thread::sleep(Duration::from_millis(2));
+        assert!(encode_stamped_v2(&mut pkt, 1, 5_000_000, sid2, 5_000, 0));
+        tx.send_to(&pkt, sink_addr2).unwrap();
+        thread::sleep(Duration::from_millis(2));
+        // Skip seq 2, 3 -> send seq 4.
+        assert!(encode_stamped_v2(&mut pkt, 4, 20_000_000, sid2, 5_000, 0));
+        tx.send_to(&pkt, sink_addr2).unwrap();
+        thread::sleep(Duration::from_millis(2));
+        // Late recovery of seq 2 must NOT overwrite frontier prev_pkt_seq (4).
+        assert!(encode_stamped_v2(&mut pkt, 2, 10_000_000, sid2, 5_000, 0));
+        tx.send_to(&pkt, sink_addr2).unwrap();
+        // Long gap -> InOrder seq 5 (must report prev_seq=4, rx_packet_kind=in_order).
+        thread::sleep(Duration::from_millis(25));
+        assert!(encode_stamped_v2(&mut pkt, 5, 25_000_000, sid2, 5_000, 0));
+        tx.send_to(&pkt, sink_addr2).unwrap();
+        // Long gap -> GapSkipped seq 8 (must report prev_seq=5, rx_packet_kind=gap_skipped).
+        thread::sleep(Duration::from_millis(25));
+        assert!(encode_stamped_v2(&mut pkt, 8, 40_000_000, sid2, 5_000, 0));
+        tx.send_to(&pkt, sink_addr2).unwrap();
+        thread::sleep(Duration::from_millis(30));
+
+        stop2.store(true, Ordering::Relaxed);
+        let summary2 = handle2.join().expect("join2").expect("sink2 ok");
+        assert_eq!(summary2.received, 6);
+        assert_eq!(summary2.out_of_order, 1);
+        assert_eq!(summary2.missing, 3); // (2,3) - 2 + (6,7) = 3
+        assert!(summary2.rx_long_gaps >= 2);
+        let attr_total2 = summary2.attribution.on_time
+            + summary2.attribution.wire_burst
+            + summary2.attribution.vm_read_delay
+            + summary2.attribution.clock_step
+            + summary2.attribution.rx_socket_drop
+            + summary2.attribution.wire_loss;
+        assert_eq!(attr_total2, summary2.received);
+
+        let lines2: Vec<serde_json::Value> = std::fs::read_to_string(&frontier_log)
+            .expect("read frontier log")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json"))
+            .collect();
+
+        let rec_ev = lines2
+            .iter()
+            .find(|v| v["event"].as_str() == Some("late_recovery"))
+            .expect("late_recovery event for seq 2");
+        assert_eq!(rec_ev["seq"].as_u64(), Some(2));
+        assert_eq!(rec_ev["prev_seq"].as_u64(), Some(4));
+        assert_eq!(rec_ev["prev_wire_session_id"].as_u64(), Some(sid2));
+        assert_eq!(rec_ev["rx_packet_kind"].as_str(), Some("late_recovery"));
+        assert_eq!(rec_ev["recovered_missing"].as_bool(), Some(true));
+        assert_eq!(rec_ev["clock_continuity"].as_bool(), Some(true));
+
+        let gap_in_order = lines2
+            .iter()
+            .find(|v| v["event"].as_str() == Some("rx_long_gap") && v["seq"].as_u64() == Some(5))
+            .expect("rx_long_gap on seq 5");
+        assert_eq!(gap_in_order["prev_seq"].as_u64(), Some(4));
+        assert_eq!(gap_in_order["prev_wire_session_id"].as_u64(), Some(sid2));
+        assert_eq!(gap_in_order["wire_session_id"].as_u64(), Some(sid2));
+        assert_eq!(gap_in_order["rx_packet_kind"].as_str(), Some("in_order"));
+        assert_eq!(gap_in_order["clock_continuity"].as_bool(), Some(true));
+
+        let gap_skipped = lines2
+            .iter()
+            .find(|v| v["event"].as_str() == Some("rx_long_gap") && v["seq"].as_u64() == Some(8))
+            .expect("rx_long_gap on seq 8");
+        assert_eq!(gap_skipped["prev_seq"].as_u64(), Some(5));
+        assert_eq!(gap_skipped["prev_wire_session_id"].as_u64(), Some(sid2));
+        assert_eq!(gap_skipped["wire_session_id"].as_u64(), Some(sid2));
+        assert_eq!(gap_skipped["rx_packet_kind"].as_str(), Some("gap_skipped"));
+        assert_eq!(gap_skipped["clock_continuity"].as_bool(), Some(true));
     }
 }
