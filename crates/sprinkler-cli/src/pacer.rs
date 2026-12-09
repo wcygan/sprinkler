@@ -12,11 +12,18 @@ use serde::Serialize;
 use sprinkler_core::correlate::compute_send_late_us;
 use sprinkler_core::histogram::GapHistogram as CoreGapHistogram;
 pub use sprinkler_core::pacer::AdvanceOutcome;
-use sprinkler_core::pacer::{PacerScheduleCore, compute_wake_overshoot_ns, is_long_gap};
+use sprinkler_core::pacer::{
+    PacerScheduleCore, TimerCoalescingClass, classify_timer_overshoot_us,
+    compute_wake_overshoot_ns, is_long_gap, strict_overshoot_threshold_us,
+    timer_preflight_strict_ok, warn_overshoot_threshold_us,
+};
 
 use crate::config::{EffectiveConfig, MAX_PAYLOAD_BYTES, PayloadMode};
 use crate::net::create_tx_socket;
-use crate::qos::{compute_cpu_pct, elevate_thread_qos, thread_cpu_time_ns};
+use crate::qos::{
+    calibrate_timer_overshoot_us, compute_cpu_pct, current_thread_qos_class, elevate_thread_qos,
+    is_darwin_bg_throttled, qos_class_label, sleep_precise, thread_cpu_time_ns,
+};
 use crate::time::{format_utc_rfc3339, unix_now_ns};
 use crate::wire::encode_stamped;
 
@@ -202,6 +209,8 @@ pub struct RunSummary {
     pub applied_tos_hex: String,
     pub spin_lead_us: f64,
     pub qos_elevated: bool,
+    pub bg_throttled: bool,
+    pub timer_calibration_overshoot_us: u64,
     pub tx_cpu_pct: Option<f64>,
     pub long_gap_threshold_us: f64,
     pub packets_sent: u64,
@@ -226,7 +235,7 @@ pub struct RunSummary {
 impl RunSummary {
     pub fn format_human(&self) -> String {
         format!(
-            "run summary: started={} sent={} pkts ({} B), errors={}, slipped={}, long_gaps={} ({:.3}%), p50={:.0}us, p99={:.0}us, p999={:.0}us, max_gap={:.1}us, elapsed={:.3}s, rate={:.1} pps ({:.1} kbps), tos={}",
+            "run summary: started={} sent={} pkts ({} B), errors={}, slipped={}, long_gaps={} ({:.3}%), p50={:.0}us, p99={:.0}us, p999={:.0}us, max_gap={:.1}us, cal_overshoot={}us, bg_throttled={}, elapsed={:.3}s, rate={:.1} pps ({:.1} kbps), tos={}",
             self.started_at_utc,
             self.packets_sent,
             self.bytes_sent,
@@ -238,6 +247,8 @@ impl RunSummary {
             self.tx_gap_p99_us,
             self.tx_gap_p999_us,
             self.max_gap_us,
+            self.timer_calibration_overshoot_us,
+            self.bg_throttled,
             self.elapsed_secs,
             self.actual_pps,
             self.actual_wire_kbps,
@@ -356,7 +367,59 @@ pub fn run_pacer_with_stats(
     stats: Arc<LiveStats>,
     enable_progress: bool,
 ) -> io::Result<RunSummary> {
+    run_pacer_with_stats_strict(cfg, shutdown, stats, enable_progress, false)
+}
+
+/// Runs the dedicated TX pacer with optional fail-fast `--strict` startup timer-coalescing
+/// preflight before opening sockets or log files.
+pub fn run_pacer_with_stats_strict(
+    cfg: EffectiveConfig,
+    shutdown: Arc<AtomicBool>,
+    stats: Arc<LiveStats>,
+    enable_progress: bool,
+    strict_timer_preflight: bool,
+) -> io::Result<RunSummary> {
     let qos_elevated = elevate_thread_qos();
+    let bg_throttled = is_darwin_bg_throttled();
+    let qos_class = current_thread_qos_class();
+    let timer_calibration_overshoot_us = calibrate_timer_overshoot_us();
+    let interval_us = (cfg.interval.as_nanos() / 1_000).min(u64::MAX as u128) as u64;
+    let warn_threshold_us = warn_overshoot_threshold_us(interval_us);
+    let fail_threshold_us = strict_overshoot_threshold_us(interval_us);
+    let coalescing_class = classify_timer_overshoot_us(
+        timer_calibration_overshoot_us,
+        warn_threshold_us,
+        fail_threshold_us,
+    );
+    let timer_preflight_ok =
+        timer_preflight_strict_ok(timer_calibration_overshoot_us, interval_us, bg_throttled);
+
+    if strict_timer_preflight && !timer_preflight_ok {
+        return Err(io::Error::other(format!(
+            "strict timer preflight failed before opening socket: calibration_overshoot={}us (max_allowed={}us, interval={}us, bg_throttled={}, qos_elevated={}, qos_class={}); on macOS launchd jobs set ProcessType=Interactive and LegacyTimers=true",
+            timer_calibration_overshoot_us,
+            fail_threshold_us,
+            interval_us,
+            bg_throttled,
+            qos_elevated,
+            qos_class_label(qos_class),
+        )));
+    }
+
+    if bg_throttled || coalescing_class != TimerCoalescingClass::Healthy {
+        eprintln!(
+            "[sprinkler] WARNING: OS timer coalescing or background throttling detected (class={:?}, calibration_overshoot={}us, warn_threshold={}us, fail_threshold={}us, interval={}us, bg_throttled={}, qos_elevated={}, qos_class={}). On macOS launchd jobs, set ProcessType=Interactive and LegacyTimers=true.",
+            coalescing_class,
+            timer_calibration_overshoot_us,
+            warn_threshold_us,
+            fail_threshold_us,
+            interval_us,
+            bg_throttled,
+            qos_elevated,
+            qos_class_label(qos_class),
+        );
+    }
+
     let (socket, applied_tos) = create_tx_socket(cfg.bind_addr, cfg.dscp, cfg.ttl)?;
 
     let gap_logger = match &cfg.gap_log_path {
@@ -490,7 +553,7 @@ pub fn run_pacer_with_stats(
                         sleep_dur = until_stop;
                     }
                 }
-                thread::sleep(sleep_dur.min(Duration::from_millis(25)));
+                sleep_precise(sleep_dur.min(Duration::from_millis(25)));
             } else {
                 std::hint::spin_loop();
             }
@@ -629,7 +692,8 @@ pub fn run_pacer_with_stats(
     let tx_gap_p50_us = gap_hist.percentile_us(0.50, max_gap_us);
     let tx_gap_p99_us = gap_hist.percentile_us(0.99, max_gap_us);
     let tx_gap_p999_us = gap_hist.percentile_us(0.999, max_gap_us);
-    let strict_passed = long_gap_pct <= cfg.max_long_gap_pct && local_errors == 0;
+    let strict_passed =
+        long_gap_pct <= cfg.max_long_gap_pct && local_errors == 0 && timer_preflight_ok;
 
     let mut summary = RunSummary {
         session_id,
@@ -646,6 +710,8 @@ pub fn run_pacer_with_stats(
         applied_tos_hex: format!("0x{:02x}", applied_tos),
         spin_lead_us: spin_lead.as_nanos() as f64 / 1000.0,
         qos_elevated,
+        bg_throttled,
+        timer_calibration_overshoot_us,
         tx_cpu_pct,
         long_gap_threshold_us: long_gap_threshold_ns as f64 / 1000.0,
         packets_sent: local_sent,
@@ -766,5 +832,73 @@ mod tests {
         assert!((2500.0..=2510.0).contains(&h.percentile_us(0.50, 42_000.0)));
         assert!((2500.0..=6100.0).contains(&h.percentile_us(0.99, 42_000.0)));
         assert!((41_000.0..=42_000.0).contains(&h.percentile_us(0.9999, 42_000.0)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn strict_timer_preflight_fails_fast_under_darwin_bg_before_sending() {
+        use std::net::UdpSocket;
+
+        use tempfile::TempDir;
+
+        use crate::config::{ConfigOverrides, RawConfig, resolve_and_validate};
+
+        const PRIO_DARWIN_THREAD: libc::c_int = 3;
+        const PRIO_DARWIN_BG: libc::c_int = 0x1000;
+
+        let dir = TempDir::new().expect("tempdir");
+        let gap_log_path = dir.path().join("should-not-exist.jsonl");
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").expect("bind loopback rx");
+        rx_sock.set_nonblocking(true).expect("set_nonblocking");
+        let rx_addr = rx_sock.local_addr().expect("local_addr");
+
+        let overrides = ConfigOverrides {
+            target: Some(rx_addr.to_string()),
+            bind: Some("127.0.0.1:0".to_string()),
+            interval: Some("2.5ms".to_string()),
+            duration: Some("200ms".to_string()),
+            report_interval: Some("0s".to_string()),
+            gap_log: Some(gap_log_path.clone()),
+            ..Default::default()
+        };
+        let cfg = resolve_and_validate(RawConfig::default(), None, &overrides).expect("validate");
+
+        let handle = thread::spawn(move || {
+            let rc_set = unsafe { libc::setpriority(PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG) };
+            assert_eq!(rc_set, 0, "setpriority(PRIO_DARWIN_THREAD, BG) should work");
+            let res = run_pacer_with_stats_strict(
+                cfg,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(LiveStats::default()),
+                false,
+                true,
+            );
+            let _ = unsafe { libc::setpriority(PRIO_DARWIN_THREAD, 0, 0) };
+            res
+        });
+
+        let err = handle
+            .join()
+            .expect("join strict preflight thread")
+            .expect_err("strict preflight must fail fast when PRIO_DARWIN_BG is active");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("strict timer preflight failed before opening socket"),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            msg.contains("bg_throttled=true"),
+            "error should report bg_throttled=true: {msg}"
+        );
+
+        let mut buf = [0u8; 64];
+        assert!(
+            rx_sock.recv_from(&mut buf).is_err(),
+            "zero packets must be sent when strict preflight fails"
+        );
+        assert!(
+            !gap_log_path.exists(),
+            "gap log file must not be created when strict preflight fails"
+        );
     }
 }
