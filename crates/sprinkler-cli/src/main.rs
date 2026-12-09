@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand};
 
 use sprinkler::config::{ConfigOverrides, PayloadMode, load_raw_config, resolve_and_validate};
 use sprinkler::duration::parse_duration;
-use sprinkler::pacer::{LiveStats, run_pacer_with_stats};
+use sprinkler::pacer::{LiveStats, run_pacer_with_stats_strict};
 use sprinkler::probe::{ProbeOptions, run_probe};
 use sprinkler::selftest::run_selftest;
 use sprinkler::sink::{
@@ -566,10 +566,12 @@ fn handle_run(args: RunArgs) -> ExitCode {
         let tx_stats = Arc::clone(&stats);
         let tx_done = Arc::clone(&done);
 
+        let tx_strict = args.strict;
         let tx_handle = match thread::Builder::new()
             .name("sprinkler-tx".to_string())
             .spawn(move || {
-                let res = run_pacer_with_stats(tx_cfg, tx_shutdown, tx_stats, false);
+                let res =
+                    run_pacer_with_stats_strict(tx_cfg, tx_shutdown, tx_stats, false, tx_strict);
                 tx_done.store(true, Ordering::Relaxed);
                 res
             }) {
@@ -593,7 +595,7 @@ fn handle_run(args: RunArgs) -> ExitCode {
         }
     } else {
         let stats = Arc::new(LiveStats::default());
-        run_pacer_with_stats(cfg, shutdown, stats, true)
+        run_pacer_with_stats_strict(cfg, shutdown, stats, true, args.strict)
     };
 
     match result {
