@@ -185,6 +185,7 @@ impl AttributionCounts {
 #[derive(Debug, Clone, Copy)]
 struct SinkEventRaw {
     kind: SinkEventKind,
+    rx_receipt_id: Option<u64>,
     t_ns: u64,
     unix_ns: u64,
     kernel_rx_unix_ns: Option<u64>,
@@ -222,6 +223,8 @@ struct SinkEventRaw {
 #[derive(Debug, Clone, Serialize)]
 pub struct SinkEventRecord {
     pub event: SinkEventKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_receipt_id: Option<u64>,
     pub t_ns: u64,
     pub unix_ns: u64,
     pub utc: String,
@@ -450,6 +453,7 @@ fn spawn_event_logger(path: PathBuf) -> io::Result<EventLoggerHandle> {
                     Ok(raw) => {
                         let rec = SinkEventRecord {
                             event: raw.kind,
+                            rx_receipt_id: raw.rx_receipt_id,
                             t_ns: raw.t_ns,
                             unix_ns: raw.unix_ns,
                             utc: format_utc_rfc3339(raw.unix_ns),
@@ -628,6 +632,7 @@ fn emit_burst(
         if tx_ch
             .send(SinkEventRaw {
                 kind: SinkEventKind::RxBurst,
+                rx_receipt_id: None,
                 t_ns: rec.first_t_ns,
                 unix_ns: rec.first_unix_ns,
                 kernel_rx_unix_ns: meta.first_kernel_rx_ns,
@@ -918,6 +923,7 @@ pub fn run_sink_on_socket_with_stats(
                     if etx
                         .send(SinkEventRaw {
                             kind: SinkEventKind::StaleSessionPacket,
+                            rx_receipt_id: Some(seq_state.received),
                             t_ns,
                             unix_ns: pkt_unix_ns,
                             kernel_rx_unix_ns,
@@ -1030,6 +1036,7 @@ pub fn run_sink_on_socket_with_stats(
                     if etx
                         .send(SinkEventRaw {
                             kind: SinkEventKind::SessionReset,
+                            rx_receipt_id: Some(seq_state.received),
                             t_ns,
                             unix_ns: pkt_unix_ns,
                             kernel_rx_unix_ns,
@@ -1109,6 +1116,7 @@ pub fn run_sink_on_socket_with_stats(
                         if etx
                             .send(SinkEventRaw {
                                 kind: SinkEventKind::MissingSeq,
+                                rx_receipt_id: Some(seq_state.received),
                                 t_ns,
                                 unix_ns: pkt_unix_ns,
                                 kernel_rx_unix_ns,
@@ -1190,6 +1198,7 @@ pub fn run_sink_on_socket_with_stats(
                         if etx
                             .send(SinkEventRaw {
                                 kind: SinkEventKind::LateRecovery,
+                                rx_receipt_id: Some(seq_state.received),
                                 t_ns,
                                 unix_ns: pkt_unix_ns,
                                 kernel_rx_unix_ns,
@@ -1394,6 +1403,7 @@ pub fn run_sink_on_socket_with_stats(
             if etx
                 .send(SinkEventRaw {
                     kind: SinkEventKind::RxLongGap,
+                    rx_receipt_id: Some(seq_state.received),
                     t_ns,
                     unix_ns: pkt_unix_ns,
                     kernel_rx_unix_ns,

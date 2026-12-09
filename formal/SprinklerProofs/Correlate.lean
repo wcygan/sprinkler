@@ -893,4 +893,34 @@ theorem has_verified_path_hold_spec
   rw [has_verified_path_hold_eq]
   simp [expected_verified_path_hold]
 
+@[step]
+theorem is_companion_duplicate_receipt_spec
+    (same_session_and_seq gap_is_explicit_first_arrival
+     has_both_receipt_ids receipt_ids_equal has_matching_timestamp : Bool) :
+    correlate.is_companion_duplicate_receipt same_session_and_seq gap_is_explicit_first_arrival
+      has_both_receipt_ids receipt_ids_equal has_matching_timestamp ⦃ b =>
+      b = true ↔
+        same_session_and_seq = true ∧
+        gap_is_explicit_first_arrival = false ∧
+        ((has_both_receipt_ids = true ∧ receipt_ids_equal = true) ∨
+         (has_both_receipt_ids = false ∧ has_matching_timestamp = true)) ⦄ := by
+  unfold correlate.is_companion_duplicate_receipt
+  cases same_session_and_seq <;> cases gap_is_explicit_first_arrival <;>
+    cases has_both_receipt_ids <;> cases receipt_ids_equal <;> cases has_matching_timestamp <;>
+    simp
+
+theorem explicit_first_arrival_never_companion_duplicate
+    (same_session_and_seq has_both_receipt_ids receipt_ids_equal has_matching_timestamp : Bool) :
+    correlate.is_companion_duplicate_receipt same_session_and_seq true
+      has_both_receipt_ids receipt_ids_equal has_matching_timestamp ⦃ b => b = false ⦄ := by
+  unfold correlate.is_companion_duplicate_receipt
+  cases same_session_and_seq <;> simp
+
+theorem distinct_receipt_ids_never_companion_duplicate
+    (same_session_and_seq gap_is_explicit_first_arrival has_matching_timestamp : Bool) :
+    correlate.is_companion_duplicate_receipt same_session_and_seq gap_is_explicit_first_arrival
+      true false has_matching_timestamp ⦃ b => b = false ⦄ := by
+  unfold correlate.is_companion_duplicate_receipt
+  cases same_session_and_seq <;> cases gap_is_explicit_first_arrival <;> simp
+
 end SprinklerProofs.Correlate

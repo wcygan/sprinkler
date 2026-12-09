@@ -1822,6 +1822,173 @@ class TestAdversarialRepros(unittest.TestCase):
         with self.assertRaises(ValueError):
             correlate.analyze_seq_matched(tx_101, None, bad_tx_vs_wire_rx, None)
 
+    def test_combined_delayed_first_arrival_plus_later_duplicate_preserves_hold_and_counts_duplicate(
+        self,
+    ) -> None:
+        # Exact combined regression: seq 0, seq 1 ~2.5 ms apart, delayed first arrival of seq 2
+        # (~50 ms hold, in_order, prev_seq=1), THEN duplicate seq 2 (~50 ms later, duplicate, prev_seq=2).
+        tx_records = _make_tx_records(self.sid, [0, 1, 2], base_ns=self.base_ns)
+        t_hold = self.base_ns + 52_500_000
+        t_dup = t_hold + 50_000_000
+        stalls = [{"start_ns": t_hold - 5_000_000, "end_ns": t_hold + 5_000_000, "peak_ms": 50.2}]
+
+        # 1. Clean sink log with rx_receipt_id & rx_packet_kind (first arrival + later duplicate).
+        rx_new_combined = [
+            {
+                "event": "rx_long_gap",
+                "rx_receipt_id": 3,
+                "wire_session_id": self.sid,
+                "wire_interval_us": 2_500,
+                "seq": 2,
+                "prev_seq": 1,
+                "prev_wire_session_id": self.sid,
+                "rx_packet_kind": "in_order",
+                "clock_continuity": True,
+                "t_ns": 52_500_000,
+                "unix_ns": t_hold,
+                "userspace_rx_unix_ns": t_hold,
+                "rx_gap_us": 50_234.0,
+                "kernel_rx_gap_us": 50_234.0,
+                "tx_gap_us": 2_500.0,
+                "rx_queue_delay_us": 25.0,
+                "rx_socket_drops": 0,
+                "attribution": "on_time",
+            },
+            {
+                "event": "late_recovery",
+                "rx_receipt_id": 4,
+                "wire_session_id": self.sid,
+                "wire_interval_us": 2_500,
+                "seq": 2,
+                "prev_seq": 2,
+                "prev_wire_session_id": self.sid,
+                "rx_packet_kind": "duplicate",
+                "clock_continuity": True,
+                "recovered_missing": False,
+                "t_ns": 102_500_000,
+                "unix_ns": t_dup,
+                "userspace_rx_unix_ns": t_dup,
+                "rx_gap_us": 50_000.0,
+                "kernel_rx_gap_us": 50_000.0,
+                "rx_queue_delay_us": 25.0,
+                "rx_socket_drops": 0,
+                "attribution": "on_time",
+            },
+        ]
+
+        # 2. Legacy combined log (no rx_receipt_id/rx_packet_kind): first seq 2 emitted rx_long_gap
+        # at t_hold (prev_seq=1), duplicate seq 2 emitted BOTH late_recovery and rx_long_gap at t_dup.
+        rx_legacy_combined = [
+            {
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "wire_interval_us": 2_500,
+                "seq": 2,
+                "prev_seq": 1,
+                "prev_wire_session_id": self.sid,
+                "clock_continuity": True,
+                "t_ns": 52_500_000,
+                "unix_ns": t_hold,
+                "userspace_rx_unix_ns": t_hold,
+                "rx_gap_us": 50_234.0,
+                "kernel_rx_gap_us": 50_234.0,
+                "tx_gap_us": 2_500.0,
+                "rx_queue_delay_us": 25.0,
+                "rx_socket_drops": 0,
+                "attribution": "on_time",
+            },
+            {
+                "event": "late_recovery",
+                "wire_session_id": self.sid,
+                "wire_interval_us": 2_500,
+                "seq": 2,
+                "recovered_missing": False,
+                "t_ns": 102_500_000,
+                "unix_ns": t_dup,
+                "userspace_rx_unix_ns": t_dup,
+                "rx_gap_us": 50_000.0,
+                "kernel_rx_gap_us": 50_000.0,
+                "rx_queue_delay_us": 25.0,
+                "rx_socket_drops": 0,
+                "attribution": "on_time",
+            },
+            {
+                "event": "rx_long_gap",
+                "wire_session_id": self.sid,
+                "wire_interval_us": 2_500,
+                "seq": 2,
+                "t_ns": 102_500_000,
+                "unix_ns": t_dup,
+                "userspace_rx_unix_ns": t_dup,
+                "rx_gap_us": 50_000.0,
+                "kernel_rx_gap_us": 50_000.0,
+                "rx_queue_delay_us": 25.0,
+                "rx_socket_drops": 0,
+                "attribution": "on_time",
+            },
+        ]
+
+        for name, rx_recs, expect_dup_gap_bd in (
+            ("new_sink_combined", rx_new_combined, 0),
+            ("legacy_sink_combined", rx_legacy_combined, 1),
+        ):
+            with self.subTest(case=name):
+                seq_res = correlate.analyze_seq_matched(
+                    tx_records, {"interval_us": 2500.0}, rx_recs, None
+                )
+                self.assertEqual(seq_res["attribution_counts"]["VerifiedPathHold"], 1)
+                self.assertEqual(seq_res["attribution_counts"]["DuplicateOrReorder"], 1)
+                self.assertEqual(seq_res["duplicate_rx_packets"], 1)
+                hold_ev = next(e for e in seq_res["events"] if e["attribution"] == "VerifiedPathHold")
+                dup_ev = next(e for e in seq_res["events"] if e["attribution"] == "DuplicateOrReorder")
+                self.assertEqual(hold_ev["seq"], 2)
+                self.assertEqual(hold_ev["prev_seq"], 1)
+                self.assertTrue(hold_ev["rx_adjacency_valid"])
+                self.assertFalse(hold_ev["duplicate_or_reorder"])
+                self.assertEqual(hold_ev["added_rx_gap_us"], 47_734)
+                self.assertEqual(dup_ev["seq"], 2)
+                self.assertTrue(dup_ev["duplicate_or_reorder"])
+                self.assertFalse(dup_ev["rx_adjacency_valid"])
+                self.assertEqual(dup_ev["added_rx_gap_us"], 0)
+
+                # Even with pad_ms=250 spanning BOTH t_hold and t_dup, the separate duplicate must
+                # NOT erase the verified first-arrival hold association!
+                utc_res = correlate.analyze(
+                    [], {"interval_us": 2500.0}, rx_recs, None, stalls, None, 250.0
+                )
+                self.assertEqual(utc_res["rx_long_gap_breakdown"]["kernel_verified_zero_loss_gap"], 1)
+                self.assertEqual(utc_res["rx_long_gap_breakdown"]["duplicate_or_reorder"], expect_dup_gap_bd)
+                self.assertEqual(utc_res["duplicate_rx_packets"], 1)
+                self.assertEqual(
+                    utc_res["stall_classifications"]["kernel_verified_hold_or_burst_association"], 1
+                )
+                self.assertEqual(
+                    utc_res["stall_classifications"]["duplicate_or_reorder_association"], 0
+                )
+                self.assertGreaterEqual(utc_res["stalls"][0]["duplicate_or_reorder_events"], 1)
+
+        # 3. Multiple subsequent duplicates after a delayed first arrival still yield 1 hold + 2 duplicates.
+        rx_two_dups = list(rx_new_combined) + [
+            {
+                **rx_new_combined[1],
+                "rx_receipt_id": 5,
+                "t_ns": 152_500_000,
+                "unix_ns": t_dup + 50_000_000,
+                "userspace_rx_unix_ns": t_dup + 50_000_000,
+            }
+        ]
+        seq_two = correlate.analyze_seq_matched(tx_records, {"interval_us": 2500.0}, rx_two_dups, None)
+        self.assertEqual(seq_two["attribution_counts"]["VerifiedPathHold"], 1)
+        self.assertEqual(seq_two["attribution_counts"]["DuplicateOrReorder"], 2)
+        self.assertEqual(seq_two["duplicate_rx_packets"], 2)
+
+        # 4. Direct unit check of pure is_companion_duplicate_receipt mirror.
+        self.assertFalse(correlate.is_companion_duplicate_receipt(True, True, True, True, True))
+        self.assertFalse(correlate.is_companion_duplicate_receipt(True, False, True, False, True))
+        self.assertTrue(correlate.is_companion_duplicate_receipt(True, False, True, True, False))
+        self.assertTrue(correlate.is_companion_duplicate_receipt(True, False, False, False, True))
+        self.assertFalse(correlate.is_companion_duplicate_receipt(True, False, False, False, False))
+
 
 if __name__ == "__main__":
     unittest.main()
