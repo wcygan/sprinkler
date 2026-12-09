@@ -21,7 +21,7 @@ set_option maxRecDepth 2048
 namespace sprinkler_core
 
 /-- [sprinkler_core::bimodal::HoldClass]
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 15:0-22:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 22:0-29:1
     Visibility: public -/
 @[discriminant isize]
 inductive bimodal.HoldClass where
@@ -30,7 +30,7 @@ inductive bimodal.HoldClass where
 | TypeB : bimodal.HoldClass
 
 /-- [sprinkler_core::bimodal::SawtoothVerifierCore]
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 94:0-102:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 101:0-109:1
     Visibility: public -/
 structure bimodal.SawtoothVerifierCore where
   sample_count : Std.U64
@@ -40,6 +40,19 @@ structure bimodal.SawtoothVerifierCore where
   min_release_us : Std.U64
   max_release_us : Std.U64
   peak_delay_us : Std.U64
+
+/-- [sprinkler_core::bimodal::WatcherCoverageCore]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 229:0-238:1
+    Visibility: public -/
+structure bimodal.WatcherCoverageCore where
+  conn_gen : Std.U64
+  lines_read : Std.U64
+  holds_seen : Std.U64
+  bookmarks_written : Std.U64
+  heartbeats_written : Std.U64
+  last_event_unix_ns : Std.U64
+  last_hb_mono_ns : Std.U64
+  has_heartbeat : Bool
 
 /-- [sprinkler_core::correlate::AttributionClass]
     Source: 'crates/sprinkler-core/src/correlate.rs', lines 21:0-28:1
@@ -143,15 +156,24 @@ structure histogram.GapHistogram where
   total : Std.U64
 
 /-- [sprinkler_core::pacer::AdvanceOutcome]
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 4:0-7:1
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 22:0-25:1
     Visibility: public -/
 @[discriminant isize]
 inductive pacer.AdvanceOutcome where
 | Normal : pacer.AdvanceOutcome
 | Slipped : pacer.AdvanceOutcome
 
+/-- [sprinkler_core::pacer::TimerCoalescingClass]
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 29:0-38:1
+    Visibility: public -/
+@[discriminant isize]
+inductive pacer.TimerCoalescingClass where
+| Healthy : pacer.TimerCoalescingClass
+| Elevated : pacer.TimerCoalescingClass
+| Coalesced : pacer.TimerCoalescingClass
+
 /-- [sprinkler_core::pacer::PacerScheduleCore]
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 10:0-14:1
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 41:0-45:1
     Visibility: public -/
 structure pacer.PacerScheduleCore where
   interval_ns : Std.U64
@@ -263,10 +285,28 @@ structure time.UtcParts where
   subsec_ns : Std.U64
 
 /-- [sprinkler_core::wire::StampedHeader]
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 13:0-16:1
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 31:0-34:1
     Visibility: public -/
 structure wire.StampedHeader where
   seq : Std.U64
   tx_ns : Std.U64
+
+/-- [sprinkler_core::wire::StampedV2Meta]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 37:0-42:1
+    Visibility: public -/
+structure wire.StampedV2Meta where
+  flags : Std.U8
+  session_id : Std.U64
+  interval_us : Std.U32
+  intended_dscp : Std.U8
+
+/-- [sprinkler_core::wire::DecodedStampedHeader]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 45:0-50:1
+    Visibility: public -/
+structure wire.DecodedStampedHeader where
+  version : Std.U8
+  seq : Std.U64
+  tx_ns : Std.U64
+  v2 : Option wire.StampedV2Meta
 
 end sprinkler_core

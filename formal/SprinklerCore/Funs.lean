@@ -22,19 +22,31 @@ set_option maxRecDepth 2048
 namespace sprinkler_core
 
 /-- [sprinkler_core::bimodal::DEFAULT_VOID_LOW_US]
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 8:0-8:45
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 9:0-9:45
     Visibility: public -/
 @[global_simps, irreducible]
 def bimodal.DEFAULT_VOID_LOW_US : Std.U64 := 250000#u64
 
 /-- [sprinkler_core::bimodal::DEFAULT_TYPE_B_THRESHOLD_US]
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 11:0-11:53
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 12:0-12:53
     Visibility: public -/
 @[global_simps, irreducible]
 def bimodal.DEFAULT_TYPE_B_THRESHOLD_US : Std.U64 := 800000#u64
 
+/-- [sprinkler_core::bimodal::DEFAULT_HEARTBEAT_INTERVAL_SECS]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 15:0-15:52
+    Visibility: public -/
+@[global_simps, irreducible]
+def bimodal.DEFAULT_HEARTBEAT_INTERVAL_SECS : Std.U64 := 60#u64
+
+/-- [sprinkler_core::bimodal::DEFAULT_HEARTBEAT_INTERVAL_NS]
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 18:0-18:62
+    Visibility: public -/
+@[global_simps, irreducible]
+def bimodal.DEFAULT_HEARTBEAT_INTERVAL_NS : Std.U64 := 60000000000#u64
+
 /-- [sprinkler_core::bimodal::classify_hold_us]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 31:0-39:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 38:0-46:1
     Visibility: public -/
 def bimodal.classify_hold_us
   (peak_us : Std.U64) (type_b_threshold_us : Std.U64) (void_low_us : Std.U64) :
@@ -48,7 +60,7 @@ def bimodal.classify_hold_us
     else ok bimodal.HoldClass.TypeA
 
 /-- [sprinkler_core::bimodal::should_bookmark]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 49:0-66:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 56:0-73:1
     Visibility: public -/
 def bimodal.should_bookmark
   (event_unix_ns : Std.U64) (last_bookmark_unix_ns : Std.U64)
@@ -68,7 +80,7 @@ def bimodal.should_bookmark
         ok (i >= cooldown_ns)
 
 /-- [sprinkler_core::bimodal::verify_sawtooth_pair_us]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 75:0-86:1
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 82:0-93:1
     Visibility: public -/
 def bimodal.verify_sawtooth_pair_us
   (send_a_us : Std.U64) (delay_a_us : Std.U64) (send_b_us : Std.U64)
@@ -83,7 +95,7 @@ def bimodal.verify_sawtooth_pair_us
   ok (diff <= max_drain_window_us)
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::new]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 106:4-116:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 113:4-123:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.new
   : Result bimodal.SawtoothVerifierCore := do
@@ -99,7 +111,7 @@ def bimodal.SawtoothVerifierCore.new
     }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::observe]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 120:4-147:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 127:4-154:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.observe
   (self : bimodal.SawtoothVerifierCore) (send_us : Std.U64)
@@ -155,7 +167,7 @@ def bimodal.SawtoothVerifierCore.observe
       }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::observe_loss]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 151:4-153:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 158:4-160:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.observe_loss
   (self : bimodal.SawtoothVerifierCore) :
@@ -165,7 +177,7 @@ def bimodal.SawtoothVerifierCore.observe_loss
   ok { self with lost_count := i }
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::drain_window_us]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 158:4-164:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 165:4-171:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.drain_window_us
   (self : bimodal.SawtoothVerifierCore) : Result Std.U64 := do
@@ -174,7 +186,7 @@ def bimodal.SawtoothVerifierCore.drain_window_us
   else ok (core.num.U64.saturating_sub self.max_release_us self.min_release_us)
 
 /-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::SawtoothVerifierCore}::is_zero_loss_sawtooth]:
-    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 169:4-173:5
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 176:4-180:5
     Visibility: public -/
 def bimodal.SawtoothVerifierCore.is_zero_loss_sawtooth
   (self : bimodal.SawtoothVerifierCore) (min_samples : Std.U64)
@@ -189,6 +201,139 @@ def bimodal.SawtoothVerifierCore.is_zero_loss_sawtooth
       ok (i <= max_drain_window_us)
     else ok false
   else ok false
+
+/-- [sprinkler_core::bimodal::should_emit_heartbeat]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 197:0-205:1
+    Visibility: public -/
+def bimodal.should_emit_heartbeat
+  (last_hb_ns : Std.U64) (now_ns : Std.U64) (interval_ns : Std.U64) :
+  Result Bool
+  := do
+  if interval_ns = 0#u64
+  then ok false
+  else
+    if now_ns < last_hb_ns
+    then ok false
+    else let i ← now_ns - last_hb_ns
+         ok (i >= interval_ns)
+
+/-- [sprinkler_core::bimodal::compute_observation_lag_ns]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 210:0-212:1
+    Visibility: public -/
+def bimodal.compute_observation_lag_ns
+  (event_unix_ns : Std.U64) (observed_unix_ns : Std.U64) : Result Std.U64 := do
+  ok (core.num.U64.saturating_sub observed_unix_ns event_unix_ns)
+
+/-- [sprinkler_core::bimodal::compute_observation_lag_ms]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 218:0-220:1
+    Visibility: public -/
+def bimodal.compute_observation_lag_ms
+  (event_unix_ns : Std.U64) (observed_unix_ns : Std.U64) : Result Std.U64 := do
+  let i ← lift (core.num.U64.saturating_sub observed_unix_ns event_unix_ns)
+  i / 1000000#u64
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::new]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 242:4-253:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.new : Result bimodal.WatcherCoverageCore := do
+  ok
+    {
+      conn_gen := 0#u64,
+      lines_read := 0#u64,
+      holds_seen := 0#u64,
+      bookmarks_written := 0#u64,
+      heartbeats_written := 0#u64,
+      last_event_unix_ns := 0#u64,
+      last_hb_mono_ns := 0#u64,
+      has_heartbeat := false
+    }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_connect]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 257:4-260:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.on_connect
+  (self : bimodal.WatcherCoverageCore) :
+  Result (Std.U64 × bimodal.WatcherCoverageCore)
+  := do
+  let i ← lift (core.num.U64.saturating_add self.conn_gen 1#u64)
+  ok (i, { self with conn_gen := i })
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_line]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 264:4-266:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.on_line
+  (self : bimodal.WatcherCoverageCore) :
+  Result bimodal.WatcherCoverageCore
+  := do
+  let i ← lift (core.num.U64.saturating_add self.lines_read 1#u64)
+  ok { self with lines_read := i }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::observe_event_time]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 270:4-274:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.observe_event_time
+  (self : bimodal.WatcherCoverageCore) (event_unix_ns : Std.U64) :
+  Result bimodal.WatcherCoverageCore
+  := do
+  if event_unix_ns > self.last_event_unix_ns
+  then ok { self with last_event_unix_ns := event_unix_ns }
+  else ok self
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_hold]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 279:4-284:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.on_hold
+  (self : bimodal.WatcherCoverageCore) (event_unix_ns : Std.U64) :
+  Result bimodal.WatcherCoverageCore
+  := do
+  let i ← lift (core.num.U64.saturating_add self.holds_seen 1#u64)
+  if event_unix_ns > self.last_event_unix_ns
+  then ok { self with holds_seen := i, last_event_unix_ns := event_unix_ns }
+  else ok { self with holds_seen := i }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_bookmark]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 288:4-290:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.on_bookmark
+  (self : bimodal.WatcherCoverageCore) :
+  Result bimodal.WatcherCoverageCore
+  := do
+  let i ← lift (core.num.U64.saturating_add self.bookmarks_written 1#u64)
+  ok { self with bookmarks_written := i }
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::heartbeat_due]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 294:4-302:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.heartbeat_due
+  (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64)
+  (interval_ns : Std.U64) :
+  Result Bool
+  := do
+  if interval_ns = 0#u64
+  then ok false
+  else
+    if self.has_heartbeat
+    then
+      bimodal.should_emit_heartbeat self.last_hb_mono_ns now_mono_ns
+        interval_ns
+    else ok true
+
+/-- [sprinkler_core::bimodal::{sprinkler_core::bimodal::WatcherCoverageCore}::on_heartbeat]:
+    Source: 'crates/sprinkler-core/src/bimodal.rs', lines 306:4-310:5
+    Visibility: public -/
+def bimodal.WatcherCoverageCore.on_heartbeat
+  (self : bimodal.WatcherCoverageCore) (now_mono_ns : Std.U64) :
+  Result bimodal.WatcherCoverageCore
+  := do
+  let i ← lift (core.num.U64.saturating_add self.heartbeats_written 1#u64)
+  ok
+    {
+      self
+        with
+        heartbeats_written := i,
+        last_hb_mono_ns := now_mono_ns,
+        has_heartbeat := true
+    }
 
 /-- [sprinkler_core::correlate::classify_event]:
     Source: 'crates/sprinkler-core/src/correlate.rs', lines 62:0-79:1
@@ -336,7 +481,7 @@ def guardrails.clamp_auto_spin_lead
   else ok (platform_default_ns, false)
 
 /-- [sprinkler_core::wire::HEADER_LEN]
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 10:0-10:33
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 22:0-22:33
     Visibility: public -/
 @[global_simps, irreducible] def wire.HEADER_LEN : Std.Usize := 20#usize
 
@@ -1087,8 +1232,26 @@ def histogram.GapHistogram.Insts.CoreDefaultDefault : core.default.Default
   default := histogram.GapHistogram.Insts.CoreDefaultDefault.default
 }
 
+/-- [sprinkler_core::pacer::CALIBRATION_SLEEP_US]
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 5:0-5:44
+    Visibility: public -/
+@[global_simps, irreducible]
+def pacer.CALIBRATION_SLEEP_US : Std.U64 := 2000#u64
+
+/-- [sprinkler_core::pacer::MIN_STRICT_OVERSHOOT_THRESHOLD_US]
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 13:0-13:57
+    Visibility: public -/
+@[global_simps, irreducible]
+def pacer.MIN_STRICT_OVERSHOOT_THRESHOLD_US : Std.U64 := 1500#u64
+
+/-- [sprinkler_core::pacer::MAX_STRICT_OVERSHOOT_THRESHOLD_US]
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 19:0-19:57
+    Visibility: public -/
+@[global_simps, irreducible]
+def pacer.MAX_STRICT_OVERSHOOT_THRESHOLD_US : Std.U64 := 3000#u64
+
 /-- [sprinkler_core::pacer::{sprinkler_core::pacer::PacerScheduleCore}::new]:
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 18:4-24:5
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 49:4-55:5
     Visibility: public -/
 def pacer.PacerScheduleCore.new
   (start_ns : Std.U64) (interval_ns : Std.U64) :
@@ -1097,7 +1260,7 @@ def pacer.PacerScheduleCore.new
   ok { interval_ns, next_deadline_ns := start_ns, slipped_slots := 0#u64 }
 
 /-- [sprinkler_core::pacer::{sprinkler_core::pacer::PacerScheduleCore}::advance]:
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 32:4-42:5
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 63:4-73:5
     Visibility: public -/
 def pacer.PacerScheduleCore.advance
   (self : pacer.PacerScheduleCore) (now_ns : Std.U64) :
@@ -1116,18 +1279,69 @@ def pacer.PacerScheduleCore.advance
       { self with next_deadline_ns := normal_next })
 
 /-- [sprinkler_core::pacer::compute_wake_overshoot_ns]:
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 47:0-49:1
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 78:0-80:1
     Visibility: public -/
 def pacer.compute_wake_overshoot_ns
   (actual_ns : Std.U64) (target_ns : Std.U64) : Result Std.U64 := do
   ok (core.num.U64.saturating_sub actual_ns target_ns)
 
 /-- [sprinkler_core::pacer::is_long_gap]:
-    Source: 'crates/sprinkler-core/src/pacer.rs', lines 53:0-55:1
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 84:0-86:1
     Visibility: public -/
 def pacer.is_long_gap
   (gap_ns : Std.U64) (threshold_ns : Std.U64) : Result Bool := do
   ok (gap_ns > threshold_ns)
+
+/-- [sprinkler_core::pacer::strict_overshoot_threshold_us]:
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 95:0-104:1
+    Visibility: public -/
+def pacer.strict_overshoot_threshold_us
+  (interval_us : Std.U64) : Result Std.U64 := do
+  let i ← interval_us / 4#u64
+  let three_quarters ← lift (core.num.U64.saturating_sub interval_us i)
+  if three_quarters < pacer.MIN_STRICT_OVERSHOOT_THRESHOLD_US
+  then ok pacer.MIN_STRICT_OVERSHOOT_THRESHOLD_US
+  else
+    if three_quarters > pacer.MAX_STRICT_OVERSHOOT_THRESHOLD_US
+    then ok pacer.MAX_STRICT_OVERSHOOT_THRESHOLD_US
+    else ok three_quarters
+
+/-- [sprinkler_core::pacer::warn_overshoot_threshold_us]:
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 112:0-115:1
+    Visibility: public -/
+def pacer.warn_overshoot_threshold_us
+  (interval_us : Std.U64) : Result Std.U64 := do
+  let fail1 ← pacer.strict_overshoot_threshold_us interval_us
+  let i ← fail1 / 3#u64
+  ok (core.num.U64.saturating_sub fail1 i)
+
+/-- [sprinkler_core::pacer::classify_timer_overshoot_us]:
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 125:0-137:1
+    Visibility: public -/
+def pacer.classify_timer_overshoot_us
+  (overshoot_us : Std.U64) (warn_threshold_us : Std.U64)
+  (fail_threshold_us : Std.U64) :
+  Result pacer.TimerCoalescingClass
+  := do
+  if overshoot_us > fail_threshold_us
+  then ok pacer.TimerCoalescingClass.Coalesced
+  else
+    if overshoot_us > warn_threshold_us
+    then ok pacer.TimerCoalescingClass.Elevated
+    else ok pacer.TimerCoalescingClass.Healthy
+
+/-- [sprinkler_core::pacer::timer_preflight_strict_ok]:
+    Source: 'crates/sprinkler-core/src/pacer.rs', lines 144:0-150:1
+    Visibility: public -/
+def pacer.timer_preflight_strict_ok
+  (overshoot_us : Std.U64) (interval_us : Std.U64) (bg_throttled : Bool) :
+  Result Bool
+  := do
+  if bg_throttled
+  then ok false
+  else
+    let fail_threshold_us ← pacer.strict_overshoot_threshold_us interval_us
+    ok (overshoot_us <= fail_threshold_us)
 
 /-- [sprinkler_core::rx_classify::rx_queue_delay_ns]:
     Source: 'crates/sprinkler-core/src/rx_classify.rs', lines 12:0-14:1
@@ -1919,14 +2133,39 @@ def time.unix_ns_to_utc_parts (unix_ns : Std.U64) : Result time.UtcParts := do
     }
 
 /-- [sprinkler_core::wire::MAGIC]
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 9:0-9:52
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 21:0-21:52
     Visibility: public -/
 @[global_simps, irreducible]
 def wire.MAGIC : Array Std.U8 4#usize :=
   Array.make 4#usize [ 83#u8, 80#u8, 82#u8, 75#u8 ]
 
+/-- [sprinkler_core::wire::V2_HEADER_LEN]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 23:0-23:36
+    Visibility: public -/
+@[global_simps, irreducible] def wire.V2_HEADER_LEN : Std.Usize := 34#usize
+
+/-- [sprinkler_core::wire::WIRE_VERSION_V1]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 24:0-24:34
+    Visibility: public -/
+@[global_simps, irreducible] def wire.WIRE_VERSION_V1 : Std.U8 := 1#u8
+
+/-- [sprinkler_core::wire::WIRE_VERSION_V2]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 25:0-25:34
+    Visibility: public -/
+@[global_simps, irreducible] def wire.WIRE_VERSION_V2 : Std.U8 := 2#u8
+
+/-- [sprinkler_core::wire::V2_FLAGS_NONE]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 26:0-26:32
+    Visibility: public -/
+@[global_simps, irreducible] def wire.V2_FLAGS_NONE : Std.U8 := 0#u8
+
+/-- [sprinkler_core::wire::V2_VERSION_FLAGS]
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 28:0-28:38
+    Visibility: public -/
+@[global_simps, irreducible] def wire.V2_VERSION_FLAGS : Std.U8 := 32#u8
+
 /-- [sprinkler_core::wire::write_u64_be]:
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 19:0-28:1 -/
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 53:0-62:1 -/
 def wire.write_u64_be
   (buf : Slice Std.U8) (offset : Std.Usize) (val : Std.U64) :
   Result (Slice Std.U8)
@@ -1971,7 +2210,7 @@ def wire.write_u64_be
   Slice.update buf7 i28 i29
 
 /-- [sprinkler_core::wire::read_u64_be]:
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 31:0-40:1 -/
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 65:0-74:1 -/
 def wire.read_u64_be
   (buf : Slice Std.U8) (offset : Std.Usize) : Result Std.U64 := do
   let i ← Slice.index_usize buf offset
@@ -2012,8 +2251,79 @@ def wire.read_u64_be
   let i35 ← lift (UScalar.cast .U64 i34)
   ok (i32 ||| i35)
 
+/-- [sprinkler_core::wire::write_u32_be]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 77:0-82:1 -/
+def wire.write_u32_be
+  (buf : Slice Std.U8) (offset : Std.Usize) (val : Std.U32) :
+  Result (Slice Std.U8)
+  := do
+  let i ← val >>> 24#i32
+  let i1 ← lift (i &&& 255#u32)
+  let i2 ← lift (UScalar.cast .U8 i1)
+  let buf1 ← Slice.update buf offset i2
+  let i3 ← val >>> 16#i32
+  let i4 ← lift (i3 &&& 255#u32)
+  let i5 ← offset + 1#usize
+  let i6 ← lift (UScalar.cast .U8 i4)
+  let buf2 ← Slice.update buf1 i5 i6
+  let i7 ← val >>> 8#i32
+  let i8 ← lift (i7 &&& 255#u32)
+  let i9 ← offset + 2#usize
+  let i10 ← lift (UScalar.cast .U8 i8)
+  let buf3 ← Slice.update buf2 i9 i10
+  let i11 ← lift (val &&& 255#u32)
+  let i12 ← offset + 3#usize
+  let i13 ← lift (UScalar.cast .U8 i11)
+  Slice.update buf3 i12 i13
+
+/-- [sprinkler_core::wire::read_u32_be]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 85:0-90:1 -/
+def wire.read_u32_be
+  (buf : Slice Std.U8) (offset : Std.Usize) : Result Std.U32 := do
+  let i ← Slice.index_usize buf offset
+  let i1 ← lift (UScalar.cast .U32 i)
+  let i2 ← i1 <<< 24#i32
+  let i3 ← offset + 1#usize
+  let i4 ← Slice.index_usize buf i3
+  let i5 ← lift (UScalar.cast .U32 i4)
+  let i6 ← i5 <<< 16#i32
+  let i7 ← lift (i2 ||| i6)
+  let i8 ← offset + 2#usize
+  let i9 ← Slice.index_usize buf i8
+  let i10 ← lift (UScalar.cast .U32 i9)
+  let i11 ← i10 <<< 8#i32
+  let i12 ← lift (i7 ||| i11)
+  let i13 ← offset + 3#usize
+  let i14 ← Slice.index_usize buf i13
+  let i15 ← lift (UScalar.cast .U32 i14)
+  ok (i12 ||| i15)
+
+/-- [sprinkler_core::wire::interval_ns_to_wire_us]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 95:0-102:1
+    Visibility: public -/
+def wire.interval_ns_to_wire_us (interval_ns : Std.U64) : Result Std.U32 := do
+  let i ← lift (core.num.U64.saturating_add interval_ns 500#u64)
+  let us ← i / 1000#u64
+  let i1 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+  if us > i1
+  then ok core.num.U32.MAX
+  else ok (UScalar.cast .U32 us)
+
+/-- [sprinkler_core::wire::tos_to_dscp]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 107:0-109:1
+    Visibility: public -/
+def wire.tos_to_dscp (tos : Std.U8) : Result Std.U8 := do
+  tos >>> 2#i32
+
+/-- [sprinkler_core::wire::is_dscp_remarked]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 114:0-116:1
+    Visibility: public -/
+def wire.is_dscp_remarked
+  (intended_dscp : Std.U8) (received_dscp : Std.U8) : Result Bool := do
+  ok (intended_dscp != received_dscp)
+
 /-- [sprinkler_core::wire::encode_stamped]:
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 48:0-59:1
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 124:0-135:1
     Visibility: public -/
 def wire.encode_stamped
   (buf : Slice Std.U8) (seq : Std.U64) (tx_ns : Std.U64) :
@@ -2032,7 +2342,7 @@ def wire.encode_stamped
     ok (true, buf6)
 
 /-- [sprinkler_core::wire::decode_stamped]:
-    Source: 'crates/sprinkler-core/src/wire.rs', lines 64:0-74:1
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 140:0-150:1
     Visibility: public -/
 def wire.decode_stamped
   (buf : Slice Std.U8) : Result (Option wire.StampedHeader) := do
@@ -2059,5 +2369,100 @@ def wire.decode_stamped
             let seq ← wire.read_u64_be buf 4#usize
             let tx_ns ← wire.read_u64_be buf 12#usize
             ok (some { seq, tx_ns })
+
+/-- [sprinkler_core::wire::encode_stamped_v2]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 158:0-180:1
+    Visibility: public -/
+def wire.encode_stamped_v2
+  (buf : Slice Std.U8) (seq : Std.U64) (tx_ns : Std.U64) (session_id : Std.U64)
+  (interval_us : Std.U32) (intended_dscp : Std.U8) :
+  Result (Bool × (Slice Std.U8))
+  := do
+  let i := Slice.len buf
+  if i < wire.V2_HEADER_LEN
+  then ok (false, buf)
+  else
+    let buf1 ← Slice.update buf 0#usize 83#u8
+    let buf2 ← Slice.update buf1 1#usize 80#u8
+    let buf3 ← Slice.update buf2 2#usize 82#u8
+    let buf4 ← Slice.update buf3 3#usize 75#u8
+    let buf5 ← wire.write_u64_be buf4 4#usize seq
+    let buf6 ← wire.write_u64_be buf5 12#usize tx_ns
+    let buf7 ← Slice.update buf6 20#usize wire.V2_VERSION_FLAGS
+    let buf8 ← wire.write_u64_be buf7 21#usize session_id
+    let buf9 ← wire.write_u32_be buf8 29#usize interval_us
+    let buf10 ← Slice.update buf9 33#usize intended_dscp
+    ok (true, buf10)
+
+/-- [sprinkler_core::wire::encode_stamped_auto]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 187:0-202:1
+    Visibility: public -/
+def wire.encode_stamped_auto
+  (buf : Slice Std.U8) (seq : Std.U64) (tx_ns : Std.U64) (session_id : Std.U64)
+  (interval_us : Std.U32) (intended_dscp : Std.U8) :
+  Result (Std.U8 × (Slice Std.U8))
+  := do
+  let (b, buf1) ←
+    wire.encode_stamped_v2 buf seq tx_ns session_id interval_us intended_dscp
+  if b
+  then ok (wire.WIRE_VERSION_V2, buf1)
+  else
+    let (b1, buf2) ← wire.encode_stamped buf1 seq tx_ns
+    if b1
+    then ok (wire.WIRE_VERSION_V1, buf2)
+    else ok (0#u8, buf2)
+
+/-- [sprinkler_core::wire::decode_stamped_packet]:
+    Source: 'crates/sprinkler-core/src/wire.rs', lines 209:0-244:1
+    Visibility: public -/
+def wire.decode_stamped_packet
+  (buf : Slice Std.U8) : Result (Option wire.DecodedStampedHeader) := do
+  let i := Slice.len buf
+  if i < wire.HEADER_LEN
+  then ok none
+  else
+    let i1 ← Slice.index_usize buf 0#usize
+    if i1 != 83#u8
+    then ok none
+    else
+      let i2 ← Slice.index_usize buf 1#usize
+      if i2 != 80#u8
+      then ok none
+      else
+        let i3 ← Slice.index_usize buf 2#usize
+        if i3 != 82#u8
+        then ok none
+        else
+          let i4 ← Slice.index_usize buf 3#usize
+          if i4 != 75#u8
+          then ok none
+          else
+            let seq ← wire.read_u64_be buf 4#usize
+            let tx_ns ← wire.read_u64_be buf 12#usize
+            let i5 := Slice.len buf
+            if i5 >= wire.V2_HEADER_LEN
+            then
+              let marker ← Slice.index_usize buf 20#usize
+              let i6 ← marker >>> 4#i32
+              if i6 = wire.WIRE_VERSION_V2
+              then
+                let flags ← lift (marker &&& 15#u8)
+                let session_id ← wire.read_u64_be buf 21#usize
+                let interval_us ← wire.read_u32_be buf 29#usize
+                let intended_dscp ← Slice.index_usize buf 33#usize
+                ok (some
+                  {
+                    version := wire.WIRE_VERSION_V2,
+                    seq,
+                    tx_ns,
+                    v2 :=
+                      (some { flags, session_id, interval_us, intended_dscp })
+                  })
+              else
+                ok (some
+                  { version := wire.WIRE_VERSION_V1, seq, tx_ns, v2 := none })
+            else
+              ok (some
+                { version := wire.WIRE_VERSION_V1, seq, tx_ns, v2 := none })
 
 end sprinkler_core
