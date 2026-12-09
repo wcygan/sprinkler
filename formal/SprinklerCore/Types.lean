@@ -84,19 +84,23 @@ structure bimodal.WatcherCoverageCore where
   source_advances_at_last_hb : Std.U64
 
 /-- [sprinkler_core::correlate::AttributionClass]
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 21:0-28:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 31:0-42:1
     Visibility: public -/
 @[discriminant isize]
 inductive correlate.AttributionClass where
 | Clean : correlate.AttributionClass
 | LateTx : correlate.AttributionClass
 | VmReadDelay : correlate.AttributionClass
+| ClockStep : correlate.AttributionClass
 | RxSocketDrop : correlate.AttributionClass
+| UnmatchedTx : correlate.AttributionClass
+| RecoveredReorder : correlate.AttributionClass
+| UnverifiedRxGap : correlate.AttributionClass
 | WireBurstH3 : correlate.AttributionClass
 | WireLossH4 : correlate.AttributionClass
 
 /-- [sprinkler_core::correlate::CorrelateThresholds]
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 32:0-43:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 46:0-57:1
     Visibility: public -/
 structure correlate.CorrelateThresholds where
   expected_interval_us : Std.U64
@@ -105,14 +109,18 @@ structure correlate.CorrelateThresholds where
   vm_queue_threshold_us : Std.U64
 
 /-- [sprinkler_core::correlate::CorrelateSample]
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 47:0-58:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 61:0-80:1
     Visibility: public -/
 structure correlate.CorrelateSample where
   send_late_us : Std.U64
   rx_delta_us : Std.U64
   rx_queue_delay_us : Std.U64
   missing_seq : Std.U64
+  recovered_seq : Std.U64
   rx_socket_drops : Std.U64
+  rx_clock_step : Bool
+  tx_matched : Bool
+  verified_wire_timing : Bool
 
 /-- [sprinkler_core::guardrails::PayloadModeCore]
     Source: 'crates/sprinkler-core/src/guardrails.rs', lines 13:0-16:1
@@ -263,7 +271,7 @@ structure sink.ClosingMissingLedger where
   len : Std.Usize
 
 /-- [sprinkler_core::sink::RetiredSessions]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 137:0-141:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 142:0-146:1
     Visibility: public -/
 structure sink.RetiredSessions where
   ids : Array Std.U64 16#usize
@@ -271,7 +279,7 @@ structure sink.RetiredSessions where
   next_slot : Std.Usize
 
 /-- [sprinkler_core::sink::SeqOutcome]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 196:0-215:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 201:0-220:1
     Visibility: public -/
 @[discriminant isize]
 inductive sink.SeqOutcome where
@@ -283,7 +291,7 @@ inductive sink.SeqOutcome where
 | StaleSessionPacket : Std.U64 → Std.U64 → Bool → sink.SeqOutcome
 
 /-- [sprinkler_core::sink::SinkSeqState]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 261:0-274:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 266:0-281:1
     Visibility: public -/
 structure sink.SinkSeqState where
   received : Std.U64
@@ -292,6 +300,8 @@ structure sink.SinkSeqState where
   invalid_magic : Std.U64
   session_resets : Std.U64
   stale_session_packets : Std.U64
+  missing_window_overflow : Std.U64
+  closing_ledger_overflow : Std.U64
   highest_seq : Option Std.U64
   last_tx_ns : Option Std.U64
   active_session_id : Option Std.U64
@@ -300,7 +310,7 @@ structure sink.SinkSeqState where
   closing_ledger : sink.ClosingMissingLedger
 
 /-- [sprinkler_core::sink::BurstRecordCore]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 436:0-445:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 461:0-470:1
     Visibility: public -/
 structure sink.BurstRecordCore where
   from_seq : Option Std.U64
@@ -313,7 +323,7 @@ structure sink.BurstRecordCore where
   last_tx_ns : Option Std.U64
 
 /-- [sprinkler_core::sink::BurstTrackerCore]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 449:0-459:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 474:0-484:1
     Visibility: public -/
 structure sink.BurstTrackerCore where
   active : Bool

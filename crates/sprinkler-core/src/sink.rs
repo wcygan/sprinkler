@@ -116,13 +116,18 @@ impl ClosingMissingLedger {
         false
     }
 
-    /// Transfers pending missing sequences from `window` into this ledger under `sid`.
-    pub fn transfer_from_window(&mut self, sid: u64, window: &MissingWindow) {
+    /// Transfers pending missing sequences from `window` into this ledger under `sid`,
+    /// returning the count of entries that could not be inserted due to capacity limits.
+    pub fn transfer_from_window(&mut self, sid: u64, window: &MissingWindow) -> u64 {
         let mut i: usize = 0;
+        let mut overflow: u64 = 0;
         while i < window.len && i < MISSING_WINDOW_CAP {
-            let _ = self.insert(sid, window.seqs[i]);
+            if !self.insert(sid, window.seqs[i]) {
+                overflow = overflow.saturating_add(1);
+            }
             i += 1;
         }
+        overflow
     }
 }
 
@@ -265,6 +270,8 @@ pub struct SinkSeqState {
     pub invalid_magic: u64,
     pub session_resets: u64,
     pub stale_session_packets: u64,
+    pub missing_window_overflow: u64,
+    pub closing_ledger_overflow: u64,
     pub highest_seq: Option<u64>,
     pub last_tx_ns: Option<u64>,
     pub active_session_id: Option<u64>,
@@ -282,6 +289,8 @@ impl SinkSeqState {
             invalid_magic: 0,
             session_resets: 0,
             stale_session_packets: 0,
+            missing_window_overflow: 0,
+            closing_ledger_overflow: 0,
             highest_seq: None,
             last_tx_ns: None,
             active_session_id: None,
@@ -289,6 +298,13 @@ impl SinkSeqState {
             retired_sessions: RetiredSessions::new(),
             closing_ledger: ClosingMissingLedger::new(),
         }
+    }
+
+    /// Returns `true` when either bounded missing-sequence ledger overflowed, making live
+    /// `missing` / `loss_pct` accounting provisional.
+    #[inline]
+    pub fn loss_accounting_provisional(&self) -> bool {
+        self.missing_window_overflow > 0 || self.closing_ledger_overflow > 0
     }
 
     /// Records a datagram whose magic header failed validation.
@@ -349,8 +365,11 @@ impl SinkSeqState {
                 };
                 if retire {
                     self.retired_sessions.insert(old_sid);
-                    self.closing_ledger
+                    let dropped = self
+                        .closing_ledger
                         .transfer_from_window(old_sid, &self.missing_window);
+                    self.closing_ledger_overflow =
+                        self.closing_ledger_overflow.saturating_add(dropped);
                 }
             }
             let prev_hi = self.highest_seq.unwrap_or(0);
@@ -389,9 +408,15 @@ impl SinkSeqState {
                     if gap <= MISSING_WINDOW_CAP as u64 {
                         let mut k: u64 = 0;
                         while k < gap {
-                            self.missing_window.insert(hi + 1 + k);
+                            if !self.missing_window.insert(hi + 1 + k) {
+                                self.missing_window_overflow =
+                                    self.missing_window_overflow.saturating_add(1);
+                            }
                             k += 1;
                         }
+                    } else {
+                        self.missing_window_overflow =
+                            self.missing_window_overflow.saturating_add(gap);
                     }
                     let tx_gap_ns = match self.last_tx_ns {
                         Some(prev_tx) => Some(tx_ns.saturating_sub(prev_tx)),
@@ -1129,7 +1154,8 @@ mod tests {
         for seq in 0u64..((CLOSING_LEDGER_CAP as u64) + 32) {
             assert!(window.insert(seq));
         }
-        ledger.transfer_from_window(101, &window);
+        let dropped = ledger.transfer_from_window(101, &window);
+        assert_eq!(dropped, 32);
         assert_eq!(ledger.len, CLOSING_LEDGER_CAP);
         assert!(!ledger.insert(101, 9999));
 
@@ -1147,5 +1173,196 @@ mod tests {
         ledger.clear();
         assert_eq!(ledger.len, 0);
         assert!(!ledger.remove(101, 0));
+    }
+
+    #[test]
+    fn closing_ledger_overflow_repro_261_packets_marks_loss_provisional() {
+        let mut st = SinkSeqState::new();
+
+        // A0
+        assert_eq!(
+            st.on_stamped(0, 0, true, None, Some(101)).0,
+            SeqOutcome::FirstPacket
+        );
+        // A258 -> 257 missing seqs (1..=257), fits in MissingWindow (cap 1024)
+        assert_eq!(
+            st.on_stamped(258, 258 * 2_500_000, true, Some(2_500_000), Some(101))
+                .0,
+            SeqOutcome::GapSkipped {
+                from_seq: 1,
+                to_seq: 257,
+                gap: 257,
+            }
+        );
+        assert_eq!(st.missing, 257);
+        assert_eq!(st.missing_window.len, 257);
+        assert_eq!(st.missing_window_overflow, 0);
+        assert_eq!(st.closing_ledger_overflow, 0);
+        assert!(!st.loss_accounting_provisional());
+
+        // B0 -> switches to session 202; transfers 256 of 257 entries, overflowing by 1
+        assert_eq!(
+            st.on_stamped(0, 0, true, Some(2_500_000), Some(202)).0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 258,
+            }
+        );
+        assert_eq!(st.closing_ledger.len, CLOSING_LEDGER_CAP);
+        assert_eq!(st.closing_ledger_overflow, 1);
+        assert_eq!(st.missing_window_overflow, 0);
+        assert!(st.loss_accounting_provisional());
+
+        // A1..=A257 arrive delayed after the session switch
+        for seq in 1u64..=257 {
+            let (outcome, tx_gap) =
+                st.on_stamped(seq, seq * 2_500_000, true, Some(500_000), Some(101));
+            assert_eq!(tx_gap, None);
+            assert_eq!(
+                outcome,
+                SeqOutcome::StaleSessionPacket {
+                    packet_session_id: 101,
+                    active_session_id: 202,
+                    recovered_missing: seq <= 256,
+                }
+            );
+        }
+
+        // B1 continues session 202 cleanly
+        assert_eq!(
+            st.on_stamped(1, 2_500_000, true, Some(2_500_000), Some(202)),
+            (SeqOutcome::InOrder, Some(2_500_000))
+        );
+
+        assert_eq!(st.received, 261);
+        assert_eq!(st.missing, 1);
+        assert_eq!(st.closing_ledger_overflow, 1);
+        assert_eq!(st.missing_window_overflow, 0);
+        assert!(st.loss_accounting_provisional());
+        assert_eq!(st.stale_session_packets, 257);
+        assert_eq!(st.session_resets, 1);
+        assert_eq!(st.out_of_order, 0);
+        assert_eq!(st.closing_ledger.len, 0);
+    }
+
+    #[test]
+    fn gap_exceeding_missing_window_capacity_records_overflow_and_provisional() {
+        let mut st = SinkSeqState::new();
+        assert_eq!(
+            st.on_stamped(0, 0, true, None, Some(101)).0,
+            SeqOutcome::FirstPacket
+        );
+        let gap: u64 = (MISSING_WINDOW_CAP as u64) + 17;
+        assert_eq!(
+            st.on_stamped(
+                gap + 1,
+                (gap + 1) * 1_000_000,
+                true,
+                Some(1_000_000),
+                Some(101)
+            )
+            .0,
+            SeqOutcome::GapSkipped {
+                from_seq: 1,
+                to_seq: gap,
+                gap,
+            }
+        );
+        assert_eq!(st.missing, gap);
+        assert_eq!(st.missing_window.len, 0);
+        assert_eq!(st.missing_window_overflow, gap);
+        assert_eq!(st.closing_ledger_overflow, 0);
+        assert!(st.loss_accounting_provisional());
+
+        // Incremental gaps that collectively exceed MISSING_WINDOW_CAP also track exact overflow.
+        let mut inc = SinkSeqState::new();
+        assert_eq!(
+            inc.on_stamped(0, 0, false, None, None).0,
+            SeqOutcome::FirstPacket
+        );
+        // First gap of 600 fits in MissingWindow (len = 600).
+        assert_eq!(
+            inc.on_stamped(601, 601_000, false, Some(1_000), None).0,
+            SeqOutcome::GapSkipped {
+                from_seq: 1,
+                to_seq: 600,
+                gap: 600,
+            }
+        );
+        assert_eq!(inc.missing_window.len, 600);
+        assert_eq!(inc.missing_window_overflow, 0);
+        assert!(!inc.loss_accounting_provisional());
+
+        // Second gap of 500 overflows capacity (1024) by 600 + 500 - 1024 = 76.
+        assert_eq!(
+            inc.on_stamped(1102, 1_102_000, false, Some(1_000), None).0,
+            SeqOutcome::GapSkipped {
+                from_seq: 602,
+                to_seq: 1101,
+                gap: 500,
+            }
+        );
+        assert_eq!(inc.missing_window.len, MISSING_WINDOW_CAP);
+        assert_eq!(inc.missing_window_overflow, 76);
+        assert_eq!(inc.closing_ledger_overflow, 0);
+        assert!(inc.loss_accounting_provisional());
+    }
+
+    #[test]
+    fn clean_recovery_within_capacity_stays_non_provisional() {
+        let mut st = SinkSeqState::new();
+
+        // A0, A257 -> 256 missing seqs (exact CLOSING_LEDGER_CAP)
+        assert_eq!(
+            st.on_stamped(0, 0, true, None, Some(101)).0,
+            SeqOutcome::FirstPacket
+        );
+        assert_eq!(
+            st.on_stamped(257, 257 * 2_500_000, true, Some(2_500_000), Some(101))
+                .0,
+            SeqOutcome::GapSkipped {
+                from_seq: 1,
+                to_seq: 256,
+                gap: 256,
+            }
+        );
+        assert_eq!(st.missing_window_overflow, 0);
+        assert_eq!(st.closing_ledger_overflow, 0);
+        assert!(!st.loss_accounting_provisional());
+
+        // B0 -> transfers all 256 entries with zero overflow
+        assert_eq!(
+            st.on_stamped(0, 0, true, Some(2_500_000), Some(202)).0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 257,
+            }
+        );
+        assert_eq!(st.closing_ledger.len, CLOSING_LEDGER_CAP);
+        assert_eq!(st.closing_ledger_overflow, 0);
+        assert_eq!(st.missing_window_overflow, 0);
+        assert!(!st.loss_accounting_provisional());
+
+        // All A1..=A256 recover cleanly
+        for seq in 1u64..=256 {
+            let (outcome, _) = st.on_stamped(seq, seq * 2_500_000, true, Some(500_000), Some(101));
+            assert_eq!(
+                outcome,
+                SeqOutcome::StaleSessionPacket {
+                    packet_session_id: 101,
+                    active_session_id: 202,
+                    recovered_missing: true,
+                }
+            );
+        }
+        assert_eq!(
+            st.on_stamped(1, 2_500_000, true, Some(2_500_000), Some(202)),
+            (SeqOutcome::InOrder, Some(2_500_000))
+        );
+
+        assert_eq!(st.received, 260);
+        assert_eq!(st.missing, 0);
+        assert_eq!(st.closing_ledger.len, 0);
+        assert_eq!(st.closing_ledger_overflow, 0);
+        assert_eq!(st.missing_window_overflow, 0);
+        assert!(!st.loss_accounting_provisional());
     }
 }

@@ -318,7 +318,11 @@ pub fn format_sink_summary_pretty(s: &SinkSummary) -> String {
     };
     let row = |k: &str, v: String| format!("  {} {}", p.dim(&format!("{k:<11}")), v);
 
-    let miss_text = format!("{} ({:.3}%)", s.missing, s.loss_pct);
+    let miss_text = if s.loss_accounting_provisional {
+        format!("{} ({:.3}%) [provisional]", s.missing, s.loss_pct)
+    } else {
+        format!("{} ({:.3}%)", s.missing, s.loss_pct)
+    };
     let ooo_text = s.out_of_order.to_string();
     let sm_text = s.size_mismatches.to_string();
     let im_text = s.invalid_magic.to_string();
@@ -411,6 +415,16 @@ pub fn format_sink_summary_pretty(s: &SinkSummary) -> String {
             ),
         ),
     ];
+
+    if s.loss_accounting_provisional {
+        lines.push(row(
+            "provisional",
+            p.yellow(&format!(
+                "missing_window_overflow={}  closing_ledger_overflow={}",
+                s.missing_window_overflow, s.closing_ledger_overflow
+            )),
+        ));
+    }
 
     if let Some(entries) = s.event_log_entries {
         lines.push(row(

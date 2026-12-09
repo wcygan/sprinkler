@@ -621,7 +621,7 @@ def bimodal.WatcherCoverageCore.on_heartbeat
       }
 
 /-- [sprinkler_core::correlate::classify_event]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 62:0-79:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 84:0-115:1
     Visibility: public -/
 def correlate.classify_event
   (sample : correlate.CorrelateSample)
@@ -631,21 +631,150 @@ def correlate.classify_event
   if sample.rx_socket_drops > 0#u64
   then ok correlate.AttributionClass.RxSocketDrop
   else
-    if sample.send_late_us > thresholds.tx_late_threshold_us
-    then ok correlate.AttributionClass.LateTx
+    if sample.rx_clock_step
+    then ok correlate.AttributionClass.ClockStep
     else
-      if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
-      then ok correlate.AttributionClass.VmReadDelay
-      else
-        if sample.missing_seq > 0#u64
-        then ok correlate.AttributionClass.WireLossH4
+      if sample.tx_matched
+      then
+        if sample.send_late_us > thresholds.tx_late_threshold_us
+        then ok correlate.AttributionClass.LateTx
         else
-          if sample.rx_delta_us > thresholds.rx_gap_threshold_us
-          then ok correlate.AttributionClass.WireBurstH3
-          else ok correlate.AttributionClass.Clean
+          if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
+          then ok correlate.AttributionClass.VmReadDelay
+          else
+            if sample.tx_matched
+            then
+              if sample.missing_seq > 0#u64
+              then ok correlate.AttributionClass.WireLossH4
+              else
+                if sample.recovered_seq > 0#u64
+                then
+                  if sample.verified_wire_timing
+                  then
+                    if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                    then
+                      if sample.verified_wire_timing
+                      then ok correlate.AttributionClass.WireBurstH3
+                      else ok correlate.AttributionClass.UnverifiedRxGap
+                    else
+                      if sample.recovered_seq > 0#u64
+                      then ok correlate.AttributionClass.RecoveredReorder
+                      else ok correlate.AttributionClass.Clean
+                  else ok correlate.AttributionClass.RecoveredReorder
+                else
+                  if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                  then
+                    if sample.verified_wire_timing
+                    then ok correlate.AttributionClass.WireBurstH3
+                    else ok correlate.AttributionClass.UnverifiedRxGap
+                  else
+                    if sample.recovered_seq > 0#u64
+                    then ok correlate.AttributionClass.RecoveredReorder
+                    else ok correlate.AttributionClass.Clean
+            else
+              if sample.missing_seq > 0#u64
+              then ok correlate.AttributionClass.UnmatchedTx
+              else
+                if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                then ok correlate.AttributionClass.UnmatchedTx
+                else
+                  if sample.missing_seq > 0#u64
+                  then ok correlate.AttributionClass.WireLossH4
+                  else
+                    if sample.recovered_seq > 0#u64
+                    then
+                      if sample.verified_wire_timing
+                      then
+                        if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                        then
+                          if sample.verified_wire_timing
+                          then ok correlate.AttributionClass.WireBurstH3
+                          else ok correlate.AttributionClass.UnverifiedRxGap
+                        else
+                          if sample.recovered_seq > 0#u64
+                          then ok correlate.AttributionClass.RecoveredReorder
+                          else ok correlate.AttributionClass.Clean
+                      else ok correlate.AttributionClass.RecoveredReorder
+                    else
+                      if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                      then
+                        if sample.verified_wire_timing
+                        then ok correlate.AttributionClass.WireBurstH3
+                        else ok correlate.AttributionClass.UnverifiedRxGap
+                      else
+                        if sample.recovered_seq > 0#u64
+                        then ok correlate.AttributionClass.RecoveredReorder
+                        else ok correlate.AttributionClass.Clean
+      else
+        if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
+        then ok correlate.AttributionClass.VmReadDelay
+        else
+          if sample.tx_matched
+          then
+            if sample.missing_seq > 0#u64
+            then ok correlate.AttributionClass.WireLossH4
+            else
+              if sample.recovered_seq > 0#u64
+              then
+                if sample.verified_wire_timing
+                then
+                  if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                  then
+                    if sample.verified_wire_timing
+                    then ok correlate.AttributionClass.WireBurstH3
+                    else ok correlate.AttributionClass.UnverifiedRxGap
+                  else
+                    if sample.recovered_seq > 0#u64
+                    then ok correlate.AttributionClass.RecoveredReorder
+                    else ok correlate.AttributionClass.Clean
+                else ok correlate.AttributionClass.RecoveredReorder
+              else
+                if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                then
+                  if sample.verified_wire_timing
+                  then ok correlate.AttributionClass.WireBurstH3
+                  else ok correlate.AttributionClass.UnverifiedRxGap
+                else
+                  if sample.recovered_seq > 0#u64
+                  then ok correlate.AttributionClass.RecoveredReorder
+                  else ok correlate.AttributionClass.Clean
+          else
+            if sample.missing_seq > 0#u64
+            then ok correlate.AttributionClass.UnmatchedTx
+            else
+              if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+              then ok correlate.AttributionClass.UnmatchedTx
+              else
+                if sample.missing_seq > 0#u64
+                then ok correlate.AttributionClass.WireLossH4
+                else
+                  if sample.recovered_seq > 0#u64
+                  then
+                    if sample.verified_wire_timing
+                    then
+                      if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                      then
+                        if sample.verified_wire_timing
+                        then ok correlate.AttributionClass.WireBurstH3
+                        else ok correlate.AttributionClass.UnverifiedRxGap
+                      else
+                        if sample.recovered_seq > 0#u64
+                        then ok correlate.AttributionClass.RecoveredReorder
+                        else ok correlate.AttributionClass.Clean
+                    else ok correlate.AttributionClass.RecoveredReorder
+                  else
+                    if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                    then
+                      if sample.verified_wire_timing
+                      then ok correlate.AttributionClass.WireBurstH3
+                      else ok correlate.AttributionClass.UnverifiedRxGap
+                    else
+                      if sample.recovered_seq > 0#u64
+                      then ok correlate.AttributionClass.RecoveredReorder
+                      else ok correlate.AttributionClass.Clean
 
 /-- [sprinkler_core::correlate::compute_send_late_us]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 84:0-86:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 120:0-122:1
     Visibility: public -/
 def correlate.compute_send_late_us
   (actual_ns : Std.U64) (scheduled_ns : Std.U64) : Result Std.U64 := do
@@ -653,7 +782,7 @@ def correlate.compute_send_late_us
   i / 1000#u64
 
 /-- [sprinkler_core::correlate::compute_gap_excess_us]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 90:0-92:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 126:0-128:1
     Visibility: public -/
 def correlate.compute_gap_excess_us
   (rx_delta_us : Std.U64) (expected_interval_us : Std.U64) :
@@ -662,14 +791,14 @@ def correlate.compute_gap_excess_us
   ok (core.num.U64.saturating_sub rx_delta_us expected_interval_us)
 
 /-- [sprinkler_core::correlate::compute_burst_compression_us]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 96:0-98:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 132:0-134:1
     Visibility: public -/
 def correlate.compute_burst_compression_us
   (tx_span_us : Std.U64) (rx_span_us : Std.U64) : Result Std.U64 := do
   ok (core.num.U64.saturating_sub tx_span_us rx_span_us)
 
 /-- [sprinkler_core::correlate::is_compressed_burst]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 103:0-111:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 139:0-147:1
     Visibility: public -/
 def correlate.is_compressed_burst
   (tx_span_us : Std.U64) (rx_span_us : Std.U64) (packet_count : Std.U64) :
@@ -684,7 +813,7 @@ def correlate.is_compressed_burst
          ok (rx_span_us <= i)
 
 /-- [sprinkler_core::correlate::is_wire_attributed]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 115:0-124:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 152:0-165:1
     Visibility: public -/
 def correlate.is_wire_attributed
   («class» : correlate.AttributionClass) : Result Bool := do
@@ -692,12 +821,16 @@ def correlate.is_wire_attributed
   | correlate.AttributionClass.Clean => ok false
   | correlate.AttributionClass.LateTx => ok false
   | correlate.AttributionClass.VmReadDelay => ok false
+  | correlate.AttributionClass.ClockStep => ok false
   | correlate.AttributionClass.RxSocketDrop => ok false
+  | correlate.AttributionClass.UnmatchedTx => ok false
+  | correlate.AttributionClass.RecoveredReorder => ok false
+  | correlate.AttributionClass.UnverifiedRxGap => ok false
   | correlate.AttributionClass.WireBurstH3 => ok true
   | correlate.AttributionClass.WireLossH4 => ok true
 
 /-- [sprinkler_core::correlate::is_host_attributed]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 129:0-138:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 170:0-183:1
     Visibility: public -/
 def correlate.is_host_attributed
   («class» : correlate.AttributionClass) : Result Bool := do
@@ -705,7 +838,28 @@ def correlate.is_host_attributed
   | correlate.AttributionClass.Clean => ok false
   | correlate.AttributionClass.LateTx => ok true
   | correlate.AttributionClass.VmReadDelay => ok true
+  | correlate.AttributionClass.ClockStep => ok true
   | correlate.AttributionClass.RxSocketDrop => ok true
+  | correlate.AttributionClass.UnmatchedTx => ok false
+  | correlate.AttributionClass.RecoveredReorder => ok false
+  | correlate.AttributionClass.UnverifiedRxGap => ok false
+  | correlate.AttributionClass.WireBurstH3 => ok false
+  | correlate.AttributionClass.WireLossH4 => ok false
+
+/-- [sprinkler_core::correlate::is_indeterminate]:
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 188:0-201:1
+    Visibility: public -/
+def correlate.is_indeterminate
+  («class» : correlate.AttributionClass) : Result Bool := do
+  match «class» with
+  | correlate.AttributionClass.Clean => ok false
+  | correlate.AttributionClass.LateTx => ok false
+  | correlate.AttributionClass.VmReadDelay => ok false
+  | correlate.AttributionClass.ClockStep => ok false
+  | correlate.AttributionClass.RxSocketDrop => ok false
+  | correlate.AttributionClass.UnmatchedTx => ok true
+  | correlate.AttributionClass.RecoveredReorder => ok true
+  | correlate.AttributionClass.UnverifiedRxGap => ok true
   | correlate.AttributionClass.WireBurstH3 => ok false
   | correlate.AttributionClass.WireLossH4 => ok false
 
@@ -2045,61 +2199,66 @@ def sink.ClosingMissingLedger.remove
   ok (b, { sids := a, seqs := a1, len := i })
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::transfer_from_window]: loop body 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 122:8-125:9
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 124:8-129:9
     Visibility: public -/
 @[rust_loop_body]
 def sink.ClosingMissingLedger.transfer_from_window_loop.body
   (sid : Std.U64) (window : sink.MissingWindow)
-  (self : sink.ClosingMissingLedger) (i : Std.Usize) :
-  Result (ControlFlow (sink.ClosingMissingLedger × Std.Usize)
-    sink.ClosingMissingLedger)
+  (self : sink.ClosingMissingLedger) (i : Std.Usize) (overflow : Std.U64) :
+  Result (ControlFlow (sink.ClosingMissingLedger × Std.Usize × Std.U64)
+    (Std.U64 × sink.ClosingMissingLedger))
   := do
   if i < window.len
   then
     if i < sink.MISSING_WINDOW_CAP
     then
       let i1 ← Array.index_usize window.seqs i
-      let (_, self1) ← sink.ClosingMissingLedger.insert self sid i1
+      let (b, self1) ← sink.ClosingMissingLedger.insert self sid i1
+      let overflow1 ←
+        if b
+        then ok overflow
+        else ok (core.num.U64.saturating_add overflow 1#u64)
       let i2 ← i + 1#usize
-      ok (cont (self1, i2))
-    else ok (done self)
-  else ok (done self)
+      ok (cont (self1, i2, overflow1))
+    else ok (done (overflow, self))
+  else ok (done (overflow, self))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::transfer_from_window]: loop 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 122:8-125:9
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 124:8-129:9
     Visibility: public -/
 @[rust_loop]
 def sink.ClosingMissingLedger.transfer_from_window_loop
   (self : sink.ClosingMissingLedger) (sid : Std.U64)
-  (window : sink.MissingWindow) (i : Std.Usize) :
-  Result sink.ClosingMissingLedger
+  (window : sink.MissingWindow) (i : Std.Usize) (overflow : Std.U64) :
+  Result (Std.U64 × sink.ClosingMissingLedger)
   := do
   loop
-    (fun (self1, i1) =>
+    (fun (self1, i1, overflow1) =>
       sink.ClosingMissingLedger.transfer_from_window_loop.body sid window self1
-      i1)
-    (self, i)
+      i1 overflow1)
+    (self, i, overflow)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::ClosingMissingLedger}::transfer_from_window]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 120:4-126:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 121:4-131:5
     Visibility: public -/
 @[reducible]
 def sink.ClosingMissingLedger.transfer_from_window
   (self : sink.ClosingMissingLedger) (sid : Std.U64)
   (window : sink.MissingWindow) :
-  Result sink.ClosingMissingLedger
+  Result (Std.U64 × sink.ClosingMissingLedger)
   := do
   sink.ClosingMissingLedger.transfer_from_window_loop self sid window 0#usize
+    0#u64
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::ClosingMissingLedger}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 130:4-132:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 135:4-137:5
     Visibility: public -/
 def sink.ClosingMissingLedger.Insts.CoreDefaultDefault.default
   : Result sink.ClosingMissingLedger := do
   sink.ClosingMissingLedger.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::ClosingMissingLedger}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 129:0-133:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 134:0-138:1 -/
 @[reducible]
 def sink.ClosingMissingLedger.Insts.CoreDefaultDefault : core.default.Default
   sink.ClosingMissingLedger := {
@@ -2107,21 +2266,21 @@ def sink.ClosingMissingLedger.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::new]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 144:4-150:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 149:4-155:5
     Visibility: public -/
 def sink.RetiredSessions.new : Result sink.RetiredSessions := do
   let a := Array.repeat 16#usize 0#u64
   ok { ids := a, len := 0#usize, next_slot := 0#usize }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::clear]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 152:4-155:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 157:4-160:5
     Visibility: public -/
 def sink.RetiredSessions.clear
   (self : sink.RetiredSessions) : Result sink.RetiredSessions := do
   ok { self with len := 0#usize, next_slot := 0#usize }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::contains]: loop body 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 160:8-167:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 165:8-172:5
     Visibility: public -/
 @[rust_loop_body]
 def sink.RetiredSessions.contains_loop.body
@@ -2138,7 +2297,7 @@ def sink.RetiredSessions.contains_loop.body
   else ok (done false)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::contains]: loop 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 160:8-167:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 165:8-172:5
     Visibility: public -/
 @[rust_loop]
 def sink.RetiredSessions.contains_loop
@@ -2150,7 +2309,7 @@ def sink.RetiredSessions.contains_loop
     i
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::contains]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 158:4-167:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 163:4-172:5
     Visibility: public -/
 @[reducible]
 def sink.RetiredSessions.contains
@@ -2158,7 +2317,7 @@ def sink.RetiredSessions.contains
   sink.RetiredSessions.contains_loop self sid 0#usize
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::RetiredSessions}::insert]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 171:4-186:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 176:4-191:5
     Visibility: public -/
 def sink.RetiredSessions.insert
   (self : sink.RetiredSessions) (sid : Std.U64) :
@@ -2185,14 +2344,14 @@ def sink.RetiredSessions.insert
         ok { self with ids := a, next_slot := 0#usize }
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::RetiredSessions}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 190:4-192:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 195:4-197:5
     Visibility: public -/
 def sink.RetiredSessions.Insts.CoreDefaultDefault.default
   : Result sink.RetiredSessions := do
   sink.RetiredSessions.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::RetiredSessions}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 189:0-193:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 194:0-198:1 -/
 @[reducible]
 def sink.RetiredSessions.Insts.CoreDefaultDefault : core.default.Default
   sink.RetiredSessions := {
@@ -2200,7 +2359,7 @@ def sink.RetiredSessions.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- [sprinkler_core::sink::should_reset_session]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 221:0-257:1
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 226:0-262:1
     Visibility: public -/
 def sink.should_reset_session
   (multi_session : Bool) (seq : Std.U64) (tx_ns : Std.U64)
@@ -2257,7 +2416,7 @@ def sink.should_reset_session
   else ok false
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::new]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 277:4-292:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 284:4-301:5
     Visibility: public -/
 def sink.SinkSeqState.new : Result sink.SinkSeqState := do
   let mw ← sink.MissingWindow.new
@@ -2271,6 +2430,8 @@ def sink.SinkSeqState.new : Result sink.SinkSeqState := do
       invalid_magic := 0#u64,
       session_resets := 0#u64,
       stale_session_packets := 0#u64,
+      missing_window_overflow := 0#u64,
+      closing_ledger_overflow := 0#u64,
       highest_seq := none,
       last_tx_ns := none,
       active_session_id := none,
@@ -2279,8 +2440,17 @@ def sink.SinkSeqState.new : Result sink.SinkSeqState := do
       closing_ledger := cml
     }
 
+/-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::loss_accounting_provisional]:
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 306:4-308:5
+    Visibility: public -/
+def sink.SinkSeqState.loss_accounting_provisional
+  (self : sink.SinkSeqState) : Result Bool := do
+  if self.missing_window_overflow > 0#u64
+  then ok true
+  else ok (self.closing_ledger_overflow > 0#u64)
+
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_invalid_magic]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 296:4-299:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 312:4-315:5
     Visibility: public -/
 def sink.SinkSeqState.on_invalid_magic
   (self : sink.SinkSeqState) : Result sink.SinkSeqState := do
@@ -2289,355 +2459,439 @@ def sink.SinkSeqState.on_invalid_magic
   ok { self with received := i, invalid_magic := i1 }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop0.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 0:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop0
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop0.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop0.body hi gap i1 mw1
+      k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 1:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop1.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 1:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop1
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop1.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop1.body hi gap i1 mw1
+      k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 2:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop2.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 2:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop2
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop2.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop2.body hi gap i1 mw1
+      k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 3:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop3.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 3:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop3
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop3.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop3.body hi gap i1 mw1
+      k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 4:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop4.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 4:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop4
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop4.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop4.body hi gap i1 mw1
+      k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 5:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop5.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 5:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop5
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop5.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop5.body hi gap i1 mw1
+      k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 6:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop6.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 6:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop6
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop6.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop6.body hi gap i1 mw1
+      k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 7:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop7.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 7:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop7
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop7.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop7.body hi gap i1 mw1
+      k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 8:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop8.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 8:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop8
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop8.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop8.body hi gap i1 mw1
+      k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 9:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop9.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 9:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop9
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop9.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop9.body hi gap i1 mw1
+      k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 10:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop10.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 10:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop10
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop10.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop10.body hi gap i1
+      mw1 k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop body 11:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop_body]
 def sink.SinkSeqState.on_stamped_loop11.body
-  (hi : Std.U64) (gap : Std.U64) (mw : sink.MissingWindow) (k : Std.U64) :
-  Result (ControlFlow (sink.MissingWindow × Std.U64) sink.MissingWindow)
+  (hi : Std.U64) (gap : Std.U64) (i : Std.U64) (mw : sink.MissingWindow)
+  (k : Std.U64) :
+  Result (ControlFlow (Std.U64 × sink.MissingWindow × Std.U64) (Std.U64 ×
+    sink.MissingWindow))
   := do
   if k < gap
   then
-    let i ← hi + 1#u64
-    let i1 ← i + k
-    let (_, mw1) ← sink.MissingWindow.insert mw i1
+    let i1 ← hi + 1#u64
+    let i2 ← i1 + k
+    let (b, mw1) ← sink.MissingWindow.insert mw i2
+    let i3 ← if b
+               then ok i
+               else ok (core.num.U64.saturating_add i 1#u64)
     let k1 ← k + 1#u64
-    ok (cont (mw1, k1))
-  else ok (done mw)
+    ok (cont (i3, mw1, k1))
+  else ok (done (i, mw))
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]: loop 11:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 391:24-394:25
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 410:24-416:25
     Visibility: public -/
 @[rust_loop]
 def sink.SinkSeqState.on_stamped_loop11
-  (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64) (k : Std.U64) :
-  Result sink.MissingWindow
+  (i : Std.U64) (mw : sink.MissingWindow) (hi : Std.U64) (gap : Std.U64)
+  (k : Std.U64) :
+  Result (Std.U64 × sink.MissingWindow)
   := do
   loop
-    (fun (mw1, k1) => sink.SinkSeqState.on_stamped_loop11.body hi gap mw1 k1)
-    (mw, k)
+    (fun (i1, mw1, k1) => sink.SinkSeqState.on_stamped_loop11.body hi gap i1
+      mw1 k1)
+    (i, mw, k)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::SinkSeqState}::on_stamped]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 303:4-425:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 319:4-450:5
     Visibility: public -/
 def sink.SinkSeqState.on_stamped
   (self : sink.SinkSeqState) (seq : Std.U64) (tx_ns : Std.U64)
@@ -2655,38 +2909,45 @@ def sink.SinkSeqState.on_stamped
           self.last_tx_ns raw_rx_gap_ns self.active_session_id wire_session_id
       if b
       then
-        let (rs, cml, wire_session_id1) ←
+        let (i1, rs, cml, wire_session_id1) ←
           match self.active_session_id with
           | none =>
-            ok (self.retired_sessions, self.closing_ledger, wire_session_id)
+            ok (self.closing_ledger_overflow, self.retired_sessions,
+              self.closing_ledger, wire_session_id)
           | some old_sid =>
             do
             let retire ←
               match wire_session_id with
               | none => ok true
               | some in_sid => ok (in_sid != old_sid)
-            let (rs1, cml1) ←
+            let (i2, rs1, cml1) ←
               if retire
               then
                 do
                 let rs2 ←
                   sink.RetiredSessions.insert self.retired_sessions old_sid
-                let cml2 ←
+                let (dropped, cml2) ←
                   sink.ClosingMissingLedger.transfer_from_window
                     self.closing_ledger old_sid self.missing_window
-                ok (rs2, cml2)
-              else ok (self.retired_sessions, self.closing_ledger)
-            ok (rs1, cml1, wire_session_id)
+                let i3 ←
+                  lift (core.num.U64.saturating_add
+                    self.closing_ledger_overflow dropped)
+                ok (i3, rs2, cml2)
+              else
+                ok (self.closing_ledger_overflow, self.retired_sessions,
+                  self.closing_ledger)
+            ok (i2, rs1, cml1, wire_session_id)
         let prev_hi ←
           lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
-        let i1 ← lift (core.num.U64.saturating_add self.session_resets 1#u64)
+        let i2 ← lift (core.num.U64.saturating_add self.session_resets 1#u64)
         let mw ← sink.MissingWindow.clear self.missing_window
         ok ((sink.SeqOutcome.SessionReset prev_hi, none),
           {
             self
               with
               received := i,
-              session_resets := i1,
+              session_resets := i2,
+              closing_ledger_overflow := i1,
               highest_seq := (some seq),
               last_tx_ns := (some tx_ns),
               active_session_id := wire_session_id1,
@@ -2741,46 +3002,52 @@ def sink.SinkSeqState.on_stamped
                 let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
                 if gap <= i4
                 then
-                  let mw ←
-                    sink.SinkSeqState.on_stamped_loop0 self.missing_window hi
-                      gap 0#u64
+                  let (i5, mw) ←
+                    sink.SinkSeqState.on_stamped_loop0
+                      self.missing_window_overflow self.missing_window hi gap
+                      0#u64
                   let tx_gap_ns ←
                     match self.last_tx_ns with
                     | none => ok none
                     | some prev_tx =>
                       do
-                      let i5 ←
+                      let i6 ←
                         lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                      ok (some i5)
-                  let i5 ← hi + 1#u64
-                  let i6 ← seq - 1#u64
-                  ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                      ok (some i6)
+                  let i6 ← hi + 1#u64
+                  let i7 ← seq - 1#u64
+                  ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                     {
                       self
                         with
                         received := i,
                         missing := i3,
+                        missing_window_overflow := i5,
                         highest_seq := (some seq),
                         last_tx_ns := (some tx_ns),
                         missing_window := mw
                     })
                 else
+                  let i5 ←
+                    lift (core.num.U64.saturating_add
+                      self.missing_window_overflow gap)
                   let tx_gap_ns ←
                     match self.last_tx_ns with
                     | none => ok none
                     | some prev_tx =>
                       do
-                      let i5 ←
+                      let i6 ←
                         lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                      ok (some i5)
-                  let i5 ← hi + 1#u64
-                  let i6 ← seq - 1#u64
-                  ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                      ok (some i6)
+                  let i6 ← hi + 1#u64
+                  let i7 ← seq - 1#u64
+                  ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                     {
                       self
                         with
                         received := i,
                         missing := i3,
+                        missing_window_overflow := i5,
                         highest_seq := (some seq),
                         last_tx_ns := (some tx_ns)
                     })
@@ -2818,44 +3085,50 @@ def sink.SinkSeqState.on_stamped
               let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
               if gap <= i4
               then
-                let mw ←
-                  sink.SinkSeqState.on_stamped_loop1 self.missing_window hi gap
+                let (i5, mw) ←
+                  sink.SinkSeqState.on_stamped_loop1
+                    self.missing_window_overflow self.missing_window hi gap
                     0#u64
                 let tx_gap_ns ←
                   match self.last_tx_ns with
                   | none => ok none
                   | some prev_tx =>
                     do
-                    let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                    ok (some i5)
-                let i5 ← hi + 1#u64
-                let i6 ← seq - 1#u64
-                ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                    let i6 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                    ok (some i6)
+                let i6 ← hi + 1#u64
+                let i7 ← seq - 1#u64
+                ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                   {
                     self
                       with
                       received := i,
                       missing := i3,
+                      missing_window_overflow := i5,
                       highest_seq := (some seq),
                       last_tx_ns := (some tx_ns),
                       missing_window := mw
                   })
               else
+                let i5 ←
+                  lift (core.num.U64.saturating_add
+                    self.missing_window_overflow gap)
                 let tx_gap_ns ←
                   match self.last_tx_ns with
                   | none => ok none
                   | some prev_tx =>
                     do
-                    let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                    ok (some i5)
-                let i5 ← hi + 1#u64
-                let i6 ← seq - 1#u64
-                ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                    let i6 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                    ok (some i6)
+                let i6 ← hi + 1#u64
+                let i7 ← seq - 1#u64
+                ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                   {
                     self
                       with
                       received := i,
                       missing := i3,
+                      missing_window_overflow := i5,
                       highest_seq := (some seq),
                       last_tx_ns := (some tx_ns)
                   })
@@ -2893,31 +3166,37 @@ def sink.SinkSeqState.on_stamped
             wire_session_id
         if b
         then
-          let (rs, cml, wire_session_id1) ←
+          let (i1, rs, cml, wire_session_id1) ←
             match self.active_session_id with
             | none =>
-              ok (self.retired_sessions, self.closing_ledger, wire_session_id)
+              ok (self.closing_ledger_overflow, self.retired_sessions,
+                self.closing_ledger, wire_session_id)
             | some old_sid =>
               do
               let retire ←
                 match wire_session_id with
                 | none => ok true
                 | some in_sid => ok (in_sid != old_sid)
-              let (rs1, cml1) ←
+              let (i2, rs1, cml1) ←
                 if retire
                 then
                   do
                   let rs2 ←
                     sink.RetiredSessions.insert self.retired_sessions old_sid
-                  let cml2 ←
+                  let (dropped, cml2) ←
                     sink.ClosingMissingLedger.transfer_from_window
                       self.closing_ledger old_sid self.missing_window
-                  ok (rs2, cml2)
-                else ok (self.retired_sessions, self.closing_ledger)
-              ok (rs1, cml1, wire_session_id)
+                  let i3 ←
+                    lift (core.num.U64.saturating_add
+                      self.closing_ledger_overflow dropped)
+                  ok (i3, rs2, cml2)
+                else
+                  ok (self.closing_ledger_overflow, self.retired_sessions,
+                    self.closing_ledger)
+              ok (i2, rs1, cml1, wire_session_id)
           let prev_hi ←
             lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
-          let i1 ←
+          let i2 ←
             lift (core.num.U64.saturating_add self.session_resets 1#u64)
           let mw ← sink.MissingWindow.clear self.missing_window
           ok ((sink.SeqOutcome.SessionReset prev_hi, none),
@@ -2925,7 +3204,8 @@ def sink.SinkSeqState.on_stamped
               self
                 with
                 received := i,
-                session_resets := i1,
+                session_resets := i2,
+                closing_ledger_overflow := i1,
                 highest_seq := (some seq),
                 last_tx_ns := (some tx_ns),
                 active_session_id := wire_session_id1,
@@ -2981,46 +3261,52 @@ def sink.SinkSeqState.on_stamped
                   let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
                   if gap <= i4
                   then
-                    let mw ←
-                      sink.SinkSeqState.on_stamped_loop2 self.missing_window hi
-                        gap 0#u64
+                    let (i5, mw) ←
+                      sink.SinkSeqState.on_stamped_loop2
+                        self.missing_window_overflow self.missing_window hi gap
+                        0#u64
                     let tx_gap_ns ←
                       match self.last_tx_ns with
                       | none => ok none
                       | some prev_tx =>
                         do
-                        let i5 ←
+                        let i6 ←
                           lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                        ok (some i5)
-                    let i5 ← hi + 1#u64
-                    let i6 ← seq - 1#u64
-                    ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                        ok (some i6)
+                    let i6 ← hi + 1#u64
+                    let i7 ← seq - 1#u64
+                    ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                       {
                         self
                           with
                           received := i,
                           missing := i3,
+                          missing_window_overflow := i5,
                           highest_seq := (some seq),
                           last_tx_ns := (some tx_ns),
                           missing_window := mw
                       })
                   else
+                    let i5 ←
+                      lift (core.num.U64.saturating_add
+                        self.missing_window_overflow gap)
                     let tx_gap_ns ←
                       match self.last_tx_ns with
                       | none => ok none
                       | some prev_tx =>
                         do
-                        let i5 ←
+                        let i6 ←
                           lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                        ok (some i5)
-                    let i5 ← hi + 1#u64
-                    let i6 ← seq - 1#u64
-                    ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                        ok (some i6)
+                    let i6 ← hi + 1#u64
+                    let i7 ← seq - 1#u64
+                    ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                       {
                         self
                           with
                           received := i,
                           missing := i3,
+                          missing_window_overflow := i5,
                           highest_seq := (some seq),
                           last_tx_ns := (some tx_ns)
                       })
@@ -3060,46 +3346,52 @@ def sink.SinkSeqState.on_stamped
                 let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
                 if gap <= i4
                 then
-                  let mw ←
-                    sink.SinkSeqState.on_stamped_loop3 self.missing_window hi
-                      gap 0#u64
+                  let (i5, mw) ←
+                    sink.SinkSeqState.on_stamped_loop3
+                      self.missing_window_overflow self.missing_window hi gap
+                      0#u64
                   let tx_gap_ns ←
                     match self.last_tx_ns with
                     | none => ok none
                     | some prev_tx =>
                       do
-                      let i5 ←
+                      let i6 ←
                         lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                      ok (some i5)
-                  let i5 ← hi + 1#u64
-                  let i6 ← seq - 1#u64
-                  ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                      ok (some i6)
+                  let i6 ← hi + 1#u64
+                  let i7 ← seq - 1#u64
+                  ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                     {
                       self
                         with
                         received := i,
                         missing := i3,
+                        missing_window_overflow := i5,
                         highest_seq := (some seq),
                         last_tx_ns := (some tx_ns),
                         missing_window := mw
                     })
                 else
+                  let i5 ←
+                    lift (core.num.U64.saturating_add
+                      self.missing_window_overflow gap)
                   let tx_gap_ns ←
                     match self.last_tx_ns with
                     | none => ok none
                     | some prev_tx =>
                       do
-                      let i5 ←
+                      let i6 ←
                         lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                      ok (some i5)
-                  let i5 ← hi + 1#u64
-                  let i6 ← seq - 1#u64
-                  ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                      ok (some i6)
+                  let i6 ← hi + 1#u64
+                  let i7 ← seq - 1#u64
+                  ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                     {
                       self
                         with
                         received := i,
                         missing := i3,
+                        missing_window_overflow := i5,
                         highest_seq := (some seq),
                         last_tx_ns := (some tx_ns)
                     })
@@ -3137,32 +3429,37 @@ def sink.SinkSeqState.on_stamped
               wire_session_id
           if b
           then
-            let (rs, cml, wire_session_id1) ←
+            let (i1, rs, cml, wire_session_id1) ←
               match self.active_session_id with
               | none =>
-                ok (self.retired_sessions, self.closing_ledger,
-                  wire_session_id)
+                ok (self.closing_ledger_overflow, self.retired_sessions,
+                  self.closing_ledger, wire_session_id)
               | some old_sid =>
                 do
                 let retire ←
                   match wire_session_id with
                   | none => ok true
                   | some in_sid => ok (in_sid != old_sid)
-                let (rs1, cml1) ←
+                let (i2, rs1, cml1) ←
                   if retire
                   then
                     do
                     let rs2 ←
                       sink.RetiredSessions.insert self.retired_sessions old_sid
-                    let cml2 ←
+                    let (dropped, cml2) ←
                       sink.ClosingMissingLedger.transfer_from_window
                         self.closing_ledger old_sid self.missing_window
-                    ok (rs2, cml2)
-                  else ok (self.retired_sessions, self.closing_ledger)
-                ok (rs1, cml1, wire_session_id)
+                    let i3 ←
+                      lift (core.num.U64.saturating_add
+                        self.closing_ledger_overflow dropped)
+                    ok (i3, rs2, cml2)
+                  else
+                    ok (self.closing_ledger_overflow, self.retired_sessions,
+                      self.closing_ledger)
+                ok (i2, rs1, cml1, wire_session_id)
             let prev_hi ←
               lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
-            let i1 ←
+            let i2 ←
               lift (core.num.U64.saturating_add self.session_resets 1#u64)
             let mw ← sink.MissingWindow.clear self.missing_window
             ok ((sink.SeqOutcome.SessionReset prev_hi, none),
@@ -3170,7 +3467,8 @@ def sink.SinkSeqState.on_stamped
                 self
                   with
                   received := i,
-                  session_resets := i1,
+                  session_resets := i2,
+                  closing_ledger_overflow := i1,
                   highest_seq := (some seq),
                   last_tx_ns := (some tx_ns),
                   active_session_id := wire_session_id1,
@@ -3226,46 +3524,52 @@ def sink.SinkSeqState.on_stamped
                     let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
                     if gap <= i4
                     then
-                      let mw ←
-                        sink.SinkSeqState.on_stamped_loop4 self.missing_window
-                          hi gap 0#u64
+                      let (i5, mw) ←
+                        sink.SinkSeqState.on_stamped_loop4
+                          self.missing_window_overflow self.missing_window hi
+                          gap 0#u64
                       let tx_gap_ns ←
                         match self.last_tx_ns with
                         | none => ok none
                         | some prev_tx =>
                           do
-                          let i5 ←
+                          let i6 ←
                             lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                          ok (some i5)
-                      let i5 ← hi + 1#u64
-                      let i6 ← seq - 1#u64
-                      ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                          ok (some i6)
+                      let i6 ← hi + 1#u64
+                      let i7 ← seq - 1#u64
+                      ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                         {
                           self
                             with
                             received := i,
                             missing := i3,
+                            missing_window_overflow := i5,
                             highest_seq := (some seq),
                             last_tx_ns := (some tx_ns),
                             missing_window := mw
                         })
                     else
+                      let i5 ←
+                        lift (core.num.U64.saturating_add
+                          self.missing_window_overflow gap)
                       let tx_gap_ns ←
                         match self.last_tx_ns with
                         | none => ok none
                         | some prev_tx =>
                           do
-                          let i5 ←
+                          let i6 ←
                             lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                          ok (some i5)
-                      let i5 ← hi + 1#u64
-                      let i6 ← seq - 1#u64
-                      ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                          ok (some i6)
+                      let i6 ← hi + 1#u64
+                      let i7 ← seq - 1#u64
+                      ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                         {
                           self
                             with
                             received := i,
                             missing := i3,
+                            missing_window_overflow := i5,
                             highest_seq := (some seq),
                             last_tx_ns := (some tx_ns)
                         })
@@ -3307,46 +3611,52 @@ def sink.SinkSeqState.on_stamped
                   let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
                   if gap <= i4
                   then
-                    let mw ←
-                      sink.SinkSeqState.on_stamped_loop5 self.missing_window hi
-                        gap 0#u64
+                    let (i5, mw) ←
+                      sink.SinkSeqState.on_stamped_loop5
+                        self.missing_window_overflow self.missing_window hi gap
+                        0#u64
                     let tx_gap_ns ←
                       match self.last_tx_ns with
                       | none => ok none
                       | some prev_tx =>
                         do
-                        let i5 ←
+                        let i6 ←
                           lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                        ok (some i5)
-                    let i5 ← hi + 1#u64
-                    let i6 ← seq - 1#u64
-                    ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                        ok (some i6)
+                    let i6 ← hi + 1#u64
+                    let i7 ← seq - 1#u64
+                    ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                       {
                         self
                           with
                           received := i,
                           missing := i3,
+                          missing_window_overflow := i5,
                           highest_seq := (some seq),
                           last_tx_ns := (some tx_ns),
                           missing_window := mw
                       })
                   else
+                    let i5 ←
+                      lift (core.num.U64.saturating_add
+                        self.missing_window_overflow gap)
                     let tx_gap_ns ←
                       match self.last_tx_ns with
                       | none => ok none
                       | some prev_tx =>
                         do
-                        let i5 ←
+                        let i6 ←
                           lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                        ok (some i5)
-                    let i5 ← hi + 1#u64
-                    let i6 ← seq - 1#u64
-                    ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                        ok (some i6)
+                    let i6 ← hi + 1#u64
+                    let i7 ← seq - 1#u64
+                    ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                       {
                         self
                           with
                           received := i,
                           missing := i3,
+                          missing_window_overflow := i5,
                           highest_seq := (some seq),
                           last_tx_ns := (some tx_ns)
                       })
@@ -3420,33 +3730,38 @@ def sink.SinkSeqState.on_stamped
                   self.active_session_id wire_session_id
               if b1
               then
-                let (rs, cml, wire_session_id1) ←
+                let (i1, rs, cml, wire_session_id1) ←
                   match self.active_session_id with
                   | none =>
-                    ok (self.retired_sessions, self.closing_ledger,
-                      wire_session_id)
+                    ok (self.closing_ledger_overflow, self.retired_sessions,
+                      self.closing_ledger, wire_session_id)
                   | some old_sid =>
                     do
                     let retire ←
                       match wire_session_id with
                       | none => ok true
                       | some in_sid1 => ok (in_sid1 != old_sid)
-                    let (rs1, cml1) ←
+                    let (i2, rs1, cml1) ←
                       if retire
                       then
                         do
                         let rs2 ←
                           sink.RetiredSessions.insert self.retired_sessions
                             old_sid
-                        let cml2 ←
+                        let (dropped, cml2) ←
                           sink.ClosingMissingLedger.transfer_from_window
                             self.closing_ledger old_sid self.missing_window
-                        ok (rs2, cml2)
-                      else ok (self.retired_sessions, self.closing_ledger)
-                    ok (rs1, cml1, wire_session_id)
+                        let i3 ←
+                          lift (core.num.U64.saturating_add
+                            self.closing_ledger_overflow dropped)
+                        ok (i3, rs2, cml2)
+                      else
+                        ok (self.closing_ledger_overflow,
+                          self.retired_sessions, self.closing_ledger)
+                    ok (i2, rs1, cml1, wire_session_id)
                 let prev_hi ←
                   lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
-                let i1 ←
+                let i2 ←
                   lift (core.num.U64.saturating_add self.session_resets 1#u64)
                 let mw ← sink.MissingWindow.clear self.missing_window
                 ok ((sink.SeqOutcome.SessionReset prev_hi, none),
@@ -3454,7 +3769,8 @@ def sink.SinkSeqState.on_stamped
                     self
                       with
                       received := i,
-                      session_resets := i1,
+                      session_resets := i2,
+                      closing_ledger_overflow := i1,
                       highest_seq := (some seq),
                       last_tx_ns := (some tx_ns),
                       active_session_id := wire_session_id1,
@@ -3512,50 +3828,56 @@ def sink.SinkSeqState.on_stamped
                           lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
                         if gap <= i4
                         then
-                          let mw ←
+                          let (i5, mw) ←
                             sink.SinkSeqState.on_stamped_loop6
-                              self.missing_window hi gap 0#u64
+                              self.missing_window_overflow self.missing_window
+                              hi gap 0#u64
                           let tx_gap_ns ←
                             match self.last_tx_ns with
                             | none => ok none
                             | some prev_tx =>
                               do
-                              let i5 ←
+                              let i6 ←
                                 lift (core.num.U64.saturating_sub tx_ns
                                   prev_tx)
-                              ok (some i5)
-                          let i5 ← hi + 1#u64
-                          let i6 ← seq - 1#u64
-                          ok ((sink.SeqOutcome.GapSkipped i5 i6 gap,
+                              ok (some i6)
+                          let i6 ← hi + 1#u64
+                          let i7 ← seq - 1#u64
+                          ok ((sink.SeqOutcome.GapSkipped i6 i7 gap,
                             tx_gap_ns),
                             {
                               self
                                 with
                                 received := i,
                                 missing := i3,
+                                missing_window_overflow := i5,
                                 highest_seq := (some seq),
                                 last_tx_ns := (some tx_ns),
                                 missing_window := mw
                             })
                         else
+                          let i5 ←
+                            lift (core.num.U64.saturating_add
+                              self.missing_window_overflow gap)
                           let tx_gap_ns ←
                             match self.last_tx_ns with
                             | none => ok none
                             | some prev_tx =>
                               do
-                              let i5 ←
+                              let i6 ←
                                 lift (core.num.U64.saturating_sub tx_ns
                                   prev_tx)
-                              ok (some i5)
-                          let i5 ← hi + 1#u64
-                          let i6 ← seq - 1#u64
-                          ok ((sink.SeqOutcome.GapSkipped i5 i6 gap,
+                              ok (some i6)
+                          let i6 ← hi + 1#u64
+                          let i7 ← seq - 1#u64
+                          ok ((sink.SeqOutcome.GapSkipped i6 i7 gap,
                             tx_gap_ns),
                             {
                               self
                                 with
                                 received := i,
                                 missing := i3,
+                                missing_window_overflow := i5,
                                 highest_seq := (some seq),
                                 last_tx_ns := (some tx_ns)
                             })
@@ -3599,46 +3921,52 @@ def sink.SinkSeqState.on_stamped
                         lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
                       if gap <= i4
                       then
-                        let mw ←
+                        let (i5, mw) ←
                           sink.SinkSeqState.on_stamped_loop7
-                            self.missing_window hi gap 0#u64
+                            self.missing_window_overflow self.missing_window hi
+                            gap 0#u64
                         let tx_gap_ns ←
                           match self.last_tx_ns with
                           | none => ok none
                           | some prev_tx =>
                             do
-                            let i5 ←
+                            let i6 ←
                               lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                            ok (some i5)
-                        let i5 ← hi + 1#u64
-                        let i6 ← seq - 1#u64
-                        ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                            ok (some i6)
+                        let i6 ← hi + 1#u64
+                        let i7 ← seq - 1#u64
+                        ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                           {
                             self
                               with
                               received := i,
                               missing := i3,
+                              missing_window_overflow := i5,
                               highest_seq := (some seq),
                               last_tx_ns := (some tx_ns),
                               missing_window := mw
                           })
                       else
+                        let i5 ←
+                          lift (core.num.U64.saturating_add
+                            self.missing_window_overflow gap)
                         let tx_gap_ns ←
                           match self.last_tx_ns with
                           | none => ok none
                           | some prev_tx =>
                             do
-                            let i5 ←
+                            let i6 ←
                               lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                            ok (some i5)
-                        let i5 ← hi + 1#u64
-                        let i6 ← seq - 1#u64
-                        ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                            ok (some i6)
+                        let i6 ← hi + 1#u64
+                        let i7 ← seq - 1#u64
+                        ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                           {
                             self
                               with
                               received := i,
                               missing := i3,
+                              missing_window_overflow := i5,
                               highest_seq := (some seq),
                               last_tx_ns := (some tx_ns)
                           })
@@ -3677,33 +4005,38 @@ def sink.SinkSeqState.on_stamped
                 self.active_session_id wire_session_id
             if b
             then
-              let (rs, cml, wire_session_id1) ←
+              let (i1, rs, cml, wire_session_id1) ←
                 match self.active_session_id with
                 | none =>
-                  ok (self.retired_sessions, self.closing_ledger,
-                    wire_session_id)
+                  ok (self.closing_ledger_overflow, self.retired_sessions,
+                    self.closing_ledger, wire_session_id)
                 | some old_sid =>
                   do
                   let retire ←
                     match wire_session_id with
                     | none => ok true
                     | some in_sid1 => ok (in_sid1 != old_sid)
-                  let (rs1, cml1) ←
+                  let (i2, rs1, cml1) ←
                     if retire
                     then
                       do
                       let rs2 ←
                         sink.RetiredSessions.insert self.retired_sessions
                           old_sid
-                      let cml2 ←
+                      let (dropped, cml2) ←
                         sink.ClosingMissingLedger.transfer_from_window
                           self.closing_ledger old_sid self.missing_window
-                      ok (rs2, cml2)
-                    else ok (self.retired_sessions, self.closing_ledger)
-                  ok (rs1, cml1, wire_session_id)
+                      let i3 ←
+                        lift (core.num.U64.saturating_add
+                          self.closing_ledger_overflow dropped)
+                      ok (i3, rs2, cml2)
+                    else
+                      ok (self.closing_ledger_overflow, self.retired_sessions,
+                        self.closing_ledger)
+                  ok (i2, rs1, cml1, wire_session_id)
               let prev_hi ←
                 lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
-              let i1 ←
+              let i2 ←
                 lift (core.num.U64.saturating_add self.session_resets 1#u64)
               let mw ← sink.MissingWindow.clear self.missing_window
               ok ((sink.SeqOutcome.SessionReset prev_hi, none),
@@ -3711,7 +4044,8 @@ def sink.SinkSeqState.on_stamped
                   self
                     with
                     received := i,
-                    session_resets := i1,
+                    session_resets := i2,
+                    closing_ledger_overflow := i1,
                     highest_seq := (some seq),
                     last_tx_ns := (some tx_ns),
                     active_session_id := wire_session_id1,
@@ -3769,46 +4103,52 @@ def sink.SinkSeqState.on_stamped
                         lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
                       if gap <= i4
                       then
-                        let mw ←
+                        let (i5, mw) ←
                           sink.SinkSeqState.on_stamped_loop8
-                            self.missing_window hi gap 0#u64
+                            self.missing_window_overflow self.missing_window hi
+                            gap 0#u64
                         let tx_gap_ns ←
                           match self.last_tx_ns with
                           | none => ok none
                           | some prev_tx =>
                             do
-                            let i5 ←
+                            let i6 ←
                               lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                            ok (some i5)
-                        let i5 ← hi + 1#u64
-                        let i6 ← seq - 1#u64
-                        ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                            ok (some i6)
+                        let i6 ← hi + 1#u64
+                        let i7 ← seq - 1#u64
+                        ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                           {
                             self
                               with
                               received := i,
                               missing := i3,
+                              missing_window_overflow := i5,
                               highest_seq := (some seq),
                               last_tx_ns := (some tx_ns),
                               missing_window := mw
                           })
                       else
+                        let i5 ←
+                          lift (core.num.U64.saturating_add
+                            self.missing_window_overflow gap)
                         let tx_gap_ns ←
                           match self.last_tx_ns with
                           | none => ok none
                           | some prev_tx =>
                             do
-                            let i5 ←
+                            let i6 ←
                               lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                            ok (some i5)
-                        let i5 ← hi + 1#u64
-                        let i6 ← seq - 1#u64
-                        ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                            ok (some i6)
+                        let i6 ← hi + 1#u64
+                        let i7 ← seq - 1#u64
+                        ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                           {
                             self
                               with
                               received := i,
                               missing := i3,
+                              missing_window_overflow := i5,
                               highest_seq := (some seq),
                               last_tx_ns := (some tx_ns)
                           })
@@ -3850,46 +4190,52 @@ def sink.SinkSeqState.on_stamped
                     let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
                     if gap <= i4
                     then
-                      let mw ←
-                        sink.SinkSeqState.on_stamped_loop9 self.missing_window
-                          hi gap 0#u64
+                      let (i5, mw) ←
+                        sink.SinkSeqState.on_stamped_loop9
+                          self.missing_window_overflow self.missing_window hi
+                          gap 0#u64
                       let tx_gap_ns ←
                         match self.last_tx_ns with
                         | none => ok none
                         | some prev_tx =>
                           do
-                          let i5 ←
+                          let i6 ←
                             lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                          ok (some i5)
-                      let i5 ← hi + 1#u64
-                      let i6 ← seq - 1#u64
-                      ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                          ok (some i6)
+                      let i6 ← hi + 1#u64
+                      let i7 ← seq - 1#u64
+                      ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                         {
                           self
                             with
                             received := i,
                             missing := i3,
+                            missing_window_overflow := i5,
                             highest_seq := (some seq),
                             last_tx_ns := (some tx_ns),
                             missing_window := mw
                         })
                     else
+                      let i5 ←
+                        lift (core.num.U64.saturating_add
+                          self.missing_window_overflow gap)
                       let tx_gap_ns ←
                         match self.last_tx_ns with
                         | none => ok none
                         | some prev_tx =>
                           do
-                          let i5 ←
+                          let i6 ←
                             lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                          ok (some i5)
-                      let i5 ← hi + 1#u64
-                      let i6 ← seq - 1#u64
-                      ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                          ok (some i6)
+                      let i6 ← hi + 1#u64
+                      let i7 ← seq - 1#u64
+                      ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                         {
                           self
                             with
                             received := i,
                             missing := i3,
+                            missing_window_overflow := i5,
                             highest_seq := (some seq),
                             last_tx_ns := (some tx_ns)
                         })
@@ -3927,38 +4273,45 @@ def sink.SinkSeqState.on_stamped
         self.last_tx_ns raw_rx_gap_ns self.active_session_id wire_session_id
     if b
     then
-      let (rs, cml, wire_session_id1) ←
+      let (i1, rs, cml, wire_session_id1) ←
         match self.active_session_id with
         | none =>
-          ok (self.retired_sessions, self.closing_ledger, wire_session_id)
+          ok (self.closing_ledger_overflow, self.retired_sessions,
+            self.closing_ledger, wire_session_id)
         | some old_sid =>
           do
           let retire ←
             match wire_session_id with
             | none => ok true
             | some in_sid => ok (in_sid != old_sid)
-          let (rs1, cml1) ←
+          let (i2, rs1, cml1) ←
             if retire
             then
               do
               let rs2 ←
                 sink.RetiredSessions.insert self.retired_sessions old_sid
-              let cml2 ←
+              let (dropped, cml2) ←
                 sink.ClosingMissingLedger.transfer_from_window
                   self.closing_ledger old_sid self.missing_window
-              ok (rs2, cml2)
-            else ok (self.retired_sessions, self.closing_ledger)
-          ok (rs1, cml1, wire_session_id)
+              let i3 ←
+                lift (core.num.U64.saturating_add self.closing_ledger_overflow
+                  dropped)
+              ok (i3, rs2, cml2)
+            else
+              ok (self.closing_ledger_overflow, self.retired_sessions,
+                self.closing_ledger)
+          ok (i2, rs1, cml1, wire_session_id)
       let prev_hi ←
         lift (core.option.Option.unwrap_or self.highest_seq 0#u64)
-      let i1 ← lift (core.num.U64.saturating_add self.session_resets 1#u64)
+      let i2 ← lift (core.num.U64.saturating_add self.session_resets 1#u64)
       let mw ← sink.MissingWindow.clear self.missing_window
       ok ((sink.SeqOutcome.SessionReset prev_hi, none),
         {
           self
             with
             received := i,
-            session_resets := i1,
+            session_resets := i2,
+            closing_ledger_overflow := i1,
             highest_seq := (some seq),
             last_tx_ns := (some tx_ns),
             active_session_id := wire_session_id1,
@@ -4013,44 +4366,50 @@ def sink.SinkSeqState.on_stamped
               let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
               if gap <= i4
               then
-                let mw ←
-                  sink.SinkSeqState.on_stamped_loop10 self.missing_window hi
-                    gap 0#u64
+                let (i5, mw) ←
+                  sink.SinkSeqState.on_stamped_loop10
+                    self.missing_window_overflow self.missing_window hi gap
+                    0#u64
                 let tx_gap_ns ←
                   match self.last_tx_ns with
                   | none => ok none
                   | some prev_tx =>
                     do
-                    let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                    ok (some i5)
-                let i5 ← hi + 1#u64
-                let i6 ← seq - 1#u64
-                ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                    let i6 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                    ok (some i6)
+                let i6 ← hi + 1#u64
+                let i7 ← seq - 1#u64
+                ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                   {
                     self
                       with
                       received := i,
                       missing := i3,
+                      missing_window_overflow := i5,
                       highest_seq := (some seq),
                       last_tx_ns := (some tx_ns),
                       missing_window := mw
                   })
               else
+                let i5 ←
+                  lift (core.num.U64.saturating_add
+                    self.missing_window_overflow gap)
                 let tx_gap_ns ←
                   match self.last_tx_ns with
                   | none => ok none
                   | some prev_tx =>
                     do
-                    let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                    ok (some i5)
-                let i5 ← hi + 1#u64
-                let i6 ← seq - 1#u64
-                ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                    let i6 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                    ok (some i6)
+                let i6 ← hi + 1#u64
+                let i7 ← seq - 1#u64
+                ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                   {
                     self
                       with
                       received := i,
                       missing := i3,
+                      missing_window_overflow := i5,
                       highest_seq := (some seq),
                       last_tx_ns := (some tx_ns)
                   })
@@ -4088,44 +4447,49 @@ def sink.SinkSeqState.on_stamped
             let i4 ← lift (UScalar.cast .U64 sink.MISSING_WINDOW_CAP)
             if gap <= i4
             then
-              let mw ←
-                sink.SinkSeqState.on_stamped_loop11 self.missing_window hi gap
-                  0#u64
+              let (i5, mw) ←
+                sink.SinkSeqState.on_stamped_loop11
+                  self.missing_window_overflow self.missing_window hi gap 0#u64
               let tx_gap_ns ←
                 match self.last_tx_ns with
                 | none => ok none
                 | some prev_tx =>
                   do
-                  let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                  ok (some i5)
-              let i5 ← hi + 1#u64
-              let i6 ← seq - 1#u64
-              ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                  let i6 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                  ok (some i6)
+              let i6 ← hi + 1#u64
+              let i7 ← seq - 1#u64
+              ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                 {
                   self
                     with
                     received := i,
                     missing := i3,
+                    missing_window_overflow := i5,
                     highest_seq := (some seq),
                     last_tx_ns := (some tx_ns),
                     missing_window := mw
                 })
             else
+              let i5 ←
+                lift (core.num.U64.saturating_add self.missing_window_overflow
+                  gap)
               let tx_gap_ns ←
                 match self.last_tx_ns with
                 | none => ok none
                 | some prev_tx =>
                   do
-                  let i5 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
-                  ok (some i5)
-              let i5 ← hi + 1#u64
-              let i6 ← seq - 1#u64
-              ok ((sink.SeqOutcome.GapSkipped i5 i6 gap, tx_gap_ns),
+                  let i6 ← lift (core.num.U64.saturating_sub tx_ns prev_tx)
+                  ok (some i6)
+              let i6 ← hi + 1#u64
+              let i7 ← seq - 1#u64
+              ok ((sink.SeqOutcome.GapSkipped i6 i7 gap, tx_gap_ns),
                 {
                   self
                     with
                     received := i,
                     missing := i3,
+                    missing_window_overflow := i5,
                     highest_seq := (some seq),
                     last_tx_ns := (some tx_ns)
                 })
@@ -4155,14 +4519,14 @@ def sink.SinkSeqState.on_stamped
                 })
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::SinkSeqState}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 429:4-431:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 454:4-456:5
     Visibility: public -/
 def sink.SinkSeqState.Insts.CoreDefaultDefault.default
   : Result sink.SinkSeqState := do
   sink.SinkSeqState.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::SinkSeqState}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 428:0-432:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 453:0-457:1 -/
 @[reducible]
 def sink.SinkSeqState.Insts.CoreDefaultDefault : core.default.Default
   sink.SinkSeqState := {
@@ -4170,7 +4534,7 @@ def sink.SinkSeqState.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::BurstTrackerCore}::new]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 462:4-474:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 487:4-499:5
     Visibility: public -/
 def sink.BurstTrackerCore.new : Result sink.BurstTrackerCore := do
   ok
@@ -4187,7 +4551,7 @@ def sink.BurstTrackerCore.new : Result sink.BurstTrackerCore := do
     }
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::BurstTrackerCore}::flush]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 477:4-494:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 502:4-519:5
     Visibility: public -/
 def sink.BurstTrackerCore.flush
   (self : sink.BurstTrackerCore) :
@@ -4215,7 +4579,7 @@ def sink.BurstTrackerCore.flush
   ok (out, self1)
 
 /-- [sprinkler_core::sink::{sprinkler_core::sink::BurstTrackerCore}::observe]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 498:4-533:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 523:4-558:5
     Visibility: public -/
 def sink.BurstTrackerCore.observe
   (self : sink.BurstTrackerCore) (gap_ns : Std.U64) (threshold_ns : Std.U64)
@@ -4257,14 +4621,14 @@ def sink.BurstTrackerCore.observe
     else ok (none, self)
 
 /-- [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::BurstTrackerCore}::default]:
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 537:4-539:5
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 562:4-564:5
     Visibility: public -/
 def sink.BurstTrackerCore.Insts.CoreDefaultDefault.default
   : Result sink.BurstTrackerCore := do
   sink.BurstTrackerCore.new
 
 /-- Trait implementation: [sprinkler_core::sink::{impl core::default::Default for sprinkler_core::sink::BurstTrackerCore}]
-    Source: 'crates/sprinkler-core/src/sink.rs', lines 536:0-540:1 -/
+    Source: 'crates/sprinkler-core/src/sink.rs', lines 561:0-565:1 -/
 @[reducible]
 def sink.BurstTrackerCore.Insts.CoreDefaultDefault : core.default.Default
   sink.BurstTrackerCore := {
