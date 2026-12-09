@@ -12,6 +12,7 @@ use sprinkler::config::{ConfigOverrides, Dscp, PayloadMode, RawConfig, resolve_a
 use sprinkler::net::create_tx_socket;
 use sprinkler::pacer::run_pacer;
 use sprinkler::sink::{SinkOptions, bind_sink_socket, run_sink_on_socket};
+use sprinkler::ui::format_sink_summary_pretty;
 use sprinkler::wire::{encode_stamped, encode_stamped_v2};
 
 #[test]
@@ -931,4 +932,228 @@ fn v1_fallback_multi_session_resets_cleanly_over_udp() {
     assert_eq!(summary.session_resets, 1);
     assert_eq!(summary.stale_session_packets, 0);
     assert_eq!(summary.wire_session_id, None);
+}
+
+#[test]
+fn v2_multi_session_257_delayed_boundary_packets_exposes_overflow_and_correlator_reconciles() {
+    let dir = TempDir::new().expect("tempdir");
+    let event_log_path = dir.path().join("v2-closing-overflow.jsonl");
+    let (sink_sock, sink_addr) =
+        bind_sink_socket("127.0.0.1:0".parse().unwrap()).expect("bind sink");
+
+    let sink_stop = Arc::new(AtomicBool::new(false));
+    let sink_stop_bg = Arc::clone(&sink_stop);
+    let log_clone = event_log_path.clone();
+    let sink_handle = thread::spawn(move || {
+        run_sink_on_socket(
+            sink_sock,
+            SinkOptions {
+                bind: sink_addr,
+                duration: None,
+                expect_interval: Some(Duration::from_millis(4)),
+                expect_bytes: Some(41),
+                expect_stamped: true,
+                long_gap_multiplier: 2.0,
+                max_long_gap_pct: 100.0,
+                max_loss_pct: 100.0,
+                event_log_path: Some(log_clone),
+                multi_session: true,
+            },
+            sink_stop_bg,
+        )
+    });
+
+    let (tx, _) = create_tx_socket("127.0.0.1:0".parse().unwrap(), Dscp::CS1, None).expect("tx");
+    let mut pkt = [0u8; 41];
+    let interval_us: u32 = 4_000;
+    let dscp = Dscp::CS1.codepoint();
+
+    // Send A0, A258, B0 -> 257 missing entries transferred across session switch, overflowing
+    // the 256-entry ClosingMissingLedger by 1 (seq 257).
+    for (sid, seq, tx_ns) in [
+        (101u64, 0u64, 0u64),
+        (101, 258, 258 * 4_000_000),
+        (202, 0, 0),
+    ] {
+        assert!(encode_stamped_v2(
+            &mut pkt,
+            seq,
+            tx_ns,
+            sid,
+            interval_us,
+            dscp
+        ));
+        tx.send_to(&pkt, sink_addr).unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // Send delayed A1..=A257 after the session switch (pacing slightly so loopback stays lossless).
+    for seq in 1u64..=257 {
+        assert!(encode_stamped_v2(
+            &mut pkt,
+            seq,
+            seq * 4_000_000,
+            101,
+            interval_us,
+            dscp
+        ));
+        tx.send_to(&pkt, sink_addr).unwrap();
+        if seq % 16 == 0 {
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    thread::sleep(Duration::from_millis(2));
+
+    // Send B1 to continue session 202.
+    assert!(encode_stamped_v2(
+        &mut pkt,
+        1,
+        4_000_000,
+        202,
+        interval_us,
+        dscp
+    ));
+    tx.send_to(&pkt, sink_addr).unwrap();
+
+    thread::sleep(Duration::from_millis(60));
+    sink_stop.store(true, Ordering::Relaxed);
+    let summary = sink_handle.join().expect("join").expect("sink");
+
+    assert!(summary.passed, "sink failed: {:?}", summary.failures);
+    assert_eq!(summary.received, 261);
+    assert_eq!(summary.session_resets, 1);
+    assert_eq!(summary.stale_session_packets, 257);
+    assert_eq!(summary.missing, 1);
+    assert_eq!(summary.closing_ledger_overflow, 1);
+    assert_eq!(summary.missing_window_overflow, 0);
+    assert!(summary.loss_accounting_provisional);
+    assert_eq!(summary.out_of_order, 0);
+    assert_eq!(summary.wire_session_id, Some(202));
+
+    let human = summary.format_human();
+    assert!(
+        human.contains("[provisional: missing_window_overflow=0, closing_ledger_overflow=1]"),
+        "expected provisional note in format_human: {human}"
+    );
+    let pretty = format_sink_summary_pretty(&summary);
+    assert!(
+        pretty.contains("[provisional]")
+            && pretty.contains("missing_window_overflow=0")
+            && pretty.contains("closing_ledger_overflow=1"),
+        "expected provisional note in format_sink_summary_pretty: {pretty}"
+    );
+
+    let raw = fs::read_to_string(&event_log_path).expect("read event log");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    assert_eq!(lines.len() as u64, summary.event_log_entries.unwrap() + 1);
+
+    let stale_evs: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|v| v["event"].as_str() == Some("stale_session_packet"))
+        .collect();
+    assert_eq!(stale_evs.len(), 257);
+    let recovered_count = stale_evs
+        .iter()
+        .filter(|v| v["recovered_missing"].as_bool() == Some(true))
+        .count();
+    let unrecovered_count = stale_evs
+        .iter()
+        .filter(|v| v["recovered_missing"].as_bool() == Some(false))
+        .count();
+    assert_eq!(recovered_count, 256);
+    assert_eq!(unrecovered_count, 1);
+
+    let summary_line = &lines.last().unwrap()["summary"];
+    assert_eq!(summary_line["closing_ledger_overflow"].as_u64(), Some(1));
+    assert_eq!(summary_line["missing_window_overflow"].as_u64(), Some(0));
+    assert_eq!(
+        summary_line["loss_accounting_provisional"].as_bool(),
+        Some(true)
+    );
+
+    // Verify tools/correlate.py reconciles all 257 delayed boundary packets on the real UDP log
+    // (including A257 whose live recovered_missing=false due to the 256-entry cap) in BOTH
+    // legacy UTC mode and sequence-matched mode.
+    let correlate_py = format!("{}/../../tools/correlate.py", env!("CARGO_MANIFEST_DIR"));
+    let utc_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--event-log",
+            event_log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py utc mode");
+    assert!(
+        utc_out.status.success(),
+        "correlate.py utc mode failed: {}",
+        String::from_utf8_lossy(&utc_out.stderr)
+    );
+    let utc_corr: serde_json::Value =
+        serde_json::from_slice(&utc_out.stdout).expect("parse utc correlate json");
+    assert_eq!(utc_corr["rx_unrecovered_missing_pkts"].as_u64(), Some(0));
+    assert_eq!(utc_corr["unrecovered_missing_pkts"].as_u64(), Some(0));
+    assert_eq!(utc_corr["reconciled_missing_pkts"].as_u64(), Some(257));
+    assert_eq!(
+        utc_corr["live_ledger_overflow_detected"].as_bool(),
+        Some(true)
+    );
+
+    // Sequence-matched mode with a matching 261-packet TX log.
+    let tx_log_path = dir.path().join("v2-closing-overflow-tx.jsonl");
+    let base_ns: u64 = 1_765_300_000_000_000_000;
+    let mut tx_lines: Vec<String> = Vec::with_capacity(262);
+    for seq in 0u64..=258 {
+        let sched = base_ns + seq * 4_000_000;
+        tx_lines.push(format!(
+            r#"{{"seq":{seq},"session_id":101,"scheduled_unix_ns":{sched},"actual_unix_ns":{},"send_late_us":10}}"#,
+            sched + 10_000
+        ));
+    }
+    for seq in 0u64..=1 {
+        let sched = base_ns + (259 + seq) * 4_000_000;
+        tx_lines.push(format!(
+            r#"{{"seq":{seq},"session_id":202,"scheduled_unix_ns":{sched},"actual_unix_ns":{},"send_late_us":10}}"#,
+            sched + 10_000
+        ));
+    }
+    tx_lines.push(r#"{"summary":{"interval_us":4000.0,"packets_sent":261}}"#.to_string());
+    fs::write(&tx_log_path, tx_lines.join("\n") + "\n").expect("write tx log");
+
+    let seq_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--tx-log",
+            tx_log_path.to_str().unwrap(),
+            "--rx-log",
+            event_log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py seq mode");
+    assert!(
+        seq_out.status.success(),
+        "correlate.py seq mode failed: {}",
+        String::from_utf8_lossy(&seq_out.stderr)
+    );
+    let seq_corr: serde_json::Value =
+        serde_json::from_slice(&seq_out.stdout).expect("parse seq correlate json");
+    assert_eq!(seq_corr["reconciled_missing_pkts"].as_u64(), Some(257));
+    assert_eq!(seq_corr["unrecovered_missing_pkts"].as_u64(), Some(0));
+    assert_eq!(
+        seq_corr["live_ledger_overflow_detected"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        seq_corr["attribution_counts"]["WireLossH4"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        seq_corr["attribution_counts"]["RecoveredReorder"].as_u64(),
+        Some(1)
+    );
 }

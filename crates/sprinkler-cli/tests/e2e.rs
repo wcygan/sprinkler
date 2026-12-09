@@ -1294,7 +1294,15 @@ fn tx_log_streams_every_packet_and_correlates_with_sink_loopback() {
         String::from_utf8_lossy(&corr_md_out.stderr)
     );
     let md = String::from_utf8_lossy(&corr_md_out.stdout);
-    assert!(md.contains("WireBurstH3") && md.contains("WireLossH4") && md.contains("RxSocketDrop"));
+    assert!(
+        md.contains("WireBurstH3")
+            && md.contains("WireLossH4")
+            && md.contains("RxSocketDrop")
+            && md.contains("ClockStep")
+            && md.contains("UnmatchedTx")
+            && md.contains("RecoveredReorder")
+            && md.contains("UnverifiedRxGap")
+    );
 }
 
 #[test]
@@ -1390,6 +1398,10 @@ fn correlate_py_synthetic_fault_injection_covers_all_six_classes() {
     assert_eq!(counts["RxSocketDrop"].as_u64(), Some(1));
     assert_eq!(counts["WireBurstH3"].as_u64(), Some(1));
     assert_eq!(counts["WireLossH4"].as_u64(), Some(2));
+    assert_eq!(counts["ClockStep"].as_u64(), Some(0));
+    assert_eq!(counts["UnmatchedTx"].as_u64(), Some(0));
+    assert_eq!(counts["RecoveredReorder"].as_u64(), Some(0));
+    assert_eq!(counts["UnverifiedRxGap"].as_u64(), Some(0));
 
     // Also verify backwards-compatible legacy UTC mode (--rx-events alias).
     let legacy_out = Command::new("python3")
@@ -1410,6 +1422,145 @@ fn correlate_py_synthetic_fault_injection_covers_all_six_classes() {
         serde_json::from_slice(&legacy_out.stdout).expect("legacy json");
     assert_eq!(legacy["rx_missing_events"].as_u64(), Some(1));
     assert_eq!(legacy["rx_burst_count"].as_u64(), Some(1));
+}
+
+#[test]
+fn correlate_py_hardened_classes_block_clock_step_unmatched_unverified_and_recovered() {
+    let dir = TempDir::new().expect("tempdir");
+    let tx_log_path = dir.path().join("hardened-tx.jsonl");
+    let rx_log_path = dir.path().join("hardened-rx.jsonl");
+    let stalls_path = dir.path().join("hardened-stalls.jsonl");
+
+    let sid: u64 = 101;
+    let base_ns: u64 = 1_765_400_000_000_000_000;
+    let interval_ns: u64 = 2_500_000;
+
+    let mut tx_lines = Vec::new();
+    for seq in 0..40u64 {
+        let sched = base_ns + seq * interval_ns;
+        tx_lines.push(format!(
+            r#"{{"seq":{seq},"session_id":{sid},"scheduled_unix_ns":{sched},"actual_unix_ns":{},"send_late_us":15,"payload_bytes":41,"dscp":8}}"#,
+            sched + 15_000
+        ));
+    }
+    tx_lines.push(format!(
+        r#"{{"summary":{{"session_id":{sid},"interval_us":2500.0,"packets_sent":40}}}}"#
+    ));
+    fs::write(&tx_log_path, tx_lines.join("\n") + "\n").expect("write hardened tx");
+
+    // 1. ClockStep (seq 10: 50ms app gap + attribution=clock_step)
+    // 2. UnverifiedRxGap (seq 15: 50ms app gap, no kernel gap, no burst)
+    // 3. UnmatchedTx (seq 99: absent from TX log, even with kernel_rx_gap_us=50000)
+    // 4. RecoveredReorder (missing_seq 20..=20 + late_recovery seq 20)
+    let t10 = base_ns + 10 * interval_ns;
+    let t15 = base_ns + 15 * interval_ns;
+    let t20 = base_ns + 21 * interval_ns;
+    let t99 = base_ns + 99 * interval_ns;
+    let rx_lines = [
+        format!(
+            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":10,"unix_ns":{t10},"userspace_rx_unix_ns":{t10},"rx_gap_us":50000.0,"tx_gap_us":2500.0,"rx_queue_delay_us":1000.0,"rx_socket_drops":0,"attribution":"clock_step"}}"#
+        ),
+        format!(
+            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":15,"unix_ns":{t15},"userspace_rx_unix_ns":{t15},"rx_gap_us":50000.0,"tx_gap_us":2500.0,"rx_queue_delay_us":1000.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
+        ),
+        format!(
+            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":99,"unix_ns":{t99},"userspace_rx_unix_ns":{t99},"rx_gap_us":50000.0,"kernel_rx_gap_us":50000.0,"tx_gap_us":2500.0,"rx_queue_delay_us":50.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
+        ),
+        format!(
+            r#"{{"event":"missing_seq","wire_session_id":{sid},"seq":21,"from_seq":20,"to_seq":20,"missing_count":1,"unix_ns":{t20},"rx_socket_drops":0,"attribution":"wire_loss"}}"#
+        ),
+        format!(
+            r#"{{"event":"late_recovery","wire_session_id":{sid},"seq":20,"unix_ns":{},"recovered_missing":true,"rx_socket_drops":0,"attribution":"on_time"}}"#,
+            t20 + 1_000_000
+        ),
+    ];
+    fs::write(&rx_log_path, rx_lines.join("\n") + "\n").expect("write hardened rx");
+
+    let stall_lines = [
+        format!(
+            r#"{{"start_unix_ns":{t10},"end_unix_ns":{},"peak_ms":50.0}}"#,
+            t10 + 1_000_000
+        ),
+        format!(
+            r#"{{"start_unix_ns":{t15},"end_unix_ns":{},"peak_ms":50.0}}"#,
+            t15 + 1_000_000
+        ),
+        format!(
+            r#"{{"start_unix_ns":{t20},"end_unix_ns":{},"peak_ms":45.0}}"#,
+            t20 + 1_000_000
+        ),
+    ];
+    fs::write(&stalls_path, stall_lines.join("\n") + "\n").expect("write hardened stalls");
+
+    let correlate_py = format!("{}/../../tools/correlate.py", env!("CARGO_MANIFEST_DIR"));
+    let seq_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--tx-log",
+            tx_log_path.to_str().unwrap(),
+            "--rx-log",
+            rx_log_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py hardened seq");
+    assert!(
+        seq_out.status.success(),
+        "correlate.py hardened seq failed: {}",
+        String::from_utf8_lossy(&seq_out.stderr)
+    );
+    let seq_json: serde_json::Value =
+        serde_json::from_slice(&seq_out.stdout).expect("parse hardened seq json");
+    let counts = &seq_json["attribution_counts"];
+    assert_eq!(counts["ClockStep"].as_u64(), Some(1));
+    assert_eq!(counts["UnverifiedRxGap"].as_u64(), Some(1));
+    assert_eq!(counts["UnmatchedTx"].as_u64(), Some(1));
+    assert_eq!(counts["RecoveredReorder"].as_u64(), Some(1));
+    assert_eq!(counts["WireBurstH3"].as_u64(), Some(0));
+    assert_eq!(counts["WireLossH4"].as_u64(), Some(0));
+    assert_eq!(seq_json["reconciled_missing_pkts"].as_u64(), Some(1));
+    assert_eq!(seq_json["unrecovered_missing_pkts"].as_u64(), Some(0));
+
+    let utc_out = Command::new("python3")
+        .args([
+            &correlate_py,
+            "--rx-events",
+            rx_log_path.to_str().unwrap(),
+            "--stalls",
+            stalls_path.to_str().unwrap(),
+            "--pad-ms",
+            "5",
+            "--json",
+        ])
+        .output()
+        .expect("run correlate.py hardened utc");
+    assert!(
+        utc_out.status.success(),
+        "correlate.py hardened utc failed: {}",
+        String::from_utf8_lossy(&utc_out.stderr)
+    );
+    let utc_json: serde_json::Value =
+        serde_json::from_slice(&utc_out.stdout).expect("parse hardened utc json");
+    assert_eq!(utc_json["rx_unrecovered_missing_pkts"].as_u64(), Some(0));
+    assert_eq!(utc_json["rx_recovered_missing_pkts"].as_u64(), Some(1));
+    assert_eq!(
+        utc_json["rx_long_gap_breakdown"]["clock_step"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        utc_json["rx_long_gap_breakdown"]["unverified_rx_gap"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        utc_json["rx_long_gap_breakdown"]["zero_loss_network_hold"].as_u64(),
+        Some(1)
+    );
+    let sc = &utc_json["stall_classifications"];
+    assert_eq!(sc["clock_step_artifact"].as_u64(), Some(1));
+    assert_eq!(sc["unverified_rx_gap"].as_u64(), Some(1));
+    assert_eq!(sc["recovered_reorder"].as_u64(), Some(1));
+    assert_eq!(sc["path_drop_with_loss"].as_u64(), Some(0));
+    assert_eq!(sc["zero_loss_hold_or_burst"].as_u64(), Some(0));
 }
 
 #[test]

@@ -295,6 +295,9 @@ pub struct SinkSummary {
     pub loss_pct: f64,
     pub session_resets: u64,
     pub stale_session_packets: u64,
+    pub missing_window_overflow: u64,
+    pub closing_ledger_overflow: u64,
+    pub loss_accounting_provisional: bool,
     pub event_log_entries: Option<u64>,
     pub passed: bool,
     pub failures: Vec<String>,
@@ -303,8 +306,16 @@ pub struct SinkSummary {
 impl SinkSummary {
     pub fn format_human(&self) -> String {
         let status = if self.passed { "PASS" } else { "FAIL" };
+        let provisional_note = if self.loss_accounting_provisional {
+            format!(
+                " [provisional: missing_window_overflow={}, closing_ledger_overflow={}]",
+                self.missing_window_overflow, self.closing_ledger_overflow
+            )
+        } else {
+            String::new()
+        };
         let mut out = format!(
-            "sink [{status}] bind={bind} started={started}: received={recv}, missing={miss} ({loss:.3}%), out_of_order={ooo}, size_mismatches={sm}, invalid_magic={im}, stale_session_packets={ssp}\n\
+            "sink [{status}] bind={bind} started={started}: received={recv}, missing={miss} ({loss:.3}%){prov}, out_of_order={ooo}, size_mismatches={sm}, invalid_magic={im}, stale_session_packets={ssp}\n\
              tx_gap_us: p50={tx50:.1}, p99={tx99:.1}, p999={tx999:.1}, max={txmax:.1}\n\
              rx_gap_us: p50={rx50:.1}, p99={rx99:.1}, p999={rx999:.1}, max={rxmax:.1}, rx_long_gaps={rxl} ({rxlp:.3}%)\n\
              rx_queue_delay_us ({kts}, {ktp}/{recv} pkts): p50={qd50:.1}, p99={qd99:.1}, p999={qd999:.1}, max={qdmax:.1}, rx_socket_drops={drops}\n\
@@ -314,6 +325,7 @@ impl SinkSummary {
             recv = self.received,
             miss = self.missing,
             loss = self.loss_pct,
+            prov = provisional_note,
             ooo = self.out_of_order,
             sm = self.size_mismatches,
             im = self.invalid_magic,
@@ -1251,6 +1263,9 @@ pub fn run_sink_on_socket_with_stats(
     let invalid_magic = seq_state.invalid_magic;
     let session_resets = seq_state.session_resets;
     let stale_session_packets = seq_state.stale_session_packets;
+    let missing_window_overflow = seq_state.missing_window_overflow;
+    let closing_ledger_overflow = seq_state.closing_ledger_overflow;
+    let loss_accounting_provisional = seq_state.loss_accounting_provisional();
 
     let cpu_end_ns = thread_cpu_time_ns();
     let elapsed = start.elapsed();
@@ -1367,6 +1382,9 @@ pub fn run_sink_on_socket_with_stats(
         loss_pct,
         session_resets,
         stale_session_packets,
+        missing_window_overflow,
+        closing_ledger_overflow,
+        loss_accounting_provisional,
         event_log_entries: None,
         passed: failures.is_empty(),
         failures,

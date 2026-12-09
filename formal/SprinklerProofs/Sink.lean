@@ -5,13 +5,15 @@ import SprinklerCore
 # Verified Sink State-Machine Proofs (against Aeneas-extracted `sprinkler_core::sink`)
 
 Proves panic-freedom, `MissingWindow` capacity bounds, `ClosingMissingLedger`
-capacity bounds, membership-exact swap-remove, and window-transfer semantics,
-`RetiredSessions` ring-buffer invariants and membership soundness, v2
-`wire_session_id` reset characterization, v2 session switching at any sequence
-number, delayed retired-session straggler immunity and closing-session missing
-recovery, same-session non-reset guarantees, `on_invalid_magic` accounting,
-in-order sequence progression, legacy `--multi-session` reset behavior, large
-gap-skip handling, and `BurstTrackerCore` semantics directly on the Rust MIR
+capacity bounds, membership-exact swap-remove, and window-transfer overflow
+semantics, `RetiredSessions` ring-buffer invariants and membership soundness,
+`loss_accounting_provisional` exact characterization, v2 `wire_session_id`
+reset characterization, v2 session switching at any sequence number (including
+exact closing-ledger overflow recording), delayed retired-session straggler
+immunity and closing-session missing recovery, same-session non-reset
+guarantees, `on_invalid_magic` accounting, in-order sequence progression,
+legacy `--multi-session` reset behavior, incremental and large gap-skip
+overflow accounting, and `BurstTrackerCore` semantics directly on the Rust MIR
 extracted from `crates/sprinkler-core/src/sink.rs`.
 -/
 
@@ -33,15 +35,37 @@ private theorem array_getElem_eq_getElem! {n : Std.Usize} (a : Array Std.U64 n)
   simp only [Array.getElem!_Nat_eq, List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem h,
     Option.getD_some]
 
+private theorem u64_saturating_add_val (a b : Std.U64) :
+    (a.saturating_add b).val = min U64.max (a.val + b.val) := by
+  simp only [UScalar.saturating_add, UScalar.val, BitVec.toNat_ofNat, UScalar.max]
+  have h2 : 2 ^ UScalarTy.U64.numBits = 18446744073709551616 := rfl
+  have hmax : U64.max = 18446744073709551615 := by scalar_tac
+  have ha : a.bv.toNat ≤ 18446744073709551615 := by have := a.bv.isLt; omega
+  have hb : b.bv.toNat ≤ 18446744073709551615 := by have := b.bv.isLt; omega
+  rw [h2, hmax]
+  omega
+
 @[step]
 theorem missing_window_insert_spec (mw : sink.MissingWindow) (seq : Std.U64)
     (hinv : mw.len.val ≤ 1024) :
     sink.MissingWindow.insert mw seq ⦃ (inserted, mw') =>
       mw'.len.val ≤ 1024 ∧
-      (inserted = true ↔ mw.len.val < 1024) ⦄ := by
+      (inserted = true ↔ mw.len.val < 1024) ∧
+      (inserted = true → mw'.len.val = mw.len.val + 1) ∧
+      (inserted = false → mw' = mw) ⦄ := by
   unfold sink.MissingWindow.insert
   simp only [sink.MISSING_WINDOW_CAP]
-  step*
+  by_cases hlt : mw.len < 1024#usize
+  · simp only [hlt, ↓reduceIte]
+    have hlt_val : mw.len.val < 1024 := by scalar_tac
+    step as ⟨_, _⟩
+    step as ⟨len1, hlen1⟩
+    exact ⟨by omega, ⟨fun _ => hlt_val, fun _ => trivial⟩, fun _ => by omega,
+      fun h => Bool.noConfusion h⟩
+  · simp only [hlt, ↓reduceIte, WP.spec_ok]
+    have hge : ¬ mw.len.val < 1024 := by scalar_tac
+    exact ⟨hinv, ⟨fun h => Bool.noConfusion h, fun h => absurd h hge⟩,
+      fun h => Bool.noConfusion h, fun _ => rfl⟩
 
 @[step]
 theorem missing_window_clear_spec (mw : sink.MissingWindow) :
@@ -242,10 +266,13 @@ theorem closing_ledger_remove_spec (cl : sink.ClosingMissingLedger) (sid seq : S
 
 private theorem closing_ledger_transfer_panic_free
     (cl : sink.ClosingMissingLedger) (sid : Std.U64) (mw : sink.MissingWindow) :
-    sink.ClosingMissingLedger.transfer_from_window cl sid mw ⦃ cl' =>
+    sink.ClosingMissingLedger.transfer_from_window cl sid mw ⦃ (overflow, cl') =>
       cl.len.val ≤ 256 →
         cl'.len.val ≤ 256 ∧
         cl'.len.val = min 256 (cl.len.val + min mw.len.val 1024) ∧
+        overflow.val =
+          cl.len.val + min mw.len.val 1024 - min 256 (cl.len.val + min mw.len.val 1024) ∧
+        (overflow.val > 0 ↔ cl.len.val + min mw.len.val 1024 > 256) ∧
         (∀ j : Nat, j < cl.len.val →
           cl'.sids[j]! = cl.sids[j]! ∧ cl'.seqs[j]! = cl.seqs[j]!) ∧
         (∀ j : Nat, j < min mw.len.val 1024 → cl.len.val + j < 256 →
@@ -253,25 +280,29 @@ private theorem closing_ledger_transfer_panic_free
   unfold sink.ClosingMissingLedger.transfer_from_window
     sink.ClosingMissingLedger.transfer_from_window_loop
   apply loop.spec_decr_nat
-    (measure := fun (s : sink.ClosingMissingLedger × Std.Usize) =>
-      min mw.len.val 1024 - s.2.val)
-    (inv := fun (s : sink.ClosingMissingLedger × Std.Usize) =>
-      s.2.val ≤ min mw.len.val 1024 ∧
+    (measure := fun (s : sink.ClosingMissingLedger × Std.Usize × Std.U64) =>
+      min mw.len.val 1024 - s.2.1.val)
+    (inv := fun (s : sink.ClosingMissingLedger × Std.Usize × Std.U64) =>
+      s.2.1.val ≤ min mw.len.val 1024 ∧
       (cl.len.val ≤ 256 →
-        s.1.len.val = min 256 (cl.len.val + s.2.val) ∧
+        s.1.len.val = min 256 (cl.len.val + s.2.1.val) ∧
+        s.2.2.val = cl.len.val + s.2.1.val - min 256 (cl.len.val + s.2.1.val) ∧
         (∀ j : Nat, j < cl.len.val →
           s.1.sids[j]! = cl.sids[j]! ∧ s.1.seqs[j]! = cl.seqs[j]!) ∧
-        (∀ j : Nat, j < s.2.val → cl.len.val + j < 256 →
+        (∀ j : Nat, j < s.2.1.val → cl.len.val + j < 256 →
           s.1.sids[cl.len.val + j]! = sid ∧ s.1.seqs[cl.len.val + j]! = mw.seqs[j]!)))
-    (post := fun (cl' : sink.ClosingMissingLedger) =>
+    (post := fun (r : Std.U64 × sink.ClosingMissingLedger) =>
       cl.len.val ≤ 256 →
-        cl'.len.val ≤ 256 ∧
-        cl'.len.val = min 256 (cl.len.val + min mw.len.val 1024) ∧
+        r.2.len.val ≤ 256 ∧
+        r.2.len.val = min 256 (cl.len.val + min mw.len.val 1024) ∧
+        r.1.val =
+          cl.len.val + min mw.len.val 1024 - min 256 (cl.len.val + min mw.len.val 1024) ∧
+        (r.1.val > 0 ↔ cl.len.val + min mw.len.val 1024 > 256) ∧
         (∀ j : Nat, j < cl.len.val →
-          cl'.sids[j]! = cl.sids[j]! ∧ cl'.seqs[j]! = cl.seqs[j]!) ∧
+          r.2.sids[j]! = cl.sids[j]! ∧ r.2.seqs[j]! = cl.seqs[j]!) ∧
         (∀ j : Nat, j < min mw.len.val 1024 → cl.len.val + j < 256 →
-          cl'.sids[cl.len.val + j]! = sid ∧ cl'.seqs[cl.len.val + j]! = mw.seqs[j]!))
-  · intro ⟨cl1, k⟩ ⟨hk_le, hcl1⟩
+          r.2.sids[cl.len.val + j]! = sid ∧ r.2.seqs[cl.len.val + j]! = mw.seqs[j]!))
+  · intro ⟨cl1, k, ov⟩ ⟨hk_le, hcl1⟩
     dsimp only at hk_le hcl1 ⊢
     unfold sink.ClosingMissingLedger.transfer_from_window_loop.body
     simp only [sink.MISSING_WINDOW_CAP]
@@ -287,21 +318,30 @@ private theorem closing_ledger_transfer_panic_free
         have hseq_eq : seq = mw.seqs[k.val]! := by
           rw [hseq, array_getElem_eq_getElem! mw.seqs k.val hk_bound]
         step with closing_ledger_insert_panic_free as ⟨ins, cl2, hins_iff, _, hins_t, hins_f⟩
-        step as ⟨k1, hk1⟩
-        refine ⟨by omega, ?_, by omega⟩
-        intro hcl_le
-        obtain ⟨hcl1_len, hcl1_orig, hcl1_copied⟩ := hcl1 hcl_le
         cases ins
-        · have hcl1_ge : ¬ cl1.len.val < 256 := fun h => Bool.noConfusion (hins_iff.mpr h)
+        · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_add, bind_ok]
+          step as ⟨k1, hk1⟩
+          refine ⟨by omega, ?_, by omega⟩
+          intro hcl_le
+          obtain ⟨hcl1_len, hov_eq, hcl1_orig, hcl1_copied⟩ := hcl1 hcl_le
+          have hcl1_ge : ¬ cl1.len.val < 256 := fun h => Bool.noConfusion (hins_iff.mpr h)
           have hcl2_eq : cl2 = cl1 := hins_f rfl
           subst hcl2_eq
-          refine ⟨by omega, hcl1_orig, ?_⟩
+          have hov_sat := u64_saturating_add_val ov 1#u64
+          have h1v : (1#u64).val = 1 := by scalar_tac
+          have hmax : U64.max = 18446744073709551615 := by scalar_tac
+          refine ⟨by omega, by omega, hcl1_orig, ?_⟩
           intro j hj hfit
           exact hcl1_copied j (by omega) hfit
-        · have hcl1_lt : cl1.len.val < 256 := hins_iff.mp rfl
+        · simp only [↓reduceIte, bind_ok]
+          step as ⟨k1, hk1⟩
+          refine ⟨by omega, ?_, by omega⟩
+          intro hcl_le
+          obtain ⟨hcl1_len, hov_eq, hcl1_orig, hcl1_copied⟩ := hcl1 hcl_le
+          have hcl1_lt : cl1.len.val < 256 := hins_iff.mp rfl
           obtain ⟨hcl2_len, hcl2_sid, hcl2_seq, hcl2_pres⟩ := hins_t rfl
           have hcl1_val : cl1.len.val = cl.len.val + k.val := by omega
-          refine ⟨by omega, ?_, ?_⟩
+          refine ⟨by omega, by omega, ?_, ?_⟩
           · intro j hj
             obtain ⟨hs1, hq1⟩ := hcl1_orig j hj
             obtain ⟨hs2, hq2⟩ := hcl2_pres j (by omega)
@@ -319,40 +359,57 @@ private theorem closing_ledger_transfer_panic_free
         have hk_ge_cap : ¬ k.val < 1024 := by scalar_tac
         have hk_eq : k.val = min mw.len.val 1024 := by omega
         intro hcl_le
-        obtain ⟨h1, h2, h3⟩ := hcl1 hcl_le
-        rw [hk_eq] at h1 h3
-        exact ⟨by omega, h1, h2, h3⟩
+        obtain ⟨h1, hov_eq, h2, h3⟩ := hcl1 hcl_le
+        rw [hk_eq] at h1 hov_eq h3
+        exact ⟨by omega, h1, hov_eq, by omega, h2, h3⟩
     · simp only [hlt_len, ↓reduceIte, WP.spec_ok]
       have hk_ge_len : ¬ k.val < mw.len.val := by scalar_tac
       have hk_eq : k.val = min mw.len.val 1024 := by omega
       intro hcl_le
-      obtain ⟨h1, h2, h3⟩ := hcl1 hcl_le
-      rw [hk_eq] at h1 h3
-      exact ⟨by omega, h1, h2, h3⟩
+      obtain ⟨h1, hov_eq, h2, h3⟩ := hcl1 hcl_le
+      rw [hk_eq] at h1 hov_eq h3
+      exact ⟨by omega, h1, hov_eq, by omega, h2, h3⟩
   · refine ⟨by scalar_tac, ?_⟩
     intro hcl_le
-    refine ⟨by scalar_tac, fun _ _ => ⟨rfl, rfl⟩, fun _ hj => by scalar_tac⟩
+    refine ⟨by scalar_tac, by scalar_tac, fun _ _ => ⟨rfl, rfl⟩, fun _ hj => by scalar_tac⟩
 
 /-- `ClosingMissingLedger.transfer_from_window` never panics under
     `cl.len.val ≤ 256 ∧ mw.len.val ≤ 1024`, preserves `cl'.len.val ≤ 256`,
-    retains prior ledger entries, and appends window entries under `sid` up to cap 256. -/
+    computes exact post-transfer length `min 256 (cl.len.val + mw.len.val)` and exact
+    dropped overflow count `cl.len.val + mw.len.val - min 256 (cl.len.val + mw.len.val)`
+    (positive iff `cl.len.val + mw.len.val > 256`), retains prior ledger entries, and
+    appends window entries under `sid` up to cap 256. -/
 @[step]
 theorem closing_ledger_transfer_spec (cl : sink.ClosingMissingLedger) (sid : Std.U64)
     (mw : sink.MissingWindow)
     (hcl : cl.len.val ≤ 256)
     (hmw : mw.len.val ≤ 1024) :
-    sink.ClosingMissingLedger.transfer_from_window cl sid mw ⦃ cl' =>
+    sink.ClosingMissingLedger.transfer_from_window cl sid mw ⦃ (overflow, cl') =>
       cl'.len.val ≤ 256 ∧
       cl'.len.val = min 256 (cl.len.val + mw.len.val) ∧
+      overflow.val = cl.len.val + mw.len.val - min 256 (cl.len.val + mw.len.val) ∧
+      (overflow.val > 0 ↔ cl.len.val + mw.len.val > 256) ∧
       (∀ j : Nat, j < cl.len.val →
         cl'.sids[j]! = cl.sids[j]! ∧ cl'.seqs[j]! = cl.seqs[j]!) ∧
       (∀ j : Nat, j < mw.len.val → cl.len.val + j < 256 →
         cl'.sids[cl.len.val + j]! = sid ∧ cl'.seqs[cl.len.val + j]! = mw.seqs[j]!) ⦄ := by
   have hmin : min mw.len.val 1024 = mw.len.val := Nat.min_eq_left hmw
-  exact WP.spec_mono (closing_ledger_transfer_panic_free cl sid mw) fun cl' hp => by
-    obtain ⟨h1, h2, h3, h4⟩ := hp hcl
-    rw [hmin] at h2 h4
-    exact ⟨h1, h2, h3, h4⟩
+  exact WP.spec_mono (closing_ledger_transfer_panic_free cl sid mw) fun (_, _) hp => by
+    obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hp hcl
+    rw [hmin] at h2 h3 h4 h6
+    exact ⟨h1, h2, h3, h4, h5, h6⟩
+
+/-- Concrete overflow boundary witness: transferring a 257-entry `MissingWindow` into an
+    empty `ClosingMissingLedger` saturates the 256-entry ledger and returns exact
+    `overflow.val = 1`. -/
+theorem closing_ledger_overflow_exact_257 (cl : sink.ClosingMissingLedger) (sid : Std.U64)
+    (mw : sink.MissingWindow)
+    (hcl : cl.len.val = 0)
+    (hmw : mw.len.val = 257) :
+    sink.ClosingMissingLedger.transfer_from_window cl sid mw ⦃ (overflow, cl') =>
+      overflow.val = 1 ∧ cl'.len.val = 256 ⦄ := by
+  exact WP.spec_mono (closing_ledger_transfer_spec cl sid mw (by omega) (by omega))
+    fun (_, _) ⟨_, hlen, hov, _, _, _⟩ => ⟨by omega, by omega⟩
 
 /-- `RetiredSessions.contains` never panics under `rs.len.val ≤ 16` and returns `true`
     if and only if `sid` is stored in `rs.ids` at some index `< rs.len.val`. -/
@@ -494,6 +551,36 @@ theorem should_reset_session_v2_spec
         | some w =>
           simp [WP.spec_ok, bne_iff_ne]
 
+/-- `SinkSeqState.loss_accounting_provisional` never panics and returns `true` if and
+    only if either `missing_window_overflow` or `closing_ledger_overflow` is positive. -/
+@[step]
+theorem loss_accounting_provisional_spec (st : sink.SinkSeqState) :
+    sink.SinkSeqState.loss_accounting_provisional st ⦃ b =>
+      b = true ↔
+        st.missing_window_overflow.val > 0 ∨ st.closing_ledger_overflow.val > 0 ⦄ := by
+  unfold sink.SinkSeqState.loss_accounting_provisional
+  by_cases hmw : st.missing_window_overflow > 0#u64
+  · simp only [hmw, ↓reduceIte, WP.spec_ok]
+    have hmw_pos : st.missing_window_overflow.val > 0 := by scalar_tac
+    exact ⟨fun _ => Or.inl hmw_pos, fun _ => trivial⟩
+  · simp only [hmw, ↓reduceIte, WP.spec_ok]
+    have hmw_zero : ¬ st.missing_window_overflow.val > 0 := by scalar_tac
+    constructor
+    · intro hcl
+      have hcl_gt : st.closing_ledger_overflow > 0#u64 := of_decide_eq_true hcl
+      exact Or.inr (by scalar_tac)
+    · rintro (hmw_pos | hcl_pos)
+      · exact absurd hmw_pos hmw_zero
+      · exact decide_eq_true (by scalar_tac)
+
+private theorem loss_accounting_provisional_eq_ok_true (st : sink.SinkSeqState)
+    (hov : st.missing_window_overflow.val > 0 ∨ st.closing_ledger_overflow.val > 0) :
+    sink.SinkSeqState.loss_accounting_provisional st = ok true := by
+  obtain ⟨b, hb_eq, hb_iff⟩ := spec_implies_exists_ok (loss_accounting_provisional_spec st)
+  have hb_true : b = true := hb_iff.mpr hov
+  subst hb_true
+  exact hb_eq
+
 theorem on_invalid_magic_spec (st : sink.SinkSeqState) :
     sink.SinkSeqState.on_invalid_magic st ⦃ st' =>
       st'.received = st.received.saturating_add 1#u64 ∧
@@ -580,7 +667,9 @@ theorem on_stamped_multi_session_reset (st : sink.SinkSeqState) (hi tx_ns : Std.
   | some old_sid =>
     simp only [↓reduceIte, bind_ok]
     step as ⟨rs', hrs_len, hrs_slot, _, _⟩
-    step with closing_ledger_transfer_panic_free as ⟨cl', hcl'⟩
+    step with closing_ledger_transfer_panic_free as ⟨res, hcl'⟩
+    rcases res with ⟨dropped, cl'⟩
+    dsimp only at hcl' ⊢
     step as ⟨mw', hmw'⟩
     exact ⟨hmw', hrs_len, hrs_slot, fun h => (hcl' h).1⟩
 
@@ -589,8 +678,10 @@ theorem on_stamped_multi_session_reset (st : sink.SinkSeqState) (hi tx_ns : Std.
     `on_stamped` resets cleanly to `sid2` for **any** `seq` (including `seq = 1` or
     `seq ≤ hi`), **any** previous `hi` (including `hi < 64`), and **any** `raw_rx_gap_ns`,
     retires `sid1`, transfers pending `missing_window` entries into `closing_ledger` under
-    `sid1`, clears `missing_window`, and preserves `retired_sessions` and `closing_ledger`
-    bounds without corrupting `out_of_order`, `missing`, or `stale_session_packets`. -/
+    `sid1`, records any dropped transfer entries in `closing_ledger_overflow`, clears
+    `missing_window`, and preserves `retired_sessions` and `closing_ledger` bounds without
+    corrupting `out_of_order`, `missing`, `missing_window_overflow`, or
+    `stale_session_packets`. -/
 theorem on_stamped_v2_session_switch_resets_any_seq
     (st : sink.SinkSeqState) (hi seq tx_ns sid1 sid2 : Std.U64)
     (raw_rx_gap_ns : Option Std.U64)
@@ -613,11 +704,18 @@ theorem on_stamped_v2_session_switch_resets_any_seq
       st'.out_of_order = st.out_of_order ∧
       st'.missing = st.missing ∧
       st'.stale_session_packets = st.stale_session_packets ∧
+      st'.missing_window_overflow = st.missing_window_overflow ∧
       st'.retired_sessions.len.val ≤ 16 ∧
       st'.retired_sessions.next_slot.val < 16 ∧
       sink.RetiredSessions.contains st'.retired_sessions sid1 = ok true ∧
       (st.closing_ledger.len.val ≤ 256 →
         st'.closing_ledger.len.val ≤ 256 ∧
+        st'.closing_ledger.len.val =
+          min 256 (st.closing_ledger.len.val + min st.missing_window.len.val 1024) ∧
+        st'.closing_ledger_overflow.val =
+          min U64.max (st.closing_ledger_overflow.val +
+            (st.closing_ledger.len.val + min st.missing_window.len.val 1024 -
+              min 256 (st.closing_ledger.len.val + min st.missing_window.len.val 1024))) ∧
         (∀ j : Nat, j < min st.missing_window.len.val 1024 →
           st.closing_ledger.len.val + j < 256 →
           st'.closing_ledger.sids[st.closing_ledger.len.val + j]! = sid1 ∧
@@ -628,9 +726,67 @@ theorem on_stamped_v2_session_switch_resets_any_seq
   simp only [hhi, hactive, hbne21, hbne12, hnot_retired, Bool.false_eq_true, ↓reduceIte,
     core.num.U64.saturating_add, core.option.Option.unwrap_or, lift, bind_ok]
   step as ⟨rs', hrs_len, hrs_slot, hrs_cont, _⟩
-  step with closing_ledger_transfer_panic_free as ⟨cl', hcl'⟩
+  step with closing_ledger_transfer_panic_free as ⟨res, hcl'⟩
+  rcases res with ⟨dropped, cl'⟩
+  dsimp only at hcl' ⊢
   step as ⟨mw', hmw'⟩
-  exact ⟨hmw', hrs_len, hrs_slot, hrs_cont, fun h => ⟨(hcl' h).1, (hcl' h).2.2.2⟩⟩
+  refine ⟨hmw', hrs_len, hrs_slot, hrs_cont, ?_⟩
+  intro hcl_le
+  obtain ⟨hcl_bound, hcl_len, hdropped_eq, _, _, hcopied⟩ := hcl' hcl_le
+  have hsat := u64_saturating_add_val st.closing_ledger_overflow dropped
+  rw [hdropped_eq] at hsat
+  exact ⟨hcl_bound, hcl_len, hsat, hcopied⟩
+
+/-- When a v2 session switch transfers pending `missing_window` entries into `closing_ledger`
+    and `st.closing_ledger.len + st.missing_window.len > 256`, `on_stamped` fills
+    `closing_ledger` to capacity 256, records the exact dropped count via saturating addition
+    into `closing_ledger_overflow` (strictly increasing it whenever below `U64.max` and always
+    leaving it positive), and marks loss accounting provisional (`ok true`). -/
+theorem on_stamped_v2_session_switch_records_closing_overflow
+    (st : sink.SinkSeqState) (hi seq tx_ns sid1 sid2 : Std.U64)
+    (raw_rx_gap_ns : Option Std.U64)
+    (hhi : st.highest_seq = some hi)
+    (hactive : st.active_session_id = some sid1)
+    (hne : sid2 ≠ sid1)
+    (hret_len : st.retired_sessions.len.val ≤ 16)
+    (hret_slot : st.retired_sessions.next_slot.val < 16)
+    (hnot_retired : sink.RetiredSessions.contains st.retired_sessions sid2 = ok false)
+    (hcl : st.closing_ledger.len.val ≤ 256)
+    (hmw : st.missing_window.len.val ≤ 1024)
+    (hoverflow : st.closing_ledger.len.val + st.missing_window.len.val > 256) :
+    sink.SinkSeqState.on_stamped st seq tx_ns true raw_rx_gap_ns (some sid2)
+      ⦃ ((outcome, tx_gap), st') =>
+      outcome = .SessionReset hi ∧
+      tx_gap = none ∧
+      st'.closing_ledger.len.val = 256 ∧
+      st'.closing_ledger_overflow.val =
+        min U64.max (st.closing_ledger_overflow.val +
+          (st.closing_ledger.len.val + st.missing_window.len.val - 256)) ∧
+      st'.closing_ledger_overflow.val > 0 ∧
+      (st.closing_ledger_overflow.val < U64.max →
+        st'.closing_ledger_overflow.val > st.closing_ledger_overflow.val) ∧
+      sink.SinkSeqState.loss_accounting_provisional st' = ok true ⦄ := by
+  exact WP.spec_mono
+    (on_stamped_v2_session_switch_resets_any_seq st hi seq tx_ns sid1 sid2 raw_rx_gap_ns
+      hhi hactive hne hret_len hret_slot hnot_retired)
+    fun ((outcome, tx_gap), st') ⟨hout, hgap, _, _, _, _, _, _, _, _, _, _, _, _, _, htrans⟩ => by
+      obtain ⟨_, hcl_len, hov_eq, _⟩ := htrans hcl
+      have hmin_mw : min st.missing_window.len.val 1024 = st.missing_window.len.val :=
+        Nat.min_eq_left hmw
+      rw [hmin_mw] at hcl_len hov_eq
+      have hmax : U64.max = 18446744073709551615 := by scalar_tac
+      have hcl_256 : st'.closing_ledger.len.val = 256 := by omega
+      have hov_exact :
+          st'.closing_ledger_overflow.val =
+            min U64.max (st.closing_ledger_overflow.val +
+              (st.closing_ledger.len.val + st.missing_window.len.val - 256)) := by
+        omega
+      have hov_pos : st'.closing_ledger_overflow.val > 0 := by omega
+      have hov_inc : st.closing_ledger_overflow.val < U64.max →
+          st'.closing_ledger_overflow.val > st.closing_ledger_overflow.val := by
+        intro hlt; omega
+      exact ⟨hout, hgap, hcl_256, hov_exact, hov_pos, hov_inc,
+        loss_accounting_provisional_eq_ok_true st' (Or.inr hov_pos)⟩
 
 /-- Complete characterization of retired-session straggler handling under `--multi-session`:
     a delayed packet carrying a retired `wire_session_id = some stale_sid ≠ active_sid`
@@ -773,51 +929,105 @@ theorem on_stamped_v2_retired_straggler_unmatched_leaves_missing_unchanged
       exact ⟨hout, hgap, hmiss, hrecv, hstale, hcl_eq,
         hact, hhi', htx, hooo, hres, hmw, hret⟩
 
-private theorem on_stamped_loop9_spec (mw : sink.MissingWindow) (hi gap : Std.U64)
+private theorem on_stamped_loop9_spec (ov : Std.U64) (mw : sink.MissingWindow) (hi gap : Std.U64)
     (hmw : mw.len.val ≤ 1024)
     (hbound : hi.val + 1 + gap.val ≤ U64.max) :
-    sink.SinkSeqState.on_stamped_loop9 mw hi gap 0#u64 ⦃ mw' => mw'.len.val ≤ 1024 ⦄ := by
+    sink.SinkSeqState.on_stamped_loop9 ov mw hi gap 0#u64 ⦃ (ov', mw') =>
+      mw'.len.val ≤ 1024 ∧
+      mw'.len.val = min 1024 (mw.len.val + gap.val) ∧
+      ov'.val = min U64.max (ov.val + (mw.len.val + gap.val - min 1024 (mw.len.val + gap.val))) ⦄ := by
   unfold sink.SinkSeqState.on_stamped_loop9
   apply loop.spec_decr_nat
-    (measure := fun (s : sink.MissingWindow × Std.U64) => gap.val - s.2.val)
-    (inv := fun (s : sink.MissingWindow × Std.U64) => s.1.len.val ≤ 1024 ∧ s.2.val ≤ gap.val)
-    (post := fun (mw' : sink.MissingWindow) => mw'.len.val ≤ 1024)
-  · intro ⟨mw1, k⟩ ⟨hmw1, hk_le⟩
+    (measure := fun (s : Std.U64 × sink.MissingWindow × Std.U64) => gap.val - s.2.2.val)
+    (inv := fun (s : Std.U64 × sink.MissingWindow × Std.U64) =>
+      s.2.1.len.val ≤ 1024 ∧
+      s.2.2.val ≤ gap.val ∧
+      s.2.1.len.val = min 1024 (mw.len.val + s.2.2.val) ∧
+      s.1.val = min U64.max (ov.val + (mw.len.val + s.2.2.val - min 1024 (mw.len.val + s.2.2.val))))
+    (post := fun (r : Std.U64 × sink.MissingWindow) =>
+      r.2.len.val ≤ 1024 ∧
+      r.2.len.val = min 1024 (mw.len.val + gap.val) ∧
+      r.1.val = min U64.max (ov.val + (mw.len.val + gap.val - min 1024 (mw.len.val + gap.val))))
+  · intro ⟨ov1, mw1, k⟩ ⟨hmw1, hk_le, hmw1_len, hov1_eq⟩
+    dsimp only at hmw1 hk_le hmw1_len hov1_eq ⊢
     unfold sink.SinkSeqState.on_stamped_loop9.body
     by_cases hlt : k < gap
     · simp only [hlt, ↓reduceIte]
       have hk_lt : k.val < gap.val := by scalar_tac
       step as ⟨i, hi_eq⟩
       step as ⟨i1, hi1_eq⟩
-      step as ⟨_, mw2, hmw2, _⟩
-      step as ⟨k1, hk1_eq⟩
-      exact ⟨hmw2, by omega, by omega⟩
+      step as ⟨ins, mw2, hmw2, hins_iff, hins_t, hins_f⟩
+      cases ins
+      · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_add, bind_ok]
+        step as ⟨k1, hk1_eq⟩
+        have hmw1_ge : ¬ mw1.len.val < 1024 := fun h => Bool.noConfusion (hins_iff.mpr h)
+        have hmw2_eq : mw2 = mw1 := hins_f rfl
+        subst hmw2_eq
+        have hov_sat := u64_saturating_add_val ov1 1#u64
+        have h1v : (1#u64).val = 1 := by scalar_tac
+        exact ⟨hmw2, by omega, by omega, by omega, by omega⟩
+      · simp only [↓reduceIte, bind_ok]
+        step as ⟨k1, hk1_eq⟩
+        have hmw1_lt : mw1.len.val < 1024 := hins_iff.mp rfl
+        have hmw2_len : mw2.len.val = mw1.len.val + 1 := hins_t rfl
+        exact ⟨hmw2, by omega, by omega, by omega, by omega⟩
     · simp only [hlt, ↓reduceIte, WP.spec_ok]
-      exact hmw1
-  · exact ⟨hmw, by scalar_tac⟩
+      have hk_eq : k.val = gap.val := by scalar_tac
+      exact ⟨hmw1, by omega, by omega⟩
+  · dsimp only
+    have hov_le : ov.val ≤ U64.max := by scalar_tac
+    have h0v : (0#u64).val = 0 := by scalar_tac
+    exact ⟨hmw, by omega, by omega, by omega⟩
 
-private theorem on_stamped_loop11_spec (mw : sink.MissingWindow) (hi gap : Std.U64)
+private theorem on_stamped_loop11_spec (ov : Std.U64) (mw : sink.MissingWindow) (hi gap : Std.U64)
     (hmw : mw.len.val ≤ 1024)
     (hbound : hi.val + 1 + gap.val ≤ U64.max) :
-    sink.SinkSeqState.on_stamped_loop11 mw hi gap 0#u64 ⦃ mw' => mw'.len.val ≤ 1024 ⦄ := by
+    sink.SinkSeqState.on_stamped_loop11 ov mw hi gap 0#u64 ⦃ (ov', mw') =>
+      mw'.len.val ≤ 1024 ∧
+      mw'.len.val = min 1024 (mw.len.val + gap.val) ∧
+      ov'.val = min U64.max (ov.val + (mw.len.val + gap.val - min 1024 (mw.len.val + gap.val))) ⦄ := by
   unfold sink.SinkSeqState.on_stamped_loop11
   apply loop.spec_decr_nat
-    (measure := fun (s : sink.MissingWindow × Std.U64) => gap.val - s.2.val)
-    (inv := fun (s : sink.MissingWindow × Std.U64) => s.1.len.val ≤ 1024 ∧ s.2.val ≤ gap.val)
-    (post := fun (mw' : sink.MissingWindow) => mw'.len.val ≤ 1024)
-  · intro ⟨mw1, k⟩ ⟨hmw1, hk_le⟩
+    (measure := fun (s : Std.U64 × sink.MissingWindow × Std.U64) => gap.val - s.2.2.val)
+    (inv := fun (s : Std.U64 × sink.MissingWindow × Std.U64) =>
+      s.2.1.len.val ≤ 1024 ∧
+      s.2.2.val ≤ gap.val ∧
+      s.2.1.len.val = min 1024 (mw.len.val + s.2.2.val) ∧
+      s.1.val = min U64.max (ov.val + (mw.len.val + s.2.2.val - min 1024 (mw.len.val + s.2.2.val))))
+    (post := fun (r : Std.U64 × sink.MissingWindow) =>
+      r.2.len.val ≤ 1024 ∧
+      r.2.len.val = min 1024 (mw.len.val + gap.val) ∧
+      r.1.val = min U64.max (ov.val + (mw.len.val + gap.val - min 1024 (mw.len.val + gap.val))))
+  · intro ⟨ov1, mw1, k⟩ ⟨hmw1, hk_le, hmw1_len, hov1_eq⟩
+    dsimp only at hmw1 hk_le hmw1_len hov1_eq ⊢
     unfold sink.SinkSeqState.on_stamped_loop11.body
     by_cases hlt : k < gap
     · simp only [hlt, ↓reduceIte]
       have hk_lt : k.val < gap.val := by scalar_tac
       step as ⟨i, hi_eq⟩
       step as ⟨i1, hi1_eq⟩
-      step as ⟨_, mw2, hmw2, _⟩
-      step as ⟨k1, hk1_eq⟩
-      exact ⟨hmw2, by omega, by omega⟩
+      step as ⟨ins, mw2, hmw2, hins_iff, hins_t, hins_f⟩
+      cases ins
+      · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_add, bind_ok]
+        step as ⟨k1, hk1_eq⟩
+        have hmw1_ge : ¬ mw1.len.val < 1024 := fun h => Bool.noConfusion (hins_iff.mpr h)
+        have hmw2_eq : mw2 = mw1 := hins_f rfl
+        subst hmw2_eq
+        have hov_sat := u64_saturating_add_val ov1 1#u64
+        have h1v : (1#u64).val = 1 := by scalar_tac
+        exact ⟨hmw2, by omega, by omega, by omega, by omega⟩
+      · simp only [↓reduceIte, bind_ok]
+        step as ⟨k1, hk1_eq⟩
+        have hmw1_lt : mw1.len.val < 1024 := hins_iff.mp rfl
+        have hmw2_len : mw2.len.val = mw1.len.val + 1 := hins_t rfl
+        exact ⟨hmw2, by omega, by omega, by omega, by omega⟩
     · simp only [hlt, ↓reduceIte, WP.spec_ok]
-      exact hmw1
-  · exact ⟨hmw, by scalar_tac⟩
+      have hk_eq : k.val = gap.val := by scalar_tac
+      exact ⟨hmw1, by omega, by omega⟩
+  · dsimp only
+    have hov_le : ov.val ≤ U64.max := by scalar_tac
+    have h0v : (0#u64).val = 0 := by scalar_tac
+    exact ⟨hmw, by omega, by omega, by omega⟩
 
 /-- Headline Fix-2 theorem (same-session non-reset guarantee): when an active v2 session
     `some sid` receives another packet with the same `wire_session_id = some sid`,
@@ -896,7 +1106,7 @@ theorem on_stamped_v2_same_session_never_resets
         step as ⟨gap, hgap⟩
         by_cases hle_cap : gap ≤ UScalar.cast UScalarTy.U64 sink.MISSING_WINDOW_CAP
         · simp only [hle_cap, ↓reduceIte]
-          step with on_stamped_loop11_spec as ⟨mw', hmw'⟩
+          step with on_stamped_loop11_spec as ⟨_, mw', hmw', _, _⟩
           cases st.last_tx_ns <;> step*
         · simp only [hle_cap, ↓reduceIte]
           cases st.last_tx_ns <;> step*
@@ -938,7 +1148,7 @@ theorem on_stamped_v2_same_session_never_resets
         step as ⟨gap, hgap⟩
         by_cases hle_cap : gap ≤ UScalar.cast UScalarTy.U64 sink.MISSING_WINDOW_CAP
         · simp only [hle_cap, ↓reduceIte]
-          step with on_stamped_loop9_spec as ⟨mw', hmw'⟩
+          step with on_stamped_loop9_spec as ⟨_, mw', hmw', _, _⟩
           cases st.last_tx_ns <;> step*
         · simp only [hle_cap, ↓reduceIte]
           cases st.last_tx_ns <;> step*
@@ -991,9 +1201,10 @@ theorem burst_tracker_observe_spec
     cases hact : bt.active <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> step*
 
 /-- Large gap-skip (`seq > hi + 1` with `gap > 1024`): skips inserting into `missing_window`
-    (preserving `st.missing_window` unchanged without overflowing capacity), advances
-    `highest_seq` to `seq`, increments `received` by 1 and `missing` by `gap`, and leaves
-    `out_of_order` unchanged. -/
+    (preserving `st.missing_window` unchanged without overflowing capacity), records `gap` into
+    `missing_window_overflow` via saturating addition, marks loss accounting provisional
+    (`loss_accounting_provisional st' = ok true`), advances `highest_seq` to `seq`, increments
+    `received` by 1 and `missing` by `gap`, and leaves `out_of_order` unchanged. -/
 theorem on_stamped_large_gap_skip (st : sink.SinkSeqState) (hi seq tx_ns : Std.U64)
     (raw_rx_gap_ns wire_session_id : Option Std.U64)
     (hhi : st.highest_seq = some hi)
@@ -1007,12 +1218,16 @@ theorem on_stamped_large_gap_skip (st : sink.SinkSeqState) (hi seq tx_ns : Std.U
         gap.val = seq.val - hi.val - 1 ∧
         st'.received = st.received.saturating_add 1#u64 ∧
         st'.missing = st.missing.saturating_add gap ∧
+        st'.missing_window_overflow = st.missing_window_overflow.saturating_add gap ∧
+        st'.missing_window_overflow.val = min U64.max (st.missing_window_overflow.val + gap.val) ∧
+        st'.missing_window_overflow.val > 0 ∧
+        sink.SinkSeqState.loss_accounting_provisional st' = ok true ∧
         st'.highest_seq = some seq ∧
         st'.missing_window = st.missing_window ∧
         st'.out_of_order = st.out_of_order ⦄ := by
   unfold sink.SinkSeqState.on_stamped sink.should_reset_session
   simp only [hhi, Bool.false_eq_true, ↓reduceIte, sink.MISSING_WINDOW_CAP,
-    core.num.U64.saturating_add, core.num.U64.saturating_sub, lift]
+    core.num.U64.saturating_add, core.num.U64.saturating_sub, lift, bind_ok]
   have hne : seq ≠ UScalar.saturating_add hi 1#u64 := by
     intro heq
     have hsat_val : (UScalar.saturating_add hi 1#u64).val ≤ hi.val + 1 := by
@@ -1028,6 +1243,123 @@ theorem on_stamped_large_gap_skip (st : sink.SinkSeqState) (hi seq tx_ns : Std.U
     have h1024 : (1024#usize).val = 1024 := by scalar_tac
     simp only [UScalar.cast, UScalar.val, BitVec.zeroExtend, BitVec.toNat_setWidth] at h1024 ⊢
     rw [h1024]; rfl
-  cases st.last_tx_ns <;> step*
+  simp only [hne, hgt, ↓reduceIte]
+  step as ⟨d, hd⟩
+  step as ⟨gap, hgap⟩
+  have hnot_le : ¬ gap ≤ UScalar.cast UScalarTy.U64 1024#usize := by scalar_tac
+  simp only [hnot_le, ↓reduceIte]
+  have hov_val := u64_saturating_add_val st.missing_window_overflow gap
+  have hmax : U64.max = 18446744073709551615 := by scalar_tac
+  have hov_pos : (st.missing_window_overflow.saturating_add gap).val > 0 := by omega
+  cases st.last_tx_ns with
+  | none =>
+    simp only [bind_ok]
+    step as ⟨first, hfirst⟩
+    step as ⟨last, hlast⟩
+    exact ⟨first, last, gap, rfl, by omega, by omega, by omega, rfl, rfl, hov_val, hov_pos,
+      loss_accounting_provisional_eq_ok_true _ (Or.inl hov_pos)⟩
+  | some prev_tx =>
+    simp only [bind_ok]
+    step as ⟨first, hfirst⟩
+    step as ⟨last, hlast⟩
+    exact ⟨first, last, gap, rfl, by omega, by omega, by omega, rfl, rfl, hov_val, hov_pos,
+      loss_accounting_provisional_eq_ok_true _ (Or.inl hov_pos)⟩
+
+/-- Large gap-skip (`gap > 1024`) accounts for the untracked gap in `missing_window_overflow`
+    via saturating addition and immediately sets `loss_accounting_provisional st' = ok true`. -/
+theorem on_stamped_large_gap_skip_sets_provisional (st : sink.SinkSeqState) (hi seq tx_ns : Std.U64)
+    (raw_rx_gap_ns wire_session_id : Option Std.U64)
+    (hhi : st.highest_seq = some hi)
+    (hgap_gt : seq.val > hi.val + 1025) :
+    sink.SinkSeqState.on_stamped st seq tx_ns false raw_rx_gap_ns wire_session_id
+      ⦃ ((outcome, _), st') =>
+      ∃ first last gap,
+        outcome = .GapSkipped first last gap ∧
+        gap.val = seq.val - hi.val - 1 ∧
+        gap.val > 1024 ∧
+        st'.missing_window_overflow = st.missing_window_overflow.saturating_add gap ∧
+        st'.missing_window_overflow.val = min U64.max (st.missing_window_overflow.val + gap.val) ∧
+        st'.missing_window_overflow.val > 0 ∧
+        sink.SinkSeqState.loss_accounting_provisional st' = ok true ⦄ := by
+  exact WP.spec_mono
+    (on_stamped_large_gap_skip st hi seq tx_ns raw_rx_gap_ns wire_session_id hhi hgap_gt)
+    fun ((outcome, _), st')
+      ⟨first, last, gap, hout, _, _, hgap_eq, _, _, hov_eq, hov_val, hov_pos, hprov, _, _, _⟩ =>
+      ⟨first, last, gap, hout, hgap_eq, by omega, hov_eq, hov_val, hov_pos, hprov⟩
+
+/-- Incremental gap-skip overflow (`1 ≤ gap ≤ 1024` with `st.missing_window.len + gap > 1024`):
+    fills `missing_window` to capacity 1024, records the exact excess entries via saturating
+    addition into `missing_window_overflow` (strictly increasing it whenever below `U64.max`
+    and always leaving it positive), and sets `loss_accounting_provisional st' = ok true`. -/
+theorem on_stamped_incremental_gap_overflow_sets_provisional
+    (st : sink.SinkSeqState) (hi seq tx_ns : Std.U64)
+    (raw_rx_gap_ns wire_session_id : Option Std.U64)
+    (hhi : st.highest_seq = some hi)
+    (hmw : st.missing_window.len.val ≤ 1024)
+    (hgap_ge : seq.val ≥ hi.val + 2)
+    (hgap_le : seq.val ≤ hi.val + 1025)
+    (hoverflow : st.missing_window.len.val + (seq.val - hi.val - 1) > 1024) :
+    sink.SinkSeqState.on_stamped st seq tx_ns false raw_rx_gap_ns wire_session_id
+      ⦃ ((outcome, _), st') =>
+      ∃ first last gap,
+        outcome = .GapSkipped first last gap ∧
+        gap.val = seq.val - hi.val - 1 ∧
+        st'.missing_window.len.val = 1024 ∧
+        st'.missing_window_overflow.val =
+          min U64.max (st.missing_window_overflow.val +
+            (st.missing_window.len.val + gap.val - 1024)) ∧
+        st'.missing_window_overflow.val > 0 ∧
+        (st.missing_window_overflow.val < U64.max →
+          st'.missing_window_overflow.val > st.missing_window_overflow.val) ∧
+        sink.SinkSeqState.loss_accounting_provisional st' = ok true ⦄ := by
+  unfold sink.SinkSeqState.on_stamped sink.should_reset_session
+  simp only [hhi, Bool.false_eq_true, ↓reduceIte, sink.MISSING_WINDOW_CAP,
+    core.num.U64.saturating_add, core.num.U64.saturating_sub, lift, bind_ok]
+  have hne : seq ≠ UScalar.saturating_add hi 1#u64 := by
+    intro heq
+    have hsat_val : (UScalar.saturating_add hi 1#u64).val ≤ hi.val + 1 := by
+      simp only [UScalar.saturating_add, UScalar.val, BitVec.toNat_ofNat, UScalar.max]
+      have h2 : 2 ^ UScalarTy.U64.numBits = 18446744073709551616 := rfl
+      have h1v : (1#u64).bv.toNat = 1 := rfl
+      rw [h2, h1v]
+      omega
+    have : seq.val = (UScalar.saturating_add hi 1#u64).val := congrArg UScalar.val heq
+    omega
+  have hgt : seq > hi := by scalar_tac
+  have hcap : (UScalar.cast UScalarTy.U64 1024#usize).val = 1024 := by
+    have h1024 : (1024#usize).val = 1024 := by scalar_tac
+    simp only [UScalar.cast, UScalar.val, BitVec.zeroExtend, BitVec.toNat_setWidth] at h1024 ⊢
+    rw [h1024]; rfl
+  simp only [hne, hgt, ↓reduceIte]
+  step as ⟨d, hd⟩
+  step as ⟨gap, hgap⟩
+  have hle_cap : gap ≤ UScalar.cast UScalarTy.U64 1024#usize := by scalar_tac
+  simp only [hle_cap, ↓reduceIte]
+  have hbound : hi.val + 1 + gap.val ≤ U64.max := by scalar_tac
+  step with on_stamped_loop11_spec as ⟨ov', mw', _, hmw'_len, hov'_eq⟩
+  have hmax : U64.max = 18446744073709551615 := by scalar_tac
+  have hmw'_1024 : mw'.len.val = 1024 := by omega
+  have hov'_exact :
+      ov'.val =
+        min U64.max (st.missing_window_overflow.val +
+          (st.missing_window.len.val + gap.val - 1024)) := by
+    omega
+  have hov'_pos : ov'.val > 0 := by omega
+  have hov'_inc : st.missing_window_overflow.val < U64.max →
+      ov'.val > st.missing_window_overflow.val := by
+    intro hlt; omega
+  cases st.last_tx_ns with
+  | none =>
+    simp only [bind_ok]
+    step as ⟨first, hfirst⟩
+    step as ⟨last, hlast⟩
+    exact ⟨first, last, gap, rfl, by omega, hmw'_1024, hov'_exact, hov'_pos, hov'_inc,
+      loss_accounting_provisional_eq_ok_true _ (Or.inl hov'_pos)⟩
+  | some prev_tx =>
+    simp only [bind_ok]
+    step as ⟨first, hfirst⟩
+    step as ⟨last, hlast⟩
+    exact ⟨first, last, gap, rfl, by omega, hmw'_1024, hov'_exact, hov'_pos, hov'_inc,
+      loss_accounting_provisional_eq_ok_true _ (Or.inl hov'_pos)⟩
 
 end SprinklerProofs.Sink

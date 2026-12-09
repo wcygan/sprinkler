@@ -4,8 +4,9 @@ import SprinklerCore
 /-!
 # Verified Sequence-Matched Attribution Proofs (against Aeneas-extracted `sprinkler_core::correlate`)
 
-Proves panic-freedom, zero-overflow bounds, strict host-before-wire attribution precedence,
-and wire-attribution soundness directly on the Rust MIR extracted from
+Proves panic-freedom, zero-overflow bounds, strict 10-step host-and-indeterminate-before-wire
+attribution precedence, wire-attribution soundness, clock-step and unmatched-TX non-wire
+corollaries, and 4-way category partitioning directly on the Rust MIR extracted from
 `crates/sprinkler-core/src/correlate.rs`.
 -/
 
@@ -14,86 +15,251 @@ open sprinkler_core
 
 namespace SprinklerProofs.Correlate
 
+private theorem u64_gt_iff (a b : Std.U64) : (a > b) ↔ a.val > b.val := by
+  constructor <;> intro h <;> scalar_tac
+
+private theorem u64_zero_val : (0#u64).val = 0 := rfl
+
+private def expected_class
+    (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds) :
+    correlate.AttributionClass :=
+  if sample.rx_socket_drops.val > 0 then .RxSocketDrop
+  else if sample.rx_clock_step = true then .ClockStep
+  else if sample.tx_matched = true ∧ sample.send_late_us.val > th.tx_late_threshold_us.val then
+    .LateTx
+  else if sample.rx_queue_delay_us.val > th.vm_queue_threshold_us.val then
+    .VmReadDelay
+  else if sample.tx_matched = false ∧
+      (sample.missing_seq.val > 0 ∨ sample.rx_delta_us.val > th.rx_gap_threshold_us.val) then
+    .UnmatchedTx
+  else if sample.missing_seq.val > 0 then .WireLossH4
+  else if sample.recovered_seq.val > 0 ∧ sample.verified_wire_timing = false then
+    .RecoveredReorder
+  else if sample.rx_delta_us.val > th.rx_gap_threshold_us.val then
+    if sample.verified_wire_timing = true then .WireBurstH3 else .UnverifiedRxGap
+  else if sample.recovered_seq.val > 0 then .RecoveredReorder
+  else .Clean
+
+private theorem classify_event_eq_expected
+    (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds) :
+    correlate.classify_event sample th = ok (expected_class sample th) := by
+  unfold correlate.classify_event expected_class
+  simp only [u64_gt_iff, u64_zero_val]
+  by_cases hdrop : sample.rx_socket_drops.val > 0
+  · simp [hdrop]
+  · simp only [hdrop, ↓reduceIte]
+    cases hclk : sample.rx_clock_step
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      cases hmatch : sample.tx_matched
+      · simp only [Bool.false_eq_true, false_and, true_and, ↓reduceIte]
+        by_cases hvm : sample.rx_queue_delay_us.val > th.vm_queue_threshold_us.val
+        · simp [hvm]
+        · simp only [hvm, ↓reduceIte]
+          by_cases hmiss : sample.missing_seq.val > 0
+          · simp [hmiss]
+          · simp only [hmiss, false_or, ↓reduceIte]
+            by_cases hgap : sample.rx_delta_us.val > th.rx_gap_threshold_us.val
+            · simp [hgap]
+            · simp only [hgap, ↓reduceIte]
+              by_cases hrec : sample.recovered_seq.val > 0
+              · cases hver : sample.verified_wire_timing <;> simp [hrec]
+              · simp [hrec]
+      · simp only [true_and, Bool.true_eq_false, false_and, ↓reduceIte]
+        by_cases hlate : sample.send_late_us.val > th.tx_late_threshold_us.val
+        · simp [hlate]
+        · simp only [hlate, ↓reduceIte]
+          by_cases hvm : sample.rx_queue_delay_us.val > th.vm_queue_threshold_us.val
+          · simp [hvm]
+          · simp only [hvm, ↓reduceIte]
+            by_cases hmiss : sample.missing_seq.val > 0
+            · simp [hmiss]
+            · simp only [hmiss, ↓reduceIte]
+              by_cases hrec : sample.recovered_seq.val > 0
+              · cases hver : sample.verified_wire_timing
+                · simp [hrec]
+                · by_cases hgap : sample.rx_delta_us.val > th.rx_gap_threshold_us.val <;>
+                    simp [hrec, hgap]
+              · by_cases hgap : sample.rx_delta_us.val > th.rx_gap_threshold_us.val
+                · cases hver : sample.verified_wire_timing <;> simp [hrec, hgap]
+                · simp [hrec, hgap]
+    · simp
+
 @[step]
 theorem classify_event_never_panics
     (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds) :
     correlate.classify_event sample th ⦃ _ => True ⦄ := by
-  unfold correlate.classify_event
-  step*
+  rw [classify_event_eq_expected]
+  simp
 
 theorem classify_rx_socket_drop_precedence
     (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
     (hdrop : sample.rx_socket_drops.val > 0) :
     correlate.classify_event sample th ⦃ cls => cls = .RxSocketDrop ⦄ := by
-  unfold correlate.classify_event
-  step*
+  rw [classify_event_eq_expected]
+  simp [expected_class, hdrop]
+
+theorem classify_clock_step_precedence
+    (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
+    (hdrop : sample.rx_socket_drops.val = 0)
+    (hclk : sample.rx_clock_step = true) :
+    correlate.classify_event sample th ⦃ cls => cls = .ClockStep ⦄ := by
+  rw [classify_event_eq_expected]
+  simp [expected_class, hdrop, hclk]
 
 theorem classify_late_tx_precedence
     (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
     (hdrop : sample.rx_socket_drops.val = 0)
+    (hclk : sample.rx_clock_step = false)
+    (hmatch : sample.tx_matched = true)
     (hlate : sample.send_late_us.val > th.tx_late_threshold_us.val) :
     correlate.classify_event sample th ⦃ cls => cls = .LateTx ⦄ := by
-  unfold correlate.classify_event
-  step*
+  rw [classify_event_eq_expected]
+  simp [expected_class, hdrop, hclk, hmatch, hlate]
 
 theorem classify_vm_read_delay_precedence
     (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
     (hdrop : sample.rx_socket_drops.val = 0)
-    (hlate : sample.send_late_us.val ≤ th.tx_late_threshold_us.val)
+    (hclk : sample.rx_clock_step = false)
+    (hlate : sample.tx_matched = true → sample.send_late_us.val ≤ th.tx_late_threshold_us.val)
     (hvm : sample.rx_queue_delay_us.val > th.vm_queue_threshold_us.val) :
     correlate.classify_event sample th ⦃ cls => cls = .VmReadDelay ⦄ := by
-  unfold correlate.classify_event
-  step*
+  rw [classify_event_eq_expected]
+  have hno_late : ¬(sample.tx_matched = true ∧ sample.send_late_us.val > th.tx_late_threshold_us.val) := by
+    intro ⟨hm, hgt⟩
+    have hle := hlate hm
+    omega
+  simp [expected_class, hdrop, hclk, hno_late, hvm]
+
+theorem classify_unmatched_tx_blocks_wire
+    (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
+    (hdrop : sample.rx_socket_drops.val = 0)
+    (hclk : sample.rx_clock_step = false)
+    (hvm : sample.rx_queue_delay_us.val ≤ th.vm_queue_threshold_us.val)
+    (hunmatched : sample.tx_matched = false)
+    (hanom : sample.missing_seq.val > 0 ∨ sample.rx_delta_us.val > th.rx_gap_threshold_us.val) :
+    correlate.classify_event sample th ⦃ cls => cls = .UnmatchedTx ⦄ := by
+  rw [classify_event_eq_expected]
+  have hno_vm : ¬(sample.rx_queue_delay_us.val > th.vm_queue_threshold_us.val) := by omega
+  simp [expected_class, hdrop, hclk, hunmatched, hno_vm, hanom]
 
 theorem classify_wire_loss_h4_precedence
     (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
     (hdrop : sample.rx_socket_drops.val = 0)
+    (hclk : sample.rx_clock_step = false)
+    (hmatch : sample.tx_matched = true)
     (hlate : sample.send_late_us.val ≤ th.tx_late_threshold_us.val)
     (hvm : sample.rx_queue_delay_us.val ≤ th.vm_queue_threshold_us.val)
     (hmiss : sample.missing_seq.val > 0) :
     correlate.classify_event sample th ⦃ cls => cls = .WireLossH4 ⦄ := by
-  unfold correlate.classify_event
-  step*
+  rw [classify_event_eq_expected]
+  have hno_late : ¬(sample.send_late_us.val > th.tx_late_threshold_us.val) := by omega
+  have hno_vm : ¬(sample.rx_queue_delay_us.val > th.vm_queue_threshold_us.val) := by omega
+  simp [expected_class, hdrop, hclk, hmatch, hno_late, hno_vm, hmiss]
+
+theorem classify_recovered_reorder_never_wire_loss
+    (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
+    (hdrop : sample.rx_socket_drops.val = 0)
+    (hclk : sample.rx_clock_step = false)
+    (hmatch : sample.tx_matched = true)
+    (hlate : sample.send_late_us.val ≤ th.tx_late_threshold_us.val)
+    (hvm : sample.rx_queue_delay_us.val ≤ th.vm_queue_threshold_us.val)
+    (hmiss : sample.missing_seq.val = 0)
+    (hrec : sample.recovered_seq.val > 0)
+    (hunver : sample.verified_wire_timing = false) :
+    correlate.classify_event sample th ⦃ cls => cls = .RecoveredReorder ⦄ := by
+  rw [classify_event_eq_expected]
+  have hno_late : ¬(sample.send_late_us.val > th.tx_late_threshold_us.val) := by omega
+  have hno_vm : ¬(sample.rx_queue_delay_us.val > th.vm_queue_threshold_us.val) := by omega
+  simp [expected_class, hdrop, hclk, hmatch, hno_late, hno_vm, hmiss, hrec, hunver]
 
 theorem classify_wire_burst_h3_precedence
     (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
     (hdrop : sample.rx_socket_drops.val = 0)
+    (hclk : sample.rx_clock_step = false)
+    (hmatch : sample.tx_matched = true)
     (hlate : sample.send_late_us.val ≤ th.tx_late_threshold_us.val)
     (hvm : sample.rx_queue_delay_us.val ≤ th.vm_queue_threshold_us.val)
     (hmiss : sample.missing_seq.val = 0)
-    (hgap : sample.rx_delta_us.val > th.rx_gap_threshold_us.val) :
+    (hgap : sample.rx_delta_us.val > th.rx_gap_threshold_us.val)
+    (hver : sample.verified_wire_timing = true) :
     correlate.classify_event sample th ⦃ cls => cls = .WireBurstH3 ⦄ := by
-  unfold correlate.classify_event
-  step*
+  rw [classify_event_eq_expected]
+  have hno_late : ¬(sample.send_late_us.val > th.tx_late_threshold_us.val) := by omega
+  have hno_vm : ¬(sample.rx_queue_delay_us.val > th.vm_queue_threshold_us.val) := by omega
+  simp [expected_class, hdrop, hclk, hmatch, hno_late, hno_vm, hmiss, hgap, hver]
+
+theorem classify_unverified_rx_gap_never_wire_burst
+    (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
+    (hdrop : sample.rx_socket_drops.val = 0)
+    (hclk : sample.rx_clock_step = false)
+    (hmatch : sample.tx_matched = true)
+    (hlate : sample.send_late_us.val ≤ th.tx_late_threshold_us.val)
+    (hvm : sample.rx_queue_delay_us.val ≤ th.vm_queue_threshold_us.val)
+    (hmiss : sample.missing_seq.val = 0)
+    (hrec : sample.recovered_seq.val = 0)
+    (hgap : sample.rx_delta_us.val > th.rx_gap_threshold_us.val)
+    (hunver : sample.verified_wire_timing = false) :
+    correlate.classify_event sample th ⦃ cls => cls = .UnverifiedRxGap ⦄ := by
+  rw [classify_event_eq_expected]
+  have hno_late : ¬(sample.send_late_us.val > th.tx_late_threshold_us.val) := by omega
+  have hno_vm : ¬(sample.rx_queue_delay_us.val > th.vm_queue_threshold_us.val) := by omega
+  simp [expected_class, hdrop, hclk, hmatch, hno_late, hno_vm, hmiss, hrec, hgap, hunver]
 
 theorem classify_clean_sound
     (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds) :
     correlate.classify_event sample th ⦃ cls =>
       cls = .Clean ↔
         sample.rx_socket_drops.val = 0 ∧
-        sample.send_late_us.val ≤ th.tx_late_threshold_us.val ∧
+        sample.rx_clock_step = false ∧
+        (sample.tx_matched = true → sample.send_late_us.val ≤ th.tx_late_threshold_us.val) ∧
         sample.rx_queue_delay_us.val ≤ th.vm_queue_threshold_us.val ∧
         sample.missing_seq.val = 0 ∧
+        sample.recovered_seq.val = 0 ∧
         sample.rx_delta_us.val ≤ th.rx_gap_threshold_us.val ⦄ := by
-  unfold correlate.classify_event
-  step*
+  rw [classify_event_eq_expected]
+  simp only [WP.spec_ok, expected_class]
+  split_ifs <;> simp_all <;> omega
 
 theorem wire_attribution_sound
     (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds) :
     correlate.classify_event sample th ⦃ cls =>
       (cls = .WireLossH4 →
         sample.rx_socket_drops.val = 0 ∧
+        sample.rx_clock_step = false ∧
+        sample.tx_matched = true ∧
         sample.send_late_us.val ≤ th.tx_late_threshold_us.val ∧
         sample.rx_queue_delay_us.val ≤ th.vm_queue_threshold_us.val ∧
         sample.missing_seq.val > 0) ∧
       (cls = .WireBurstH3 →
         sample.rx_socket_drops.val = 0 ∧
+        sample.rx_clock_step = false ∧
+        sample.tx_matched = true ∧
         sample.send_late_us.val ≤ th.tx_late_threshold_us.val ∧
         sample.rx_queue_delay_us.val ≤ th.vm_queue_threshold_us.val ∧
         sample.missing_seq.val = 0 ∧
-        sample.rx_delta_us.val > th.rx_gap_threshold_us.val) ⦄ := by
-  unfold correlate.classify_event
-  step*
+        sample.rx_delta_us.val > th.rx_gap_threshold_us.val ∧
+        sample.verified_wire_timing = true) ⦄ := by
+  rw [classify_event_eq_expected]
+  simp only [WP.spec_ok, expected_class]
+  split_ifs <;> simp_all
+
+theorem clock_step_never_wire_attributed
+    (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
+    (hclk : sample.rx_clock_step = true) :
+    correlate.classify_event sample th ⦃ cls =>
+      correlate.is_wire_attributed cls = ok false ⦄ := by
+  rw [classify_event_eq_expected]
+  simp only [WP.spec_ok, expected_class, hclk]
+  split_ifs <;> simp [correlate.is_wire_attributed]
+
+theorem unmatched_tx_never_wire_attributed
+    (sample : correlate.CorrelateSample) (th : correlate.CorrelateThresholds)
+    (hunmatched : sample.tx_matched = false) :
+    correlate.classify_event sample th ⦃ cls =>
+      correlate.is_wire_attributed cls = ok false ⦄ := by
+  rw [classify_event_eq_expected]
+  simp only [WP.spec_ok, expected_class, hunmatched]
+  split_ifs <;> simp_all [correlate.is_wire_attributed]
 
 theorem wire_and_host_disjoint (cls : correlate.AttributionClass) :
     (do
@@ -101,6 +267,19 @@ theorem wire_and_host_disjoint (cls : correlate.AttributionClass) :
       let h ← correlate.is_host_attributed cls
       ok (w, h)) ⦃ (w, h) => ¬(w = true ∧ h = true) ⦄ := by
   cases cls <;> simp [correlate.is_wire_attributed, correlate.is_host_attributed]
+
+theorem attribution_partition_disjoint_and_exhaustive (cls : correlate.AttributionClass) :
+    (do
+      let w ← correlate.is_wire_attributed cls
+      let h ← correlate.is_host_attributed cls
+      let i ← correlate.is_indeterminate cls
+      ok (w, h, i)) ⦃ (w, h, i) =>
+      (w = true ∧ h = false ∧ i = false ∧ cls ≠ .Clean) ∨
+      (w = false ∧ h = true ∧ i = false ∧ cls ≠ .Clean) ∨
+      (w = false ∧ h = false ∧ i = true ∧ cls ≠ .Clean) ∨
+      (w = false ∧ h = false ∧ i = false ∧ cls = .Clean) ⦄ := by
+  cases cls <;> simp [correlate.is_wire_attributed, correlate.is_host_attributed,
+    correlate.is_indeterminate]
 
 private theorem saturating_sub_val (a b : Std.U64) :
     (UScalar.saturating_sub a b).val = a.val - b.val := by
