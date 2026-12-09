@@ -4,20 +4,21 @@
 Supports two modes:
   1. Sequence-matched mode (--tx-log <path> --rx-log <path>):
      Joins per-packet TX send records with RX event/burst/packet records by
-     (session_id, seq), attributing every event into one of twelve deterministic,
+     (session_id, seq), attributing every event into one of thirteen deterministic,
      strictly observational classes matching `crates/sprinkler-core/src/correlate.rs`:
-       - RxSocketDrop     : receiver kernel UDP socket drop (SO_RXQ_OVFL > 0)
-       - ClockStep        : receiver wall-clock step or kernel/userspace inversion
-       - LateTx           : matched sender deadline slip (send_late_us > tx_late_threshold_us)
-       - SenderGap        : matched sender inter-packet gap (> expected_interval_us + tx_late_threshold_us)
-       - VmReadDelay      : receiver kernel->userspace queue delay (> vm_queue_threshold_us)
-       - UnmatchedTx      : missing/incomplete TX send coverage for an anomalous RX event or hole
-       - ConfirmedSendLoss: clean matched TX & RX host, confirmed-sent unrecovered missing seq after drain
-       - VerifiedPathHold : clean matched TX & RX host, 0 unrecovered loss, full-range kernel burst or confirmed kernel-added RX gap
-       - RecoveredReorder : apparent missing hole fully recovered after drain
-       - AppObservedBurst : userspace-only compressed burst without full-range kernel span verification
-       - UnverifiedRxGap  : RX gap without confirmed kernel-added delay or kernel burst verification
-       - Clean            : all measurements within thresholds
+       - RxSocketDrop      : receiver kernel UDP socket drop (SO_RXQ_OVFL > 0)
+       - ClockStep         : receiver wall-clock step, broken clock continuity, or timestamp inversion
+       - LateTx            : matched non-duplicate sender deadline slip (send_late_us > tx_late_threshold_us)
+       - SenderGap         : matched non-duplicate sender inter-packet gap (> expected_interval_us + tx_late_threshold_us)
+       - VmReadDelay       : receiver kernel->userspace queue delay (> vm_queue_threshold_us)
+       - DuplicateOrReorder: unrecovered duplicate or non-monotonic out-of-order receipt
+       - UnmatchedTx       : missing/incomplete TX send coverage for an anomalous RX event or hole
+       - ConfirmedSendLoss : clean matched TX & RX host, confirmed-sent unrecovered missing seq after drain
+       - VerifiedPathHold  : clean matched TX & RX host, valid forward same-session RX adjacency, 0 unrecovered loss, full-range kernel burst or confirmed kernel-added RX gap
+       - RecoveredReorder  : apparent missing hole fully recovered after drain
+       - AppObservedBurst  : userspace-only compressed burst without full-range kernel span verification
+       - UnverifiedRxGap   : RX gap without valid forward adjacency or confirmed kernel-added delay
+       - Clean             : all measurements within thresholds
 
   2. Legacy UTC association mode (--gap-log/--tx-gaps, --event-log/--rx-events, --stalls):
      Computes UTC-window associations without per-packet TX send coverage, explicitly
@@ -33,6 +34,7 @@ import argparse
 import bisect
 import csv
 import json
+import statistics
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,7 @@ ATTRIBUTION_CLASSES = (
     "LateTx",
     "SenderGap",
     "VmReadDelay",
+    "DuplicateOrReorder",
     "UnmatchedTx",
     "RecoveredReorder",
     "AppObservedBurst",
@@ -179,6 +182,21 @@ def has_confirmed_added_rx_gap(
     ) > added_gap_threshold_us(expected_interval_us, rx_gap_threshold_us)
 
 
+def is_valid_rx_adjacency(
+    same_session: bool,
+    prev_seq: int,
+    cur_seq: int,
+    clock_continuous: bool,
+    duplicate_or_reorder: bool,
+) -> bool:
+    return (
+        same_session
+        and prev_seq < cur_seq
+        and clock_continuous
+        and (not duplicate_or_reorder)
+    )
+
+
 def has_verified_path_hold(
     tx_delta_known: bool,
     verified_kernel_burst: bool,
@@ -187,8 +205,10 @@ def has_verified_path_hold(
     tx_delta_us: int,
     expected_interval_us: int,
     rx_gap_threshold_us: int,
+    rx_adjacency_valid: bool = True,
+    duplicate_or_reorder: bool = False,
 ) -> bool:
-    if not tx_delta_known:
+    if not tx_delta_known or not rx_adjacency_valid or duplicate_or_reorder:
         return False
     if verified_kernel_burst:
         return True
@@ -223,21 +243,26 @@ def classify_event(
     tx_late_threshold_us: int,
     rx_gap_threshold_us: int,
     vm_queue_threshold_us: int,
+    rx_adjacency_valid: bool = True,
+    duplicate_or_reorder: bool = False,
 ) -> str:
     if rx_socket_drops > 0:
         return "RxSocketDrop"
     if rx_clock_step:
         return "ClockStep"
-    if tx_matched and send_late_us > tx_late_threshold_us:
+    if tx_matched and (not duplicate_or_reorder) and send_late_us > tx_late_threshold_us:
         return "LateTx"
     if (
         tx_matched
+        and (not duplicate_or_reorder)
         and tx_delta_known
         and is_sender_gap(tx_delta_us, expected_interval_us, tx_late_threshold_us)
     ):
         return "SenderGap"
     if rx_queue_delay_us > vm_queue_threshold_us:
         return "VmReadDelay"
+    if duplicate_or_reorder:
+        return "DuplicateOrReorder"
     if unconfirmed_missing_seq > 0 or (
         not tx_matched
         and (
@@ -259,6 +284,8 @@ def classify_event(
         tx_delta_us=tx_delta_us,
         expected_interval_us=expected_interval_us,
         rx_gap_threshold_us=rx_gap_threshold_us,
+        rx_adjacency_valid=rx_adjacency_valid,
+        duplicate_or_reorder=duplicate_or_reorder,
     ):
         return "VerifiedPathHold"
     if recovered_seq > 0:
@@ -279,7 +306,13 @@ def is_host_attributed(cls: str) -> bool:
 
 
 def is_indeterminate(cls: str) -> bool:
-    return cls in ("UnmatchedTx", "RecoveredReorder", "AppObservedBurst", "UnverifiedRxGap")
+    return cls in (
+        "DuplicateOrReorder",
+        "UnmatchedTx",
+        "RecoveredReorder",
+        "AppObservedBurst",
+        "UnverifiedRxGap",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +377,10 @@ def _extract_rx_clock_step(rec: dict[str, Any]) -> bool:
     if rec.get("attribution") == "clock_step":
         return True
     if rec.get("clock_step") is True:
+        return True
+    if rec.get("prev_clock_step") is True:
+        return True
+    if rec.get("clock_continuity") is False:
         return True
     raw_qd = rec.get("rx_queue_delay_us")
     if raw_qd is not None and float(raw_qd) < 0.0:
@@ -445,6 +482,206 @@ def _resolve_interval_us(
     if rx_summary is not None and rx_summary.get("wire_interval_us") is not None:
         return float(rx_summary["wire_interval_us"])
     return 2500.0
+
+
+def _intervals_conflict(a: float, b: float, rel_tol: float, abs_tol_us: float) -> bool:
+    diff = abs(a - b)
+    ref = max(abs(a), abs(b), 1.0)
+    return diff > abs_tol_us and (diff / ref) > rel_tol
+
+
+def _format_interval_for_error(val: float) -> str:
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.3f}".rstrip("0").rstrip(".")
+
+
+def _build_thresholds(
+    sess_interval_us: float,
+    tx_late_threshold_us: float | None = None,
+    rx_gap_threshold_us: float | None = None,
+    vm_queue_threshold_us: float | None = None,
+) -> dict[str, int]:
+    exp = int(round(sess_interval_us))
+    return {
+        "expected_interval_us": exp,
+        "tx_late_threshold_us": int(
+            round(tx_late_threshold_us if tx_late_threshold_us is not None else sess_interval_us)
+        ),
+        "rx_gap_threshold_us": int(
+            round(rx_gap_threshold_us if rx_gap_threshold_us is not None else sess_interval_us * 2.0)
+        ),
+        "vm_queue_threshold_us": int(
+            round(vm_queue_threshold_us if vm_queue_threshold_us is not None else sess_interval_us)
+        ),
+    }
+
+
+def _resolve_session_cadences(
+    tx_records: list[dict[str, Any]],
+    tx_summary: dict[str, Any] | None,
+    rx_records: list[dict[str, Any]],
+    rx_summary: dict[str, Any] | None,
+    cli_interval_us: float | None,
+) -> tuple[dict[int | None, float], float, bool]:
+    """Resolve and validate per-session pacing intervals across TX and RX logs.
+
+    Fails closed (`ValueError`) on:
+      - conflicting `wire_interval_us` values (> 1% and > 50 us) within a single session,
+      - conflict (> 10% and > 250 us) between a session's validated `wire_interval_us` and
+        its median consecutive TX scheduled step, or
+      - an explicit `cli_interval_us` conflicting (> 1% and > 50 us) with any session's
+        validated `wire_interval_us`.
+    """
+    tx_sessions: set[int] = set()
+    tx_sched_by_sid: dict[int | None, dict[int, int]] = {}
+    tx_explicit_intervals_by_sid: dict[int | None, list[float]] = {}
+
+    for rec in tx_records:
+        raw_sid = rec.get("session_id")
+        has_sched = rec.get("scheduled_unix_ns") is not None and rec.get("seq") is not None
+        has_int = rec.get("interval_us") is not None
+        if raw_sid is None and not has_sched and not has_int:
+            continue
+        sid = int(raw_sid) if raw_sid is not None else 0
+        tx_sessions.add(sid)
+        if has_sched:
+            tx_sched_by_sid.setdefault(sid, {})[int(rec["seq"])] = int(rec["scheduled_unix_ns"])
+        if has_int:
+            iv = float(rec["interval_us"])
+            if iv > 0.0:
+                tx_explicit_intervals_by_sid.setdefault(sid, []).append(iv)
+
+    sole_tx_session: int | None = next(iter(tx_sessions)) if len(tx_sessions) == 1 else None
+
+    wire_intervals_by_sid: dict[int | None, list[float]] = {}
+    all_sids: set[int | None] = set(tx_sessions)
+    for rec in rx_records:
+        sid = _extract_rx_session_id(rec, sole_tx_session)
+        all_sids.add(sid)
+        raw_wi = rec.get("wire_interval_us")
+        if raw_wi is not None:
+            wi = float(raw_wi)
+            if wi > 0.0:
+                wire_intervals_by_sid.setdefault(sid, []).append(wi)
+
+    global_fallback = _resolve_interval_us(None, tx_summary, rx_summary)
+    session_intervals: dict[int | None, float] = {}
+
+    tx_sum_sid = (
+        int(tx_summary["session_id"])
+        if tx_summary is not None and tx_summary.get("session_id") is not None
+        else None
+    )
+    tx_sum_int = (
+        float(tx_summary["interval_us"])
+        if tx_summary is not None and tx_summary.get("interval_us") is not None
+        else None
+    )
+    rx_sum_sid = (
+        int(rx_summary["wire_session_id"])
+        if rx_summary is not None and rx_summary.get("wire_session_id") is not None
+        else None
+    )
+    rx_sum_int = (
+        float(rx_summary["wire_interval_us"])
+        if rx_summary is not None and rx_summary.get("wire_interval_us") is not None
+        else None
+    )
+
+    ordered_sids = sorted(all_sids, key=lambda s: (s is None, s if s is not None else 0))
+    for sid in ordered_sids:
+        wire_vals = wire_intervals_by_sid.get(sid, [])
+        validated_wire: float | None = None
+        if wire_vals:
+            min_w = min(wire_vals)
+            max_w = max(wire_vals)
+            if _intervals_conflict(min_w, max_w, 0.01, 50.0):
+                raise ValueError(
+                    f"conflicting wire_interval_us within session {sid}: "
+                    f"{_format_interval_for_error(min_w)} us vs {_format_interval_for_error(max_w)} us"
+                )
+            validated_wire = float(statistics.median(wire_vals))
+
+        tx_median_step: float | None = None
+        sched_map = tx_sched_by_sid.get(sid)
+        if sched_map:
+            steps = [
+                (sched_map[s] - sched_map[s - 1]) / 1000.0
+                for s in sched_map
+                if (s - 1) in sched_map and sched_map[s] > sched_map[s - 1]
+            ]
+            if steps:
+                tx_median_step = float(statistics.median(steps))
+
+        if validated_wire is not None and tx_median_step is not None:
+            if _intervals_conflict(validated_wire, tx_median_step, 0.10, 250.0):
+                raise ValueError(
+                    f"conflicting cadence within session {sid}: "
+                    f"wire_interval_us={_format_interval_for_error(validated_wire)} us vs "
+                    f"TX scheduled median step={_format_interval_for_error(tx_median_step)} us"
+                )
+
+        if cli_interval_us is not None and validated_wire is not None:
+            cli_val = float(cli_interval_us)
+            if _intervals_conflict(validated_wire, cli_val, 0.01, 50.0):
+                raise ValueError(
+                    f"mixed/conflicting cadence: session {sid} carries "
+                    f"wire_interval_us={_format_interval_for_error(validated_wire)} which conflicts with "
+                    f"--interval-us {_format_interval_for_error(cli_val)}; omit --interval-us for "
+                    f"per-session cadence scoring or split captures by session"
+                )
+
+        if cli_interval_us is not None:
+            sess_int = float(cli_interval_us)
+        elif validated_wire is not None:
+            sess_int = validated_wire
+        elif tx_median_step is not None:
+            sess_int = tx_median_step
+        elif tx_explicit_intervals_by_sid.get(sid):
+            sess_int = float(statistics.median(tx_explicit_intervals_by_sid[sid]))
+        elif tx_sum_int is not None and (tx_sum_sid is None or tx_sum_sid == sid):
+            sess_int = tx_sum_int
+        elif rx_sum_int is not None and (rx_sum_sid is None or rx_sum_sid == sid):
+            sess_int = rx_sum_int
+        else:
+            sess_int = global_fallback
+
+        session_intervals[sid] = sess_int
+
+    distinct_intervals = {int(round(v)) for v in session_intervals.values()}
+    mixed_cadence_detected = len(distinct_intervals) > 1
+    if cli_interval_us is not None:
+        default_interval_us = float(cli_interval_us)
+    elif len(distinct_intervals) == 1:
+        default_interval_us = next(iter(session_intervals.values()))
+    else:
+        default_interval_us = global_fallback
+
+    return session_intervals, default_interval_us, mixed_cadence_detected
+
+
+def _is_unrecovered_duplicate_late_recovery(
+    rec: dict[str, Any],
+    rx_sid: int | None,
+    reconciled_by_sid: dict[int | None, set[int]],
+    seen_reconciled: set[tuple[int | None, int]] | None = None,
+) -> bool:
+    if rec.get("event") != "late_recovery":
+        return False
+    raw_seq = rec.get("seq")
+    if raw_seq is None:
+        return rec.get("rx_packet_kind") == "duplicate"
+    seq = int(raw_seq)
+    if seq in reconciled_by_sid.get(rx_sid, set()):
+        if seen_reconciled is not None:
+            key = (rx_sid, seq)
+            if key not in seen_reconciled:
+                seen_reconciled.add(key)
+                return False
+            return rec.get("rx_packet_kind") == "duplicate" or rec.get("recovered_missing") is False
+        return rec.get("rx_packet_kind") == "duplicate"
+    return rec.get("rx_packet_kind") == "duplicate" or rec.get("recovered_missing") is not True
 
 
 def _merge_intervals(raw: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -557,6 +794,20 @@ def reconcile_missing_holes(
             if key in live_recovered_false and key not in live_recovered_true:
                 implicit_overflow = True
 
+    duplicate_late_keys: set[tuple[int | None, int]] = set()
+    duplicate_late_indices: set[int] = set()
+    seen_reconciled_late: set[tuple[int | None, int]] = set()
+    for idx, rec in enumerate(rx_records):
+        if rec.get("event") != "late_recovery":
+            continue
+        sid = _extract_rx_session_id(rec, default_sid)
+        if _is_unrecovered_duplicate_late_recovery(
+            rec, sid, reconciled_by_sid, seen_reconciled_late
+        ):
+            duplicate_late_indices.add(idx)
+            if rec.get("seq") is not None:
+                duplicate_late_keys.add((sid, int(rec["seq"])))
+
     summary_overflow = False
     if rx_summary is not None:
         summary_overflow = (
@@ -578,6 +829,9 @@ def reconcile_missing_holes(
         "session_resets": session_resets,
         "stale_session_packets": stale_session_packets,
         "late_recoveries": late_recoveries,
+        "duplicate_late_keys": duplicate_late_keys,
+        "duplicate_late_indices": duplicate_late_indices,
+        "duplicate_late_count": len(duplicate_late_indices),
     }
 
 
@@ -675,12 +929,39 @@ def analyze_seq_matched(
     rx_gap_threshold_us: float | None = None,
     vm_queue_threshold_us: float | None = None,
 ) -> dict[str, Any]:
-    interval_us = _resolve_interval_us(interval_us, tx_summary, rx_summary)
+    session_intervals, default_interval_us, mixed_cadence_detected = _resolve_session_cadences(
+        tx_records=tx_records,
+        tx_summary=tx_summary,
+        rx_records=rx_records,
+        rx_summary=rx_summary,
+        cli_interval_us=interval_us,
+    )
+    default_th = _build_thresholds(
+        default_interval_us,
+        tx_late_threshold_us=tx_late_threshold_us,
+        rx_gap_threshold_us=rx_gap_threshold_us,
+        vm_queue_threshold_us=vm_queue_threshold_us,
+    )
+    session_thresholds_by_sid: dict[int | None, dict[str, int]] = {
+        s: _build_thresholds(
+            iv,
+            tx_late_threshold_us=tx_late_threshold_us,
+            rx_gap_threshold_us=rx_gap_threshold_us,
+            vm_queue_threshold_us=vm_queue_threshold_us,
+        )
+        for s, iv in session_intervals.items()
+    }
+    session_thresholds_us: dict[str, dict[str, int]] = {
+        (str(s) if s is not None else "default"): th
+        for s, th in session_thresholds_by_sid.items()
+    }
 
-    expected_interval_us = int(round(interval_us))
-    tx_late_th = int(round(tx_late_threshold_us if tx_late_threshold_us is not None else interval_us))
-    rx_gap_th = int(round(rx_gap_threshold_us if rx_gap_threshold_us is not None else interval_us * 2.0))
-    vm_queue_th = int(round(vm_queue_threshold_us if vm_queue_threshold_us is not None else interval_us))
+    def _th_for(sid_key: int | None, fallback_sid: int | None) -> dict[str, int]:
+        if sid_key in session_thresholds_by_sid:
+            return session_thresholds_by_sid[sid_key]
+        if fallback_sid in session_thresholds_by_sid:
+            return session_thresholds_by_sid[fallback_sid]
+        return default_th
 
     tx_by_session_seq: dict[tuple[int, int], dict[str, Any]] = {}
     tx_by_seq: dict[int, list[dict[str, Any]]] = {}
@@ -726,6 +1007,19 @@ def analyze_seq_matched(
 
     recon = reconcile_missing_holes(rx_records, rx_summary=rx_summary, default_sid=sole_session)
     reconciled_sorted_by_sid = recon["reconciled_sorted_by_sid"]
+    duplicate_late_keys: set[tuple[int | None, int]] = recon["duplicate_late_keys"]
+    duplicate_late_indices: set[int] = recon["duplicate_late_indices"]
+
+    # Track which (rx_sid, seq) keys have an explicit rx_long_gap record so legacy logs
+    # that emitted BOTH late_recovery and rx_long_gap for one duplicate score it once.
+    rx_long_gap_count_by_key: dict[tuple[int | None, int], int] = {}
+    for rec in rx_records:
+        if rec.get("event") == "rx_long_gap" and rec.get("seq") is not None:
+            key = (_extract_rx_session_id(rec, sole_session), int(rec["seq"]))
+            rx_long_gap_count_by_key[key] = rx_long_gap_count_by_key.get(key, 0) + 1
+    dup_late_suppressed_by_gap: dict[tuple[int | None, int], int] = {}
+    seen_rx_seqs_by_sid: dict[int | None, set[int]] = {}
+    extra_duplicate_rx_packets = 0
 
     confirmed_sent_unrecovered_missing_pkts = 0
     unknown_send_unrecovered_missing_pkts = 0
@@ -758,12 +1052,24 @@ def analyze_seq_matched(
     matched_by_seq = 0
     unmatched_rx = 0
 
-    for rec in rx_records:
+    for rec_idx, rec in enumerate(rx_records):
         ev = rec.get("event")
-        if ev in ("session_reset", "stale_session_packet", "late_recovery"):
+        if ev in ("session_reset", "stale_session_packet"):
             continue
 
         rx_sid = _extract_rx_session_id(rec, sole_session)
+        if ev == "late_recovery":
+            if rec_idx not in duplicate_late_indices:
+                continue
+            if rec.get("seq") is None:
+                continue
+            seq = int(rec["seq"])
+            dup_key = (rx_sid, seq)
+            suppressed = dup_late_suppressed_by_gap.get(dup_key, 0)
+            if suppressed < rx_long_gap_count_by_key.get(dup_key, 0):
+                dup_late_suppressed_by_gap[dup_key] = suppressed + 1
+                continue
+
         rx_queue_delay_us = _extract_rx_queue_delay_us(rec)
         rx_socket_drops = _extract_rx_socket_drops(rec)
         rx_clock_step = _extract_rx_clock_step(rec)
@@ -775,12 +1081,36 @@ def analyze_seq_matched(
         recovered_seq = 0
         confirmed_sent_missing_seq = 0
         unconfirmed_missing_seq = 0
+        missing_seq_total = 0
         tx_delta_us = 0
         tx_delta_known = False
         added_rx_gap_us = 0
         tx_coverage = "none"
+        rx_adjacency_valid = False
+        duplicate_or_reorder = False
+        raw_prev_seq_meta = rec.get("prev_seq")
+        prev_seq_out: int | None = int(raw_prev_seq_meta) if raw_prev_seq_meta is not None else None
 
-        if ev == "missing_seq":
+        if ev == "late_recovery":
+            # Unrecovered duplicate late_recovery without a companion rx_long_gap.
+            seq = int(rec["seq"])
+            tx_rec, sid = match_tx(rec, seq)
+            if sid is None:
+                sid = rx_sid
+            ev_th = _th_for(sid, rx_sid)
+            tx_matched = tx_rec is not None
+            send_late_us = _tx_send_late_us(tx_rec) if tx_rec is not None else 0
+            raw_rx_delta = rec.get("rx_delta_us")
+            if raw_rx_delta is None:
+                raw_rx_delta = rec.get("rx_gap_us")
+            rx_delta_us = int(round(float(raw_rx_delta or 0)))
+            duplicate_or_reorder = True
+            rx_adjacency_valid = False
+            tx_delta_us = 0
+            tx_delta_known = False
+            added_rx_gap_us = 0
+            tx_coverage = "partial" if tx_matched else "none"
+        elif ev == "missing_seq":
             raw_lo = rec.get("from_seq")
             if raw_lo is None:
                 raw_lo = rec.get("seq", 0)
@@ -795,6 +1125,9 @@ def analyze_seq_matched(
                 sid = rx_sid
             if sid is None and rec.get("seq") is not None:
                 _, sid = match_tx(rec, int(rec["seq"]))
+            ev_th = _th_for(sid, rx_sid)
+            s_exp = ev_th["expected_interval_us"]
+            s_tx_late = ev_th["tx_late_threshold_us"]
 
             tx_seqs_for_sid = tx_seqs_by_sid.get(sid, []) if sid is not None else []
             matched_seqs = _tx_seqs_in_range(tx_seqs_for_sid, lo, hi)
@@ -824,10 +1157,10 @@ def analyze_seq_matched(
             # Check consecutive matched TX pairs inside the hole (if bounded) for sender gaps.
             if sid is not None and matched_seqs and len(matched_seqs) <= 512:
                 pair_delta, pair_known, pair_late = _inspect_consecutive_tx_pairs(
-                    tx_by_session_seq, sid, matched_seqs, expected_interval_us, tx_late_th
+                    tx_by_session_seq, sid, matched_seqs, s_exp, s_tx_late
                 )
                 send_late_us = max(send_late_us, pair_late)
-                if pair_known and is_sender_gap(pair_delta, expected_interval_us, tx_late_th):
+                if pair_known and is_sender_gap(pair_delta, s_exp, s_tx_late):
                     tx_delta_us = pair_delta
                     tx_delta_known = True
 
@@ -869,6 +1202,17 @@ def analyze_seq_matched(
                 tx_rec_anchor, sid = match_tx(rec, seq)
             if sid is None:
                 sid = rx_sid
+            ev_th = _th_for(sid, rx_sid)
+            s_exp = ev_th["expected_interval_us"]
+            s_tx_late = ev_th["tx_late_threshold_us"]
+
+            pkt_kind = rec.get("rx_packet_kind")
+            duplicate_or_reorder = pkt_kind in ("duplicate", "late_recovery")
+            rx_adjacency_valid = (
+                is_valid_rx_adjacency(True, lo, hi, not rx_clock_step, duplicate_or_reorder)
+                if has_range
+                else False
+            )
 
             tx_seqs_for_sid = tx_seqs_by_sid.get(sid, []) if sid is not None else []
             matched_seqs = _tx_seqs_in_range(tx_seqs_for_sid, lo, hi)
@@ -900,7 +1244,7 @@ def analyze_seq_matched(
             if full_range_tx_matched and sid is not None and range_len <= 4096:
                 pair_seqs = list(range(lo + 1, hi + 1))
                 pair_delta, pair_known, pair_late = _inspect_consecutive_tx_pairs(
-                    tx_by_session_seq, sid, pair_seqs, expected_interval_us, tx_late_th
+                    tx_by_session_seq, sid, pair_seqs, s_exp, s_tx_late
                 )
                 send_late_us = max(send_late_us, pair_late)
                 tx_lo_rec = tx_by_session_seq.get((sid, lo))
@@ -909,15 +1253,15 @@ def analyze_seq_matched(
                 if pair_known and tx_log_span_us is not None:
                     tx_delta_us = pair_delta
                     tx_delta_known = True
-                elif pair_known and is_sender_gap(pair_delta, expected_interval_us, tx_late_th):
+                elif pair_known and is_sender_gap(pair_delta, s_exp, s_tx_late):
                     tx_delta_us = pair_delta
                     tx_delta_known = True
             elif sid is not None and len(matched_seqs) >= 2 and len(matched_seqs) <= 4096:
                 pair_delta, pair_known, pair_late = _inspect_consecutive_tx_pairs(
-                    tx_by_session_seq, sid, matched_seqs[1:], expected_interval_us, tx_late_th
+                    tx_by_session_seq, sid, matched_seqs[1:], s_exp, s_tx_late
                 )
                 send_late_us = max(send_late_us, pair_late)
-                if pair_known and is_sender_gap(pair_delta, expected_interval_us, tx_late_th):
+                if pair_known and is_sender_gap(pair_delta, s_exp, s_tx_late):
                     tx_delta_us = pair_delta
                     tx_delta_known = True
                     partial_sender_gap = True
@@ -925,7 +1269,7 @@ def analyze_seq_matched(
             if has_range:
                 tx_matched = full_range_tx_matched or (
                     len(matched_seqs) > 0
-                    and (send_late_us > tx_late_th or partial_sender_gap)
+                    and (send_late_us > s_tx_late or partial_sender_gap)
                 )
             else:
                 tx_matched = tx_rec_anchor is not None
@@ -949,6 +1293,8 @@ def analyze_seq_matched(
             kernel_burst_span_us = _extract_kernel_burst_span_us(rec, burst_count)
             verified_kernel_burst = (
                 (not rx_clock_step)
+                and (not duplicate_or_reorder)
+                and rx_adjacency_valid
                 and full_range_tx_matched
                 and tx_delta_known
                 and (kernel_burst_span_us is not None)
@@ -960,6 +1306,7 @@ def analyze_seq_matched(
             )
             app_burst_observed = (
                 (not rx_clock_step)
+                and (not duplicate_or_reorder)
                 and (app_rx_span_us >= 0)
                 and is_compressed_burst(
                     stamped_tx_span_us if stamped_tx_span_us > 0 else effective_tx_span_us,
@@ -984,7 +1331,7 @@ def analyze_seq_matched(
             rx_delta_us = int(round(float(explicit_rx_delta))) if explicit_rx_delta is not None else 0
             added_rx_gap_us = (
                 compute_added_rx_gap_us(rx_delta_us, tx_delta_us)
-                if tx_delta_known and rx_delta_us > 0
+                if tx_delta_known and rx_adjacency_valid and not duplicate_or_reorder and rx_delta_us > 0
                 else 0
             )
 
@@ -1020,6 +1367,11 @@ def analyze_seq_matched(
             tx_rec, sid = match_tx(rec, seq)
             if sid is None:
                 sid = rx_sid
+            ev_th = _th_for(sid, rx_sid)
+            s_exp = ev_th["expected_interval_us"]
+            s_tx_late = ev_th["tx_late_threshold_us"]
+            s_rx_gap = ev_th["rx_gap_threshold_us"]
+
             tx_matched = tx_rec is not None
             send_late_us = _tx_send_late_us(tx_rec) if tx_rec is not None else 0
 
@@ -1054,72 +1406,177 @@ def analyze_seq_matched(
                 max(0, int(round(float(raw_tx_gap)))) if raw_tx_gap is not None else None
             )
 
-            has_preceding_holes = (missing_seq_total > 0) or (recovered_seq > 0)
-            if not has_preceding_holes:
-                if sid is not None and tx_rec is not None and seq > 0:
-                    prev_tx = tx_by_session_seq.get((sid, seq - 1))
-                    tx_log_delta = _tx_log_delta_us(prev_tx, tx_rec)
-                else:
-                    tx_log_delta = None
+            raw_prev_seq = rec.get("prev_seq")
+            raw_prev_sid = rec.get("prev_wire_session_id")
+            if raw_prev_sid is None:
+                raw_prev_sid = rec.get("prev_session_id")
+            pkt_kind = rec.get("rx_packet_kind")
+            seen_for_sid = seen_rx_seqs_by_sid.setdefault(rx_sid, set())
+            is_repeat_seen = seq in seen_for_sid
+            seen_for_sid.add(seq)
 
-                if tx_log_delta is not None:
-                    tx_delta_us = (
-                        max(tx_log_delta, stamped_tx_gap_us)
-                        if stamped_tx_gap_us is not None
-                        else tx_log_delta
-                    )
-                    tx_delta_known = True
-                elif stamped_tx_gap_us is not None and is_sender_gap(
-                    stamped_tx_gap_us, expected_interval_us, tx_late_th
+            has_preceding_holes = (missing_seq_total > 0) or (recovered_seq > 0)
+            gap_tx_baseline_us = 0
+
+            if (
+                pkt_kind in ("duplicate", "late_recovery")
+                or (rx_sid, seq) in duplicate_late_keys
+                or is_repeat_seen
+            ):
+                duplicate_or_reorder = True
+                rx_adjacency_valid = False
+                tx_delta_us = 0
+                tx_delta_known = False
+                gap_tx_baseline_us = 0
+                if (rx_sid, seq) not in duplicate_late_keys and (
+                    pkt_kind == "duplicate" or is_repeat_seen
                 ):
-                    tx_delta_us = stamped_tx_gap_us
-                    tx_delta_known = True
-                else:
+                    extra_duplicate_rx_packets += 1
+            elif raw_prev_seq is not None:
+                prev_seq = int(raw_prev_seq)
+                same_session = (
+                    (raw_prev_sid is None)
+                    or (rx_sid is None)
+                    or (int(raw_prev_sid) == rx_sid)
+                )
+                if same_session and prev_seq >= seq:
+                    duplicate_or_reorder = True
+                    rx_adjacency_valid = False
                     tx_delta_us = 0
                     tx_delta_known = False
-                gap_tx_baseline_us = tx_delta_us
-            else:
-                # Preceding missing/unconfirmed/recovered holes mean stamped tx_gap_us spans
-                # multiple intervals. Inspect consecutive matched TX pairs across the hole window
-                # so clean pacing is not penalized while genuine sender pauses are still caught.
-                start_s = (
-                    max(1, earliest_hole)
-                    if earliest_hole is not None
-                    else max(1, seq - missing_seq_total - recovered_seq)
-                )
-                if seq >= start_s and (seq - start_s) <= 512:
-                    seqs_to_check = list(range(start_s, seq + 1))
+                    gap_tx_baseline_us = 0
+                    if prev_seq == seq and (rx_sid, seq) not in duplicate_late_keys:
+                        extra_duplicate_rx_packets += 1
+                elif not same_session:
+                    # Cross-session gap: never promote to VerifiedPathHold.
+                    duplicate_or_reorder = False
+                    rx_adjacency_valid = False
+                    tx_delta_us = 0
+                    tx_delta_known = False
+                    gap_tx_baseline_us = 0
                 else:
-                    seqs_to_check = [seq] if seq > 0 else []
-                tx_delta_us, tx_delta_known, window_late = _inspect_consecutive_tx_pairs(
-                    tx_by_session_seq, sid, seqs_to_check, expected_interval_us, tx_late_th
-                )
-                send_late_us = max(send_late_us, window_late)
+                    # Explicit forward same-session adjacency: match exact TX endpoints (sid, prev_seq) -> (sid, seq).
+                    prev_tx = tx_by_session_seq.get((sid, prev_seq)) if sid is not None else None
+                    tx_endpoint_delta = _tx_log_delta_us(prev_tx, tx_rec)
+                    if prev_seq + 1 == seq and not has_preceding_holes:
+                        if tx_endpoint_delta is not None:
+                            tx_delta_us = (
+                                max(tx_endpoint_delta, stamped_tx_gap_us)
+                                if stamped_tx_gap_us is not None
+                                else tx_endpoint_delta
+                            )
+                            tx_delta_known = True
+                            rx_adjacency_valid = is_valid_rx_adjacency(
+                                True, prev_seq, seq, not rx_clock_step, False
+                            )
+                            gap_tx_baseline_us = tx_delta_us
+                        else:
+                            tx_delta_us = 0
+                            tx_delta_known = False
+                            rx_adjacency_valid = False
+                            gap_tx_baseline_us = 0
+                    else:
+                        span_start = prev_seq + 1
+                        if earliest_hole is not None and earliest_hole < span_start:
+                            span_start = max(1, earliest_hole)
+                        if seq >= span_start and (seq - span_start) <= 512:
+                            seqs_to_check = list(range(span_start, seq + 1))
+                        else:
+                            seqs_to_check = [seq] if seq > 0 else []
+                        tx_delta_us, pair_delta_known, window_late = _inspect_consecutive_tx_pairs(
+                            tx_by_session_seq, sid, seqs_to_check, s_exp, s_tx_late
+                        )
+                        send_late_us = max(send_late_us, window_late)
+                        tx_delta_known = pair_delta_known and (
+                            tx_endpoint_delta is not None
+                            or is_sender_gap(tx_delta_us, s_exp, s_tx_late)
+                        )
+                        rx_adjacency_valid = (
+                            tx_endpoint_delta is not None
+                            and is_valid_rx_adjacency(
+                                True, prev_seq, seq, not rx_clock_step, False
+                            )
+                        )
+                        gap_tx_baseline_us = max(
+                            tx_endpoint_delta or 0,
+                            tx_delta_us,
+                            stamped_tx_gap_us or 0,
+                            (seq - prev_seq) * s_exp,
+                        )
+            else:
+                # Unknown adjacency (prev_seq absent): NEVER promote to VerifiedPathHold,
+                # while still checking (sid, seq - 1) -> (sid, seq) and wire tx_gap_us for SenderGap.
+                rx_adjacency_valid = False
+                if not has_preceding_holes:
+                    if sid is not None and tx_rec is not None and seq > 0:
+                        prev_tx = tx_by_session_seq.get((sid, seq - 1))
+                        tx_log_delta = _tx_log_delta_us(prev_tx, tx_rec)
+                    else:
+                        tx_log_delta = None
 
-                gap_tx_baseline_us = max(
-                    tx_delta_us,
-                    stamped_tx_gap_us or 0,
-                    (1 + missing_seq_total + recovered_seq) * expected_interval_us,
-                )
-                if sid is not None and earliest_hole is not None and earliest_hole > 0:
-                    span_delta = _tx_log_delta_us(
-                        tx_by_session_seq.get((sid, earliest_hole - 1)), tx_rec
+                    if tx_log_delta is not None:
+                        tx_delta_us = (
+                            max(tx_log_delta, stamped_tx_gap_us)
+                            if stamped_tx_gap_us is not None
+                            else tx_log_delta
+                        )
+                        tx_delta_known = True
+                    elif stamped_tx_gap_us is not None and is_sender_gap(
+                        stamped_tx_gap_us, s_exp, s_tx_late
+                    ):
+                        tx_delta_us = stamped_tx_gap_us
+                        tx_delta_known = True
+                    else:
+                        tx_delta_us = 0
+                        tx_delta_known = False
+                    gap_tx_baseline_us = tx_delta_us
+                else:
+                    start_s = (
+                        max(1, earliest_hole)
+                        if earliest_hole is not None
+                        else max(1, seq - missing_seq_total - recovered_seq)
                     )
-                    if span_delta is not None:
-                        gap_tx_baseline_us = max(gap_tx_baseline_us, span_delta)
+                    if seq >= start_s and (seq - start_s) <= 512:
+                        seqs_to_check = list(range(start_s, seq + 1))
+                    else:
+                        seqs_to_check = [seq] if seq > 0 else []
+                    tx_delta_us, tx_delta_known, window_late = _inspect_consecutive_tx_pairs(
+                        tx_by_session_seq, sid, seqs_to_check, s_exp, s_tx_late
+                    )
+                    send_late_us = max(send_late_us, window_late)
+
+                    gap_tx_baseline_us = max(
+                        tx_delta_us,
+                        stamped_tx_gap_us or 0,
+                        (1 + missing_seq_total + recovered_seq) * s_exp,
+                    )
+                    if sid is not None and earliest_hole is not None and earliest_hole > 0:
+                        span_delta = _tx_log_delta_us(
+                            tx_by_session_seq.get((sid, earliest_hole - 1)), tx_rec
+                        )
+                        if span_delta is not None:
+                            gap_tx_baseline_us = max(gap_tx_baseline_us, span_delta)
 
             added_rx_gap_us = (
-                compute_added_rx_gap_us(rx_delta_us, gap_tx_baseline_us) if tx_delta_known else 0
+                compute_added_rx_gap_us(rx_delta_us, gap_tx_baseline_us)
+                if tx_delta_known and rx_adjacency_valid and not duplicate_or_reorder
+                else 0
             )
 
             raw_kernel_gap = rec.get("kernel_rx_gap_us")
-            if not rx_clock_step and raw_kernel_gap is not None and tx_delta_known:
+            if (
+                rx_adjacency_valid
+                and not rx_clock_step
+                and not duplicate_or_reorder
+                and raw_kernel_gap is not None
+                and tx_delta_known
+            ):
                 kernel_gap_us = int(round(float(raw_kernel_gap)))
-                verified_kernel_gap = kernel_gap_us > rx_gap_th and has_confirmed_added_rx_gap(
+                verified_kernel_gap = kernel_gap_us > s_rx_gap and has_confirmed_added_rx_gap(
                     kernel_gap_us,
                     gap_tx_baseline_us,
-                    expected_interval_us,
-                    rx_gap_th,
+                    s_exp,
+                    s_rx_gap,
                 )
             else:
                 verified_kernel_gap = False
@@ -1138,6 +1595,7 @@ def analyze_seq_matched(
         else:
             unmatched_rx += 1
 
+        session_expected_interval_us = ev_th["expected_interval_us"]
         attribution = classify_event(
             send_late_us=send_late_us,
             tx_delta_us=tx_delta_us,
@@ -1153,10 +1611,12 @@ def analyze_seq_matched(
             verified_kernel_burst=verified_kernel_burst,
             verified_kernel_gap=verified_kernel_gap,
             app_burst_observed=app_burst_observed,
-            expected_interval_us=expected_interval_us,
-            tx_late_threshold_us=tx_late_th,
-            rx_gap_threshold_us=rx_gap_th,
-            vm_queue_threshold_us=vm_queue_th,
+            expected_interval_us=session_expected_interval_us,
+            tx_late_threshold_us=ev_th["tx_late_threshold_us"],
+            rx_gap_threshold_us=ev_th["rx_gap_threshold_us"],
+            vm_queue_threshold_us=ev_th["vm_queue_threshold_us"],
+            rx_adjacency_valid=rx_adjacency_valid,
+            duplicate_or_reorder=duplicate_or_reorder,
         )
         counts[attribution] += 1
 
@@ -1164,6 +1624,7 @@ def analyze_seq_matched(
             {
                 "session_id": sid,
                 "seq": seq,
+                "prev_seq": prev_seq_out,
                 "event": ev or "rx_packet",
                 "attribution": attribution,
                 "tx_matched": tx_matched,
@@ -1173,7 +1634,7 @@ def analyze_seq_matched(
                 "tx_delta_known": tx_delta_known,
                 "rx_delta_us": rx_delta_us,
                 "added_rx_gap_us": added_rx_gap_us,
-                "gap_excess_us": compute_gap_excess_us(rx_delta_us, expected_interval_us),
+                "gap_excess_us": compute_gap_excess_us(rx_delta_us, session_expected_interval_us),
                 "rx_queue_delay_us": rx_queue_delay_us,
                 "missing_seq": missing_seq_total,
                 "confirmed_sent_missing_seq": confirmed_sent_missing_seq,
@@ -1181,6 +1642,9 @@ def analyze_seq_matched(
                 "recovered_seq": recovered_seq,
                 "rx_socket_drops": rx_socket_drops,
                 "rx_clock_step": rx_clock_step,
+                "rx_adjacency_valid": rx_adjacency_valid,
+                "duplicate_or_reorder": duplicate_or_reorder,
+                "session_interval_us": session_expected_interval_us,
                 "kernel_burst_span_us": kernel_burst_span_us,
                 "verified_kernel_burst": verified_kernel_burst,
                 "verified_kernel_gap": verified_kernel_gap,
@@ -1199,12 +1663,9 @@ def analyze_seq_matched(
             "End-to-end TX/RX timing and sequence evidence only; "
             "cannot identify link-layer or DOCSIS mechanisms on its own."
         ),
-        "thresholds_us": {
-            "expected_interval_us": expected_interval_us,
-            "tx_late_threshold_us": tx_late_th,
-            "rx_gap_threshold_us": rx_gap_th,
-            "vm_queue_threshold_us": vm_queue_th,
-        },
+        "thresholds_us": default_th,
+        "mixed_cadence_detected": mixed_cadence_detected,
+        "session_thresholds_us": session_thresholds_us,
         "tx_records_loaded": len(tx_by_session_seq),
         "sessions_seen": sorted(sessions_seen),
         "rx_events_analyzed": len(events_out),
@@ -1213,6 +1674,7 @@ def analyze_seq_matched(
         "session_resets": recon["session_resets"],
         "stale_session_packets": recon["stale_session_packets"],
         "late_recoveries": recon["late_recoveries"],
+        "duplicate_rx_packets": recon["duplicate_late_count"] + extra_duplicate_rx_packets,
         "reconciled_missing_pkts": recon["reconciled_missing_pkts"],
         "unrecovered_missing_pkts": recon["unrecovered_missing_pkts"],
         "confirmed_sent_unrecovered_missing_pkts": confirmed_sent_unrecovered_missing_pkts,
@@ -1239,22 +1701,25 @@ def format_seq_matched_markdown(res: dict[str, Any]) -> str:
         f"unrecovered={res['unrecovered_missing_pkts']} "
         f"(confirmed_sent={res['confirmed_sent_unrecovered_missing_pkts']}, "
         f"unknown_send={res['unknown_send_unrecovered_missing_pkts']}), "
+        f"duplicate_rx_packets={res['duplicate_rx_packets']}, "
         f"live_ledger_overflow_detected={res['live_ledger_overflow_detected']}",
         f"- **Thresholds (us):** interval={th['expected_interval_us']}, "
         f"tx_late>{th['tx_late_threshold_us']}, rx_gap>{th['rx_gap_threshold_us']}, "
-        f"vm_queue>{th['vm_queue_threshold_us']}",
+        f"vm_queue>{th['vm_queue_threshold_us']} "
+        f"(mixed_cadence_detected={res['mixed_cadence_detected']})",
         "",
         "| Attribution Class | Count | Category |",
         "| --- | ---: | --- |",
         f"| `RxSocketDrop` | {c['RxSocketDrop']} | Host (RX socket drop) |",
-        f"| `ClockStep` | {c['ClockStep']} | Host (RX clock step / timestamp inversion) |",
+        f"| `ClockStep` | {c['ClockStep']} | Host (RX clock step / broken clock continuity / timestamp inversion) |",
         f"| `LateTx` | {c['LateTx']} | Host (TX send deadline slip) |",
         f"| `SenderGap` | {c['SenderGap']} | Host (TX inter-packet send gap) |",
         f"| `VmReadDelay` | {c['VmReadDelay']} | Host (RX kernel-to-userspace queue delay) |",
+        f"| `DuplicateOrReorder` | {c['DuplicateOrReorder']} | Indeterminate (duplicate or non-monotonic out-of-order receipt) |",
         f"| `UnmatchedTx` | {c['UnmatchedTx']} | Indeterminate (missing or partial TX send coverage) |",
         f"| `RecoveredReorder` | {c['RecoveredReorder']} | Indeterminate (hole fully recovered after drain) |",
         f"| `AppObservedBurst` | {c['AppObservedBurst']} | Indeterminate (userspace-only burst without full kernel span) |",
-        f"| `UnverifiedRxGap` | {c['UnverifiedRxGap']} | Indeterminate (RX gap without confirmed kernel-added delay) |",
+        f"| `UnverifiedRxGap` | {c['UnverifiedRxGap']} | Indeterminate (RX gap without valid adjacency or confirmed kernel-added delay) |",
         f"| `ConfirmedSendLoss` | {c['ConfirmedSendLoss']} | Path (confirmed-sent unrecovered missing seq after drain) |",
         f"| `VerifiedPathHold` | {c['VerifiedPathHold']} | Path (kernel-verified zero-loss burst or added-delay hold) |",
         f"| `Clean` | {c['Clean']} | Clean |",
@@ -1266,7 +1731,8 @@ def format_seq_matched_text(res: dict[str, Any]) -> str:
     th = res["thresholds_us"]
     c = res["attribution_counts"]
     lines = [
-        f"mode:                     sequence_matched (interval={th['expected_interval_us']} us, scope={res['attribution_scope']})",
+        f"mode:                     sequence_matched (interval={th['expected_interval_us']} us, "
+        f"mixed_cadence={res['mixed_cadence_detected']}, scope={res['attribution_scope']})",
         f"mechanism_note:           {res['mechanism_note']}",
         f"tx_records_loaded:        {res['tx_records_loaded']} (sessions={len(res['sessions_seen'])})",
         f"rx_events_analyzed:       {res['rx_events_analyzed']} (matched={res['matched_by_seq']}, unmatched={res['unmatched_rx_events']})",
@@ -1274,14 +1740,16 @@ def format_seq_matched_text(res: dict[str, Any]) -> str:
         f"unrecovered={res['unrecovered_missing_pkts']} "
         f"(confirmed_sent={res['confirmed_sent_unrecovered_missing_pkts']}, "
         f"unknown_send={res['unknown_send_unrecovered_missing_pkts']}), "
+        f"duplicate_rx_packets={res['duplicate_rx_packets']}, "
         f"live_ledger_overflow={res['live_ledger_overflow_detected']}",
         f"attribution_counts:       "
         f"VerifiedPathHold={c['VerifiedPathHold']}, ConfirmedSendLoss={c['ConfirmedSendLoss']}, "
         f"LateTx={c['LateTx']}, SenderGap={c['SenderGap']}, "
         f"VmReadDelay={c['VmReadDelay']}, ClockStep={c['ClockStep']}, "
-        f"RxSocketDrop={c['RxSocketDrop']}, UnmatchedTx={c['UnmatchedTx']}, "
-        f"RecoveredReorder={c['RecoveredReorder']}, AppObservedBurst={c['AppObservedBurst']}, "
-        f"UnverifiedRxGap={c['UnverifiedRxGap']}, Clean={c['Clean']}",
+        f"RxSocketDrop={c['RxSocketDrop']}, DuplicateOrReorder={c['DuplicateOrReorder']}, "
+        f"UnmatchedTx={c['UnmatchedTx']}, RecoveredReorder={c['RecoveredReorder']}, "
+        f"AppObservedBurst={c['AppObservedBurst']}, UnverifiedRxGap={c['UnverifiedRxGap']}, "
+        f"Clean={c['Clean']}",
     ]
     return "\n".join(lines)
 
@@ -1328,6 +1796,81 @@ def _is_app_observed_rx_burst(
     return is_compressed_burst(tx_span_us, app_rx_span_us, burst_count)
 
 
+def _is_duplicate_or_reorder_rx_gap(
+    g: dict[str, Any],
+    duplicate_late_keys: set[tuple[int | None, int]],
+    seen_rx_gap_seqs_by_sid: dict[int | None, set[int]] | None = None,
+) -> tuple[bool, bool]:
+    """Return `(is_dup_or_reorder, is_exact_duplicate)` for an `rx_long_gap` record."""
+    pkt_kind = g.get("rx_packet_kind")
+    rx_sid = _extract_rx_session_id(g, None)
+    raw_seq = g.get("seq")
+    if pkt_kind == "duplicate":
+        return True, True
+    if pkt_kind == "late_recovery":
+        return True, False
+    if raw_seq is not None:
+        seq = int(raw_seq)
+        if (rx_sid, seq) in duplicate_late_keys:
+            return True, True
+        if seen_rx_gap_seqs_by_sid is not None and seq in seen_rx_gap_seqs_by_sid.get(rx_sid, set()):
+            return True, True
+        raw_prev_seq = g.get("prev_seq")
+        if raw_prev_seq is not None:
+            raw_prev_sid = g.get("prev_wire_session_id")
+            if raw_prev_sid is None:
+                raw_prev_sid = g.get("prev_session_id")
+            same_session = (
+                (raw_prev_sid is None)
+                or (rx_sid is None)
+                or (int(raw_prev_sid) == rx_sid)
+            )
+            if same_session:
+                prev_seq = int(raw_prev_seq)
+                if prev_seq == seq:
+                    return True, True
+                if prev_seq > seq:
+                    return True, False
+    return False, False
+
+
+def _has_same_session_prev_or_unset(g: dict[str, Any]) -> bool:
+    raw_prev_sid = g.get("prev_wire_session_id")
+    if raw_prev_sid is None:
+        raw_prev_sid = g.get("prev_session_id")
+    rx_sid = _extract_rx_session_id(g, None)
+    return (raw_prev_sid is None) or (rx_sid is None) or (int(raw_prev_sid) == rx_sid)
+
+
+def _has_valid_utc_rx_gap_adjacency(
+    g: dict[str, Any],
+    duplicate_late_keys: set[tuple[int | None, int]],
+    is_dup_or_reorder: bool = False,
+) -> bool:
+    if is_dup_or_reorder or _extract_rx_clock_step(g):
+        return False
+    pkt_kind = g.get("rx_packet_kind")
+    if pkt_kind in ("duplicate", "late_recovery"):
+        return False
+    raw_seq = g.get("seq")
+    raw_prev_seq = g.get("prev_seq")
+    if raw_seq is None or raw_prev_seq is None:
+        return False
+    seq = int(raw_seq)
+    prev_seq = int(raw_prev_seq)
+    rx_sid = _extract_rx_session_id(g, None)
+    if (rx_sid, seq) in duplicate_late_keys:
+        return False
+    same_session = _has_same_session_prev_or_unset(g)
+    return is_valid_rx_adjacency(
+        same_session=same_session,
+        prev_seq=prev_seq,
+        cur_seq=seq,
+        clock_continuous=True,
+        duplicate_or_reorder=False,
+    )
+
+
 def _is_verified_rx_long_gap(
     g: dict[str, Any],
     interval_us: float,
@@ -1335,8 +1878,16 @@ def _is_verified_rx_long_gap(
     kernel_verified_bursts: list[dict[str, Any]],
     pad_ns: int,
     vm_queue_threshold_us: float,
+    duplicate_late_keys: set[tuple[int | None, int]] | None = None,
+    is_dup_or_reorder: bool = False,
 ) -> bool:
     if _extract_rx_clock_step(g) or _is_rx_host_event(g, vm_queue_threshold_us):
+        return False
+    if not _has_valid_utc_rx_gap_adjacency(
+        g,
+        duplicate_late_keys if duplicate_late_keys is not None else set(),
+        is_dup_or_reorder=is_dup_or_reorder,
+    ):
         return False
     tx_g = g.get("tx_gap_us")
     if tx_g is None:
@@ -1367,9 +1918,24 @@ def analyze(
     interval_us: float | None,
     pad_ms: float,
 ) -> dict[str, Any]:
-    interval_us = _resolve_interval_us(interval_us, tx_summary, rx_summary)
-    tx_clean_ceiling_us = interval_us * 2.0
-    vm_queue_threshold_us = interval_us
+    session_intervals, default_interval_us, mixed_cadence_detected = _resolve_session_cadences(
+        tx_records=tx_gaps,
+        tx_summary=tx_summary,
+        rx_records=rx_events,
+        rx_summary=rx_summary,
+        cli_interval_us=interval_us,
+    )
+    session_thresholds_by_sid: dict[int | None, dict[str, int]] = {
+        s: _build_thresholds(iv) for s, iv in session_intervals.items()
+    }
+    session_thresholds_us: dict[str, dict[str, int]] = {
+        (str(s) if s is not None else "default"): th
+        for s, th in session_thresholds_by_sid.items()
+    }
+
+    def _ev_interval_us(rec: dict[str, Any]) -> float:
+        sid = _extract_rx_session_id(rec, None)
+        return session_intervals.get(sid, default_interval_us)
 
     missing_events = [e for e in rx_events if e.get("event") == "missing_seq"]
     late_events = [e for e in rx_events if e.get("event") == "late_recovery"]
@@ -1380,6 +1946,8 @@ def analyze(
     reconciled_sorted_by_sid = recon["reconciled_sorted_by_sid"]
     unrecovered_missing_pkts = recon["unrecovered_missing_pkts"]
     reconciled_missing_pkts = recon["reconciled_missing_pkts"]
+    duplicate_late_keys: set[tuple[int | None, int]] = recon["duplicate_late_keys"]
+    duplicate_late_events = [rx_events[i] for i in sorted(recon["duplicate_late_indices"])]
 
     unrecovered_missing_events: list[dict[str, Any]] = []
     recovered_missing_events: list[dict[str, Any]] = []
@@ -1407,23 +1975,25 @@ def analyze(
     unverified_rx_bursts = 0
     kernel_verified_bursts: list[dict[str, Any]] = []
     for b in rx_bursts:
+        b_vm_th = _ev_interval_us(b)
         if _is_rx_socket_drop_event(b):
             rx_host_attributed_rx_bursts += 1
         elif _extract_rx_clock_step(b):
             clock_step_rx_bursts += 1
-        elif _is_rx_host_event(b, vm_queue_threshold_us):
+        elif _is_rx_host_event(b, b_vm_th):
             rx_host_attributed_rx_bursts += 1
-        elif _is_kernel_verified_rx_burst(b, vm_queue_threshold_us):
+        elif _is_kernel_verified_rx_burst(b, b_vm_th):
             kernel_verified_rx_bursts += 1
             kernel_verified_bursts.append(b)
-        elif _is_app_observed_rx_burst(b, vm_queue_threshold_us):
+        elif _is_app_observed_rx_burst(b, b_vm_th):
             app_observed_rx_bursts += 1
         else:
             unverified_rx_bursts += 1
 
-    # Classify every rx_long_gap, eliminating host/clock artifacts before association claims.
+    # Classify every rx_long_gap, eliminating host/clock/duplicate artifacts before association claims.
     clock_step_rx_gaps = 0
     rx_host_attributed_rx_gaps = 0
+    duplicate_or_reorder_rx_gaps = 0
     host_tx_attributed_rx_gaps = 0
     rx_hole_associated_rx_gaps = 0
     recovered_reorder_associated_rx_gaps = 0
@@ -1431,32 +2001,38 @@ def analyze(
     unverified_rx_gaps = 0
     pad_ns = int(pad_ms * 1_000_000)
 
-    def _is_sender_gap_rx_event(g: dict[str, Any]) -> bool:
-        if _extract_rx_clock_step(g) or _is_rx_host_event(g, vm_queue_threshold_us):
-            return False
-        tx_g = g.get("tx_gap_us")
-        if tx_g is None or float(tx_g) <= tx_clean_ceiling_us:
-            return False
-        g_ns = _extract_event_unix_ns(g)
-        nearby_unrec = g_ns is not None and any(
-            (m_ns := _extract_event_unix_ns(m)) is not None and abs(m_ns - g_ns) <= pad_ns
-            for m in unrecovered_missing_events
-        )
-        nearby_recov = g_ns is not None and any(
-            (m_ns := _extract_event_unix_ns(m)) is not None and abs(m_ns - g_ns) <= pad_ns
-            for m in recovered_missing_events
-        )
-        return not nearby_unrec and not nearby_recov
+    seen_rx_gap_seqs_by_sid: dict[int | None, set[int]] = {}
+    dup_rx_gap_ids: set[int] = set()
+    extra_duplicate_rx_packets = 0
 
     for g in rx_gaps:
+        is_dup, is_exact_dup = _is_duplicate_or_reorder_rx_gap(
+            g, duplicate_late_keys, seen_rx_gap_seqs_by_sid
+        )
+        g_sid = _extract_rx_session_id(g, None)
+        g_seq = int(g["seq"]) if g.get("seq") is not None else None
+        if g_seq is not None:
+            seen_rx_gap_seqs_by_sid.setdefault(g_sid, set()).add(g_seq)
+        if is_dup:
+            dup_rx_gap_ids.add(id(g))
+            if is_exact_dup and (g_seq is None or (g_sid, g_seq) not in duplicate_late_keys):
+                extra_duplicate_rx_packets += 1
+
+        g_int = _ev_interval_us(g)
+        g_tx_ceiling = g_int * 2.0
+        g_vm_th = g_int
+
         if _is_rx_socket_drop_event(g):
             rx_host_attributed_rx_gaps += 1
             continue
         if _extract_rx_clock_step(g):
             clock_step_rx_gaps += 1
             continue
-        if _is_rx_host_event(g, vm_queue_threshold_us):
+        if _is_rx_host_event(g, g_vm_th):
             rx_host_attributed_rx_gaps += 1
+            continue
+        if is_dup:
+            duplicate_or_reorder_rx_gaps += 1
             continue
 
         g_ns = _extract_event_unix_ns(g)
@@ -1471,7 +2047,8 @@ def analyze(
         )
         if (
             tx_g is not None
-            and float(tx_g) > tx_clean_ceiling_us
+            and _has_same_session_prev_or_unset(g)
+            and float(tx_g) > g_tx_ceiling
             and not nearby_unrecovered_loss
             and not nearby_recovered_reorder
         ):
@@ -1481,20 +2058,48 @@ def analyze(
         elif nearby_recovered_reorder:
             recovered_reorder_associated_rx_gaps += 1
         elif _is_verified_rx_long_gap(
-            g, interval_us, tx_clean_ceiling_us, kernel_verified_bursts, pad_ns, vm_queue_threshold_us
+            g,
+            g_int,
+            g_tx_ceiling,
+            kernel_verified_bursts,
+            pad_ns,
+            g_vm_th,
+            duplicate_late_keys=duplicate_late_keys,
+            is_dup_or_reorder=False,
         ):
             kernel_verified_zero_loss_gaps += 1
         else:
             unverified_rx_gaps += 1
 
+    def _is_sender_gap_rx_event(g: dict[str, Any]) -> bool:
+        if id(g) in dup_rx_gap_ids or not _has_same_session_prev_or_unset(g):
+            return False
+        g_int = _ev_interval_us(g)
+        if _extract_rx_clock_step(g) or _is_rx_host_event(g, g_int):
+            return False
+        tx_g = g.get("tx_gap_us")
+        if tx_g is None or float(tx_g) <= g_int * 2.0:
+            return False
+        g_ns = _extract_event_unix_ns(g)
+        nearby_unrec = g_ns is not None and any(
+            (m_ns := _extract_event_unix_ns(m)) is not None and abs(m_ns - g_ns) <= pad_ns
+            for m in unrecovered_missing_events
+        )
+        nearby_recov = g_ns is not None and any(
+            (m_ns := _extract_event_unix_ns(m)) is not None and abs(m_ns - g_ns) <= pad_ns
+            for m in recovered_missing_events
+        )
+        return not nearby_unrec and not nearby_recov
+
     rx_diagnostic_events = [
         r for r in rx_events if r.get("event") in ("missing_seq", "rx_long_gap", "rx_burst")
-    ]
+    ] + duplicate_late_events
     stall_report = []
     counts = {
         "rx_host_artifact": 0,
         "clock_step_artifact": 0,
         "host_tx_gap": 0,
+        "duplicate_or_reorder_association": 0,
         "unverified_rx_hole_association": 0,
         "recovered_reorder_association": 0,
         "kernel_verified_hold_or_burst_association": 0,
@@ -1529,29 +2134,43 @@ def analyze(
         hit_burst = [
             b for b in rx_bursts if (ts := _extract_event_unix_ns(b)) is not None and lo <= ts <= hi
         ]
+        hit_dup_late = [
+            d
+            for d in duplicate_late_events
+            if (ts := _extract_event_unix_ns(d)) is not None and lo <= ts <= hi
+        ]
+        hit_dup_rx_gap = [g for g in hit_rx_gap if id(g) in dup_rx_gap_ids]
 
         hit_rx_socket_drop = [r for r in hit_rx_diag if _is_rx_socket_drop_event(r)]
         hit_clock_step = [r for r in hit_rx_diag if _extract_rx_clock_step(r)]
-        hit_rx_host = [r for r in hit_rx_diag if _is_rx_host_event(r, vm_queue_threshold_us)]
+        hit_rx_host = [r for r in hit_rx_diag if _is_rx_host_event(r, _ev_interval_us(r))]
         hit_sender_rx_gap = [g for g in hit_rx_gap if _is_sender_gap_rx_event(g)]
         hit_kernel_verified_burst = [
-            b for b in hit_burst if _is_kernel_verified_rx_burst(b, vm_queue_threshold_us)
+            b for b in hit_burst if _is_kernel_verified_rx_burst(b, _ev_interval_us(b))
         ]
         hit_app_observed_burst = [
-            b for b in hit_burst if _is_app_observed_rx_burst(b, vm_queue_threshold_us)
+            b for b in hit_burst if _is_app_observed_rx_burst(b, _ev_interval_us(b))
         ]
         hit_verified_rx_gap = [
             g
             for g in hit_rx_gap
             if _is_verified_rx_long_gap(
-                g, interval_us, tx_clean_ceiling_us, kernel_verified_bursts, pad_ns, vm_queue_threshold_us
+                g,
+                _ev_interval_us(g),
+                _ev_interval_us(g) * 2.0,
+                kernel_verified_bursts,
+                pad_ns,
+                _ev_interval_us(g),
+                duplicate_late_keys=duplicate_late_keys,
+                is_dup_or_reorder=(id(g) in dup_rx_gap_ids),
             )
         ]
         hit_unverified_rx_gap = [
             g
             for g in hit_rx_gap
-            if not _extract_rx_clock_step(g)
-            and not _is_rx_host_event(g, vm_queue_threshold_us)
+            if id(g) not in dup_rx_gap_ids
+            and not _extract_rx_clock_step(g)
+            and not _is_rx_host_event(g, _ev_interval_us(g))
             and g not in hit_sender_rx_gap
             and g not in hit_verified_rx_gap
         ]
@@ -1559,7 +2178,7 @@ def analyze(
             b
             for b in hit_burst
             if not _extract_rx_clock_step(b)
-            and not _is_rx_host_event(b, vm_queue_threshold_us)
+            and not _is_rx_host_event(b, _ev_interval_us(b))
             and b not in hit_kernel_verified_burst
             and b not in hit_app_observed_burst
         ]
@@ -1572,6 +2191,8 @@ def analyze(
             label = "host_tx_gap"
         elif hit_rx_host:
             label = "rx_host_artifact"
+        elif hit_dup_rx_gap or hit_dup_late:
+            label = "duplicate_or_reorder_association"
         elif hit_unrecovered_miss:
             label = "unverified_rx_hole_association"
         elif hit_recovered_miss and not hit_kernel_verified_burst:
@@ -1592,6 +2213,7 @@ def analyze(
                 "classification": label,
                 "tx_gaps": len(hit_tx),
                 "sender_rx_gaps": len(hit_sender_rx_gap),
+                "duplicate_or_reorder_events": len(hit_dup_rx_gap) + len(hit_dup_late),
                 "missing_events": len(hit_unrecovered_miss),
                 "unrecovered_missing_events": len(hit_unrecovered_miss),
                 "recovered_missing_events": len(hit_recovered_miss),
@@ -1609,7 +2231,9 @@ def analyze(
             "UTC-window association without per-packet TX send coverage; "
             "cannot establish per-sequence send proof or link-layer/DOCSIS mechanism."
         ),
-        "interval_us": interval_us,
+        "interval_us": default_interval_us,
+        "mixed_cadence_detected": mixed_cadence_detected,
+        "session_thresholds_us": session_thresholds_us,
         "pad_ms": pad_ms,
         "tx_gap_count": len(tx_gaps),
         "rx_missing_events": len(missing_events),
@@ -1624,10 +2248,12 @@ def analyze(
         "live_ledger_overflow_detected": recon["live_ledger_overflow_detected"],
         "rx_late_recoveries": len(late_events),
         "rx_stale_session_packets": recon["stale_session_packets"],
+        "duplicate_rx_packets": recon["duplicate_late_count"] + extra_duplicate_rx_packets,
         "rx_long_gap_count": len(rx_gaps),
         "rx_long_gap_breakdown": {
             "clock_step": clock_step_rx_gaps,
             "rx_host_attributed": rx_host_attributed_rx_gaps,
+            "duplicate_or_reorder": duplicate_or_reorder_rx_gaps,
             "host_tx_attributed": host_tx_attributed_rx_gaps,
             "rx_hole_associated": rx_hole_associated_rx_gaps,
             "recovered_reorder_associated": recovered_reorder_associated_rx_gaps,
@@ -1702,16 +2328,19 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("sequence-matched mode requires both --tx-log and --rx-log")
         tx_records, tx_summary = load_jsonl(args.tx_log)
         rx_records, rx_summary = load_jsonl(args.rx_log)
-        res = analyze_seq_matched(
-            tx_records=tx_records,
-            tx_summary=tx_summary,
-            rx_records=rx_records,
-            rx_summary=rx_summary,
-            interval_us=args.interval_us,
-            tx_late_threshold_us=args.tx_late_threshold_us,
-            rx_gap_threshold_us=args.rx_gap_threshold_us,
-            vm_queue_threshold_us=args.vm_queue_threshold_us,
-        )
+        try:
+            res = analyze_seq_matched(
+                tx_records=tx_records,
+                tx_summary=tx_summary,
+                rx_records=rx_records,
+                rx_summary=rx_summary,
+                interval_us=args.interval_us,
+                tx_late_threshold_us=args.tx_late_threshold_us,
+                rx_gap_threshold_us=args.rx_gap_threshold_us,
+                vm_queue_threshold_us=args.vm_queue_threshold_us,
+            )
+        except ValueError as exc:
+            ap.error(str(exc))
         if args.json:
             print(json.dumps(res, indent=2))
         elif args.markdown:
@@ -1727,7 +2356,10 @@ def main(argv: list[str] | None = None) -> int:
     rx_events, rx_summary = load_jsonl(args.event_log) if args.event_log else ([], None)
     stalls = load_stalls(args.stalls) if args.stalls else []
 
-    res = analyze(tx_gaps, tx_summary, rx_events, rx_summary, stalls, args.interval_us, args.pad_ms)
+    try:
+        res = analyze(tx_gaps, tx_summary, rx_events, rx_summary, stalls, args.interval_us, args.pad_ms)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     if args.json:
         print(json.dumps(res, indent=2))
@@ -1736,7 +2368,10 @@ def main(argv: list[str] | None = None) -> int:
         bbd = res["rx_burst_breakdown"]
         print(f"mode:                     {res['mode']} (scope={res['attribution_scope']})")
         print(f"mechanism_note:           {res['mechanism_note']}")
-        print(f"interval_us:              {res['interval_us']:.1f} us (pad +/- {res['pad_ms']:.0f} ms)")
+        print(
+            f"interval_us:              {res['interval_us']:.1f} us "
+            f"(mixed_cadence={res['mixed_cadence_detected']}, pad +/- {res['pad_ms']:.0f} ms)"
+        )
         print(f"tx_gaps:                  {res['tx_gap_count']}")
         print(
             f"rx_missing_events:        {res['rx_missing_events']} "
@@ -1745,12 +2380,14 @@ def main(argv: list[str] | None = None) -> int:
             f"unknown_send={res['unknown_send_unrecovered_missing_pkts']}, "
             f"reconciled pkts={res['reconciled_missing_pkts']}, "
             f"late_recoveries={res['rx_late_recoveries']}, "
+            f"duplicate_rx_packets={res['duplicate_rx_packets']}, "
             f"live_ledger_overflow={res['live_ledger_overflow_detected']})"
         )
         print(
             f"rx_long_gaps:             {res['rx_long_gap_count']} "
             f"(kernel_verified_gap={bd['kernel_verified_zero_loss_gap']}, "
             f"unverified={bd['unverified_rx_gap']}, "
+            f"duplicate_or_reorder={bd['duplicate_or_reorder']}, "
             f"rx_hole_assoc={bd['rx_hole_associated']}, "
             f"recovered_reorder_assoc={bd['recovered_reorder_associated']}, "
             f"host_tx={bd['host_tx_attributed']}, "
@@ -1772,6 +2409,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"stalls ({res['stalls_analyzed']}):            "
                 f"kernel_verified_hold_or_burst={c['kernel_verified_hold_or_burst_association']}, "
                 f"app_observed_burst={c['app_observed_burst_association']}, "
+                f"duplicate_or_reorder={c['duplicate_or_reorder_association']}, "
                 f"unverified_rx_gap={c['unverified_rx_gap_association']}, "
                 f"unverified_rx_hole={c['unverified_rx_hole_association']}, "
                 f"recovered_reorder={c['recovered_reorder_association']}, "

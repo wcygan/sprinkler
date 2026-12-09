@@ -796,6 +796,9 @@ fn sink_event_log_captures_missing_seq_late_recovery_and_rx_long_gap() {
     assert!(hold_ev["rx_gap_us"].as_f64().unwrap_or(0.0) >= 20_000.0);
     assert_eq!(hold_ev["tx_gap_us"].as_f64(), Some(2_500.0));
     assert_eq!(hold_ev["tx_ns"].as_u64(), Some(15_000_000));
+    assert_eq!(hold_ev["prev_seq"].as_u64(), Some(5));
+    assert_eq!(hold_ev["rx_packet_kind"].as_str(), Some("in_order"));
+    assert_eq!(hold_ev["clock_continuity"].as_bool(), Some(true));
     assert!(hold_ev["utc"].as_str().is_some_and(|s| s.ends_with('Z')));
 
     let burst_ev = lines
@@ -1305,6 +1308,7 @@ fn tx_log_streams_every_packet_and_correlates_with_sink_loopback() {
         md.contains("VerifiedPathHold")
             && md.contains("ConfirmedSendLoss")
             && md.contains("SenderGap")
+            && md.contains("DuplicateOrReorder")
             && md.contains("AppObservedBurst")
             && md.contains("RxSocketDrop")
             && md.contains("ClockStep")
@@ -1423,6 +1427,7 @@ fn correlate_py_synthetic_fault_injection_covers_all_six_classes() {
     assert_eq!(counts["VerifiedPathHold"].as_u64(), Some(1));
     assert_eq!(counts["ConfirmedSendLoss"].as_u64(), Some(2));
     assert_eq!(counts["ClockStep"].as_u64(), Some(0));
+    assert_eq!(counts["DuplicateOrReorder"].as_u64(), Some(0));
     assert_eq!(counts["UnmatchedTx"].as_u64(), Some(0));
     assert_eq!(counts["RecoveredReorder"].as_u64(), Some(0));
     assert_eq!(counts["AppObservedBurst"].as_u64(), Some(0));
@@ -1502,7 +1507,7 @@ fn correlate_py_hardened_classes_block_clock_step_unmatched_unverified_and_recov
             r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":15,"unix_ns":{t15},"userspace_rx_unix_ns":{t15},"rx_gap_us":50000.0,"tx_gap_us":2500.0,"rx_queue_delay_us":1000.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
         ),
         format!(
-            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":99,"unix_ns":{t99},"userspace_rx_unix_ns":{t99},"rx_gap_us":50000.0,"kernel_rx_gap_us":50000.0,"tx_gap_us":2500.0,"rx_queue_delay_us":50.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
+            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":99,"prev_seq":98,"prev_wire_session_id":{sid},"rx_packet_kind":"in_order","clock_continuity":true,"unix_ns":{t99},"userspace_rx_unix_ns":{t99},"rx_gap_us":50000.0,"kernel_rx_gap_us":50000.0,"tx_gap_us":2500.0,"rx_queue_delay_us":50.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
         ),
         format!(
             r#"{{"event":"missing_seq","wire_session_id":{sid},"seq":21,"from_seq":20,"to_seq":20,"missing_count":1,"unix_ns":{t20},"rx_socket_drops":0,"attribution":"wire_loss"}}"#
@@ -1555,6 +1560,7 @@ fn correlate_py_hardened_classes_block_clock_step_unmatched_unverified_and_recov
     assert_eq!(counts["UnmatchedTx"].as_u64(), Some(1));
     assert_eq!(counts["RecoveredReorder"].as_u64(), Some(1));
     assert_eq!(counts["SenderGap"].as_u64(), Some(0));
+    assert_eq!(counts["DuplicateOrReorder"].as_u64(), Some(0));
     assert_eq!(counts["AppObservedBurst"].as_u64(), Some(0));
     assert_eq!(counts["VerifiedPathHold"].as_u64(), Some(0));
     assert_eq!(counts["ConfirmedSendLoss"].as_u64(), Some(0));
@@ -1660,11 +1666,11 @@ fn correlate_py_residuals_a_b_c_end_to_end_sequence_and_utc_modes() {
     let rx_lines = [
         // Residual A1: 50ms sender pause + 50ms kernel RX gap -> SenderGap / host_tx_gap
         format!(
-            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":10,"unix_ns":{t10},"userspace_rx_unix_ns":{t10},"rx_gap_us":50000.0,"kernel_rx_gap_us":50000.0,"tx_gap_us":50000.0,"rx_queue_delay_us":35.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
+            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":10,"prev_seq":9,"prev_wire_session_id":{sid},"rx_packet_kind":"in_order","clock_continuity":true,"unix_ns":{t10},"userspace_rx_unix_ns":{t10},"rx_gap_us":50000.0,"kernel_rx_gap_us":50000.0,"tx_gap_us":50000.0,"rx_queue_delay_us":35.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
         ),
         // Residual A2: borderline tx_delta=4500, rx_delta=5100 (added 600 <= 2500) -> UnverifiedRxGap
         format!(
-            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":15,"unix_ns":{t15},"userspace_rx_unix_ns":{t15},"rx_gap_us":5100.0,"kernel_rx_gap_us":5100.0,"tx_gap_us":4500.0,"rx_queue_delay_us":35.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
+            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":15,"prev_seq":14,"prev_wire_session_id":{sid},"rx_packet_kind":"in_order","clock_continuity":true,"unix_ns":{t15},"userspace_rx_unix_ns":{t15},"rx_gap_us":5100.0,"kernel_rx_gap_us":5100.0,"tx_gap_us":4500.0,"rx_queue_delay_us":35.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
         ),
         // Residual B1: userspace burst with only single kernel_rx_gap_us=100 (no kernel_burst_span_us) -> AppObservedBurst
         format!(
@@ -1684,7 +1690,7 @@ fn correlate_py_residuals_a_b_c_end_to_end_sequence_and_utc_modes() {
         ),
         // Positive Control 2: clean TX 2500us + 50ms kernel RX gap -> VerifiedPathHold
         format!(
-            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":100,"unix_ns":{t100},"userspace_rx_unix_ns":{t100},"rx_gap_us":50000.0,"kernel_rx_gap_us":50000.0,"tx_gap_us":2500.0,"rx_queue_delay_us":25.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
+            r#"{{"event":"rx_long_gap","wire_session_id":{sid},"seq":100,"prev_seq":99,"prev_wire_session_id":{sid},"rx_packet_kind":"in_order","clock_continuity":true,"unix_ns":{t100},"userspace_rx_unix_ns":{t100},"rx_gap_us":50000.0,"kernel_rx_gap_us":50000.0,"tx_gap_us":2500.0,"rx_queue_delay_us":25.0,"rx_socket_drops":0,"attribution":"on_time"}}"#
         ),
         // Positive Control 3: fully covered missing hole [122, 123] (both in TX log) -> ConfirmedSendLoss
         format!(
@@ -1743,6 +1749,7 @@ fn correlate_py_residuals_a_b_c_end_to_end_sequence_and_utc_modes() {
 
     let sc_seq = &seq_json["attribution_counts"];
     assert_eq!(sc_seq["SenderGap"].as_u64(), Some(1));
+    assert_eq!(sc_seq["DuplicateOrReorder"].as_u64(), Some(0));
     assert_eq!(sc_seq["UnverifiedRxGap"].as_u64(), Some(1));
     assert_eq!(sc_seq["AppObservedBurst"].as_u64(), Some(2));
     assert_eq!(sc_seq["UnmatchedTx"].as_u64(), Some(1));

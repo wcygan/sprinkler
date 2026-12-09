@@ -621,7 +621,7 @@ def bimodal.WatcherCoverageCore.on_heartbeat
       }
 
 /-- [sprinkler_core::correlate::compute_send_late_us]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 103:0-105:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 116:0-118:1
     Visibility: public -/
 def correlate.compute_send_late_us
   (actual_ns : Std.U64) (scheduled_ns : Std.U64) : Result Std.U64 := do
@@ -629,7 +629,7 @@ def correlate.compute_send_late_us
   i / 1000#u64
 
 /-- [sprinkler_core::correlate::compute_gap_excess_us]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 109:0-111:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 122:0-124:1
     Visibility: public -/
 def correlate.compute_gap_excess_us
   (rx_delta_us : Std.U64) (expected_interval_us : Std.U64) :
@@ -638,14 +638,14 @@ def correlate.compute_gap_excess_us
   ok (core.num.U64.saturating_sub rx_delta_us expected_interval_us)
 
 /-- [sprinkler_core::correlate::compute_burst_compression_us]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 115:0-117:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 128:0-130:1
     Visibility: public -/
 def correlate.compute_burst_compression_us
   (tx_span_us : Std.U64) (rx_span_us : Std.U64) : Result Std.U64 := do
   ok (core.num.U64.saturating_sub tx_span_us rx_span_us)
 
 /-- [sprinkler_core::correlate::is_compressed_burst]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 122:0-130:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 135:0-143:1
     Visibility: public -/
 def correlate.is_compressed_burst
   (tx_span_us : Std.U64) (rx_span_us : Std.U64) (packet_count : Std.U64) :
@@ -660,14 +660,14 @@ def correlate.is_compressed_burst
          ok (rx_span_us <= i)
 
 /-- [sprinkler_core::correlate::compute_added_rx_gap_us]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 135:0-137:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 148:0-150:1
     Visibility: public -/
 def correlate.compute_added_rx_gap_us
   (rx_delta_us : Std.U64) (tx_delta_us : Std.U64) : Result Std.U64 := do
   ok (core.num.U64.saturating_sub rx_delta_us tx_delta_us)
 
 /-- [sprinkler_core::correlate::added_gap_threshold_us]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 142:0-146:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 155:0-159:1
     Visibility: public -/
 def correlate.added_gap_threshold_us
   (thresholds : correlate.CorrelateThresholds) : Result Std.U64 := do
@@ -675,7 +675,7 @@ def correlate.added_gap_threshold_us
     thresholds.expected_interval_us)
 
 /-- [sprinkler_core::correlate::is_sender_gap]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 151:0-156:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 164:0-169:1
     Visibility: public -/
 def correlate.is_sender_gap
   (tx_delta_us : Std.U64) (thresholds : correlate.CorrelateThresholds) :
@@ -687,7 +687,7 @@ def correlate.is_sender_gap
   ok (tx_delta_us > i)
 
 /-- [sprinkler_core::correlate::has_confirmed_added_rx_gap]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 161:0-168:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 174:0-181:1
     Visibility: public -/
 def correlate.has_confirmed_added_rx_gap
   (rx_delta_us : Std.U64) (tx_delta_us : Std.U64)
@@ -701,8 +701,25 @@ def correlate.has_confirmed_added_rx_gap
     ok (i > i1)
   else ok false
 
+/-- [sprinkler_core::correlate::is_valid_rx_adjacency]:
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 186:0-194:1
+    Visibility: public -/
+def correlate.is_valid_rx_adjacency
+  (same_session : Bool) (prev_seq : Std.U64) (cur_seq : Std.U64)
+  (clock_continuous : Bool) (duplicate_or_reorder : Bool) :
+  Result Bool
+  := do
+  if same_session
+  then
+    if prev_seq < cur_seq
+    then if clock_continuous
+         then ok (¬ duplicate_or_reorder)
+         else ok false
+    else ok false
+  else ok false
+
 /-- [sprinkler_core::correlate::has_verified_path_hold]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 174:0-184:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 201:0-211:1
     Visibility: public -/
 def correlate.has_verified_path_hold
   (sample : correlate.CorrelateSample)
@@ -711,21 +728,27 @@ def correlate.has_verified_path_hold
   := do
   if sample.tx_delta_known
   then
-    if sample.verified_kernel_burst
-    then ok true
-    else
-      if sample.verified_kernel_gap
-      then
-        if sample.rx_delta_us > thresholds.rx_gap_threshold_us
-        then
-          correlate.has_confirmed_added_rx_gap sample.rx_delta_us
-            sample.tx_delta_us thresholds
-        else ok false
-      else ok false
+    if sample.rx_adjacency_valid
+    then
+      if sample.duplicate_or_reorder
+      then ok false
+      else
+        if sample.verified_kernel_burst
+        then ok true
+        else
+          if sample.verified_kernel_gap
+          then
+            if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+            then
+              correlate.has_confirmed_added_rx_gap sample.rx_delta_us
+                sample.tx_delta_us thresholds
+            else ok false
+          else ok false
+    else ok false
   else ok false
 
 /-- [sprinkler_core::correlate::classify_event]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 188:0-227:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 215:0-260:1
     Visibility: public -/
 def correlate.classify_event
   (sample : correlate.CorrelateSample)
@@ -740,19 +763,17 @@ def correlate.classify_event
     else
       if sample.tx_matched
       then
-        if sample.send_late_us > thresholds.tx_late_threshold_us
-        then ok correlate.AttributionClass.LateTx
-        else
+        if sample.duplicate_or_reorder
+        then
           if sample.tx_matched
           then
-            if sample.tx_delta_known
+            if sample.duplicate_or_reorder
             then
-              let b ← correlate.is_sender_gap sample.tx_delta_us thresholds
-              if b
-              then ok correlate.AttributionClass.SenderGap
+              if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
+              then ok correlate.AttributionClass.VmReadDelay
               else
-                if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
-                then ok correlate.AttributionClass.VmReadDelay
+                if sample.duplicate_or_reorder
+                then ok correlate.AttributionClass.DuplicateOrReorder
                 else
                   if sample.unconfirmed_missing_seq > 0#u64
                   then ok correlate.AttributionClass.UnmatchedTx
@@ -762,9 +783,9 @@ def correlate.classify_event
                       if sample.missing_seq > 0#u64
                       then ok correlate.AttributionClass.ConfirmedSendLoss
                       else
-                        let b1 ←
+                        let b ←
                           correlate.has_verified_path_hold sample thresholds
-                        if b1
+                        if b
                         then ok correlate.AttributionClass.VerifiedPathHold
                         else
                           if sample.recovered_seq > 0#u64
@@ -799,10 +820,10 @@ def correlate.classify_event
                                   ok
                                     correlate.AttributionClass.ConfirmedSendLoss
                                 else
-                                  let b1 ←
+                                  let b ←
                                     correlate.has_verified_path_hold sample
                                       thresholds
-                                  if b1
+                                  if b
                                   then
                                     ok
                                       correlate.AttributionClass.VerifiedPathHold
@@ -825,8 +846,606 @@ def correlate.classify_event
                                         else
                                           ok correlate.AttributionClass.Clean
             else
+              if sample.tx_delta_known
+              then
+                let b ← correlate.is_sender_gap sample.tx_delta_us thresholds
+                if b
+                then ok correlate.AttributionClass.SenderGap
+                else
+                  if sample.rx_queue_delay_us >
+                    thresholds.vm_queue_threshold_us
+                  then ok correlate.AttributionClass.VmReadDelay
+                  else
+                    if sample.duplicate_or_reorder
+                    then ok correlate.AttributionClass.DuplicateOrReorder
+                    else
+                      if sample.unconfirmed_missing_seq > 0#u64
+                      then ok correlate.AttributionClass.UnmatchedTx
+                      else
+                        if sample.tx_matched
+                        then
+                          if sample.missing_seq > 0#u64
+                          then ok correlate.AttributionClass.ConfirmedSendLoss
+                          else
+                            let b1 ←
+                              correlate.has_verified_path_hold sample
+                                thresholds
+                            if b1
+                            then ok correlate.AttributionClass.VerifiedPathHold
+                            else
+                              if sample.recovered_seq > 0#u64
+                              then
+                                ok correlate.AttributionClass.RecoveredReorder
+                              else
+                                if sample.app_burst_observed
+                                then
+                                  ok
+                                    correlate.AttributionClass.AppObservedBurst
+                                else
+                                  if sample.rx_delta_us >
+                                    thresholds.rx_gap_threshold_us
+                                  then
+                                    ok
+                                      correlate.AttributionClass.UnverifiedRxGap
+                                  else ok correlate.AttributionClass.Clean
+                        else
+                          if sample.missing_seq > 0#u64
+                          then ok correlate.AttributionClass.UnmatchedTx
+                          else
+                            if sample.rx_delta_us >
+                              thresholds.rx_gap_threshold_us
+                            then ok correlate.AttributionClass.UnmatchedTx
+                            else
+                              if sample.app_burst_observed
+                              then ok correlate.AttributionClass.UnmatchedTx
+                              else
+                                if sample.verified_kernel_burst
+                                then ok correlate.AttributionClass.UnmatchedTx
+                                else
+                                  if sample.verified_kernel_gap
+                                  then
+                                    ok correlate.AttributionClass.UnmatchedTx
+                                  else
+                                    if sample.missing_seq > 0#u64
+                                    then
+                                      ok
+                                        correlate.AttributionClass.ConfirmedSendLoss
+                                    else
+                                      let b1 ←
+                                        correlate.has_verified_path_hold sample
+                                          thresholds
+                                      if b1
+                                      then
+                                        ok
+                                          correlate.AttributionClass.VerifiedPathHold
+                                      else
+                                        if sample.recovered_seq > 0#u64
+                                        then
+                                          ok
+                                            correlate.AttributionClass.RecoveredReorder
+                                        else
+                                          if sample.app_burst_observed
+                                          then
+                                            ok
+                                              correlate.AttributionClass.AppObservedBurst
+                                          else
+                                            if sample.rx_delta_us >
+                                              thresholds.rx_gap_threshold_us
+                                            then
+                                              ok
+                                                correlate.AttributionClass.UnverifiedRxGap
+                                            else
+                                              ok
+                                                correlate.AttributionClass.Clean
+              else
+                if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
+                then ok correlate.AttributionClass.VmReadDelay
+                else
+                  if sample.duplicate_or_reorder
+                  then ok correlate.AttributionClass.DuplicateOrReorder
+                  else
+                    if sample.unconfirmed_missing_seq > 0#u64
+                    then ok correlate.AttributionClass.UnmatchedTx
+                    else
+                      if sample.tx_matched
+                      then
+                        if sample.missing_seq > 0#u64
+                        then ok correlate.AttributionClass.ConfirmedSendLoss
+                        else
+                          let b ←
+                            correlate.has_verified_path_hold sample thresholds
+                          if b
+                          then ok correlate.AttributionClass.VerifiedPathHold
+                          else
+                            if sample.recovered_seq > 0#u64
+                            then ok correlate.AttributionClass.RecoveredReorder
+                            else
+                              if sample.app_burst_observed
+                              then
+                                ok correlate.AttributionClass.AppObservedBurst
+                              else
+                                if sample.rx_delta_us >
+                                  thresholds.rx_gap_threshold_us
+                                then
+                                  ok correlate.AttributionClass.UnverifiedRxGap
+                                else ok correlate.AttributionClass.Clean
+                      else
+                        if sample.missing_seq > 0#u64
+                        then ok correlate.AttributionClass.UnmatchedTx
+                        else
+                          if sample.rx_delta_us >
+                            thresholds.rx_gap_threshold_us
+                          then ok correlate.AttributionClass.UnmatchedTx
+                          else
+                            if sample.app_burst_observed
+                            then ok correlate.AttributionClass.UnmatchedTx
+                            else
+                              if sample.verified_kernel_burst
+                              then ok correlate.AttributionClass.UnmatchedTx
+                              else
+                                if sample.verified_kernel_gap
+                                then ok correlate.AttributionClass.UnmatchedTx
+                                else
+                                  if sample.missing_seq > 0#u64
+                                  then
+                                    ok
+                                      correlate.AttributionClass.ConfirmedSendLoss
+                                  else
+                                    let b ←
+                                      correlate.has_verified_path_hold sample
+                                        thresholds
+                                    if b
+                                    then
+                                      ok
+                                        correlate.AttributionClass.VerifiedPathHold
+                                    else
+                                      if sample.recovered_seq > 0#u64
+                                      then
+                                        ok
+                                          correlate.AttributionClass.RecoveredReorder
+                                      else
+                                        if sample.app_burst_observed
+                                        then
+                                          ok
+                                            correlate.AttributionClass.AppObservedBurst
+                                        else
+                                          if sample.rx_delta_us >
+                                            thresholds.rx_gap_threshold_us
+                                          then
+                                            ok
+                                              correlate.AttributionClass.UnverifiedRxGap
+                                          else
+                                            ok correlate.AttributionClass.Clean
+          else
+            if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
+            then ok correlate.AttributionClass.VmReadDelay
+            else
+              if sample.duplicate_or_reorder
+              then ok correlate.AttributionClass.DuplicateOrReorder
+              else
+                if sample.unconfirmed_missing_seq > 0#u64
+                then ok correlate.AttributionClass.UnmatchedTx
+                else
+                  if sample.tx_matched
+                  then
+                    if sample.missing_seq > 0#u64
+                    then ok correlate.AttributionClass.ConfirmedSendLoss
+                    else
+                      let b ←
+                        correlate.has_verified_path_hold sample thresholds
+                      if b
+                      then ok correlate.AttributionClass.VerifiedPathHold
+                      else
+                        if sample.recovered_seq > 0#u64
+                        then ok correlate.AttributionClass.RecoveredReorder
+                        else
+                          if sample.app_burst_observed
+                          then ok correlate.AttributionClass.AppObservedBurst
+                          else
+                            if sample.rx_delta_us >
+                              thresholds.rx_gap_threshold_us
+                            then ok correlate.AttributionClass.UnverifiedRxGap
+                            else ok correlate.AttributionClass.Clean
+                  else
+                    if sample.missing_seq > 0#u64
+                    then ok correlate.AttributionClass.UnmatchedTx
+                    else
+                      if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                      then ok correlate.AttributionClass.UnmatchedTx
+                      else
+                        if sample.app_burst_observed
+                        then ok correlate.AttributionClass.UnmatchedTx
+                        else
+                          if sample.verified_kernel_burst
+                          then ok correlate.AttributionClass.UnmatchedTx
+                          else
+                            if sample.verified_kernel_gap
+                            then ok correlate.AttributionClass.UnmatchedTx
+                            else
+                              if sample.missing_seq > 0#u64
+                              then
+                                ok correlate.AttributionClass.ConfirmedSendLoss
+                              else
+                                let b ←
+                                  correlate.has_verified_path_hold sample
+                                    thresholds
+                                if b
+                                then
+                                  ok
+                                    correlate.AttributionClass.VerifiedPathHold
+                                else
+                                  if sample.recovered_seq > 0#u64
+                                  then
+                                    ok
+                                      correlate.AttributionClass.RecoveredReorder
+                                  else
+                                    if sample.app_burst_observed
+                                    then
+                                      ok
+                                        correlate.AttributionClass.AppObservedBurst
+                                    else
+                                      if sample.rx_delta_us >
+                                        thresholds.rx_gap_threshold_us
+                                      then
+                                        ok
+                                          correlate.AttributionClass.UnverifiedRxGap
+                                      else ok correlate.AttributionClass.Clean
+        else
+          if sample.send_late_us > thresholds.tx_late_threshold_us
+          then ok correlate.AttributionClass.LateTx
+          else
+            if sample.tx_matched
+            then
+              if sample.duplicate_or_reorder
+              then
+                if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
+                then ok correlate.AttributionClass.VmReadDelay
+                else
+                  if sample.duplicate_or_reorder
+                  then ok correlate.AttributionClass.DuplicateOrReorder
+                  else
+                    if sample.unconfirmed_missing_seq > 0#u64
+                    then ok correlate.AttributionClass.UnmatchedTx
+                    else
+                      if sample.tx_matched
+                      then
+                        if sample.missing_seq > 0#u64
+                        then ok correlate.AttributionClass.ConfirmedSendLoss
+                        else
+                          let b ←
+                            correlate.has_verified_path_hold sample thresholds
+                          if b
+                          then ok correlate.AttributionClass.VerifiedPathHold
+                          else
+                            if sample.recovered_seq > 0#u64
+                            then ok correlate.AttributionClass.RecoveredReorder
+                            else
+                              if sample.app_burst_observed
+                              then
+                                ok correlate.AttributionClass.AppObservedBurst
+                              else
+                                if sample.rx_delta_us >
+                                  thresholds.rx_gap_threshold_us
+                                then
+                                  ok correlate.AttributionClass.UnverifiedRxGap
+                                else ok correlate.AttributionClass.Clean
+                      else
+                        if sample.missing_seq > 0#u64
+                        then ok correlate.AttributionClass.UnmatchedTx
+                        else
+                          if sample.rx_delta_us >
+                            thresholds.rx_gap_threshold_us
+                          then ok correlate.AttributionClass.UnmatchedTx
+                          else
+                            if sample.app_burst_observed
+                            then ok correlate.AttributionClass.UnmatchedTx
+                            else
+                              if sample.verified_kernel_burst
+                              then ok correlate.AttributionClass.UnmatchedTx
+                              else
+                                if sample.verified_kernel_gap
+                                then ok correlate.AttributionClass.UnmatchedTx
+                                else
+                                  if sample.missing_seq > 0#u64
+                                  then
+                                    ok
+                                      correlate.AttributionClass.ConfirmedSendLoss
+                                  else
+                                    let b ←
+                                      correlate.has_verified_path_hold sample
+                                        thresholds
+                                    if b
+                                    then
+                                      ok
+                                        correlate.AttributionClass.VerifiedPathHold
+                                    else
+                                      if sample.recovered_seq > 0#u64
+                                      then
+                                        ok
+                                          correlate.AttributionClass.RecoveredReorder
+                                      else
+                                        if sample.app_burst_observed
+                                        then
+                                          ok
+                                            correlate.AttributionClass.AppObservedBurst
+                                        else
+                                          if sample.rx_delta_us >
+                                            thresholds.rx_gap_threshold_us
+                                          then
+                                            ok
+                                              correlate.AttributionClass.UnverifiedRxGap
+                                          else
+                                            ok correlate.AttributionClass.Clean
+              else
+                if sample.tx_delta_known
+                then
+                  let b ←
+                    correlate.is_sender_gap sample.tx_delta_us thresholds
+                  if b
+                  then ok correlate.AttributionClass.SenderGap
+                  else
+                    if sample.rx_queue_delay_us >
+                      thresholds.vm_queue_threshold_us
+                    then ok correlate.AttributionClass.VmReadDelay
+                    else
+                      if sample.duplicate_or_reorder
+                      then ok correlate.AttributionClass.DuplicateOrReorder
+                      else
+                        if sample.unconfirmed_missing_seq > 0#u64
+                        then ok correlate.AttributionClass.UnmatchedTx
+                        else
+                          if sample.tx_matched
+                          then
+                            if sample.missing_seq > 0#u64
+                            then
+                              ok correlate.AttributionClass.ConfirmedSendLoss
+                            else
+                              let b1 ←
+                                correlate.has_verified_path_hold sample
+                                  thresholds
+                              if b1
+                              then
+                                ok correlate.AttributionClass.VerifiedPathHold
+                              else
+                                if sample.recovered_seq > 0#u64
+                                then
+                                  ok
+                                    correlate.AttributionClass.RecoveredReorder
+                                else
+                                  if sample.app_burst_observed
+                                  then
+                                    ok
+                                      correlate.AttributionClass.AppObservedBurst
+                                  else
+                                    if sample.rx_delta_us >
+                                      thresholds.rx_gap_threshold_us
+                                    then
+                                      ok
+                                        correlate.AttributionClass.UnverifiedRxGap
+                                    else ok correlate.AttributionClass.Clean
+                          else
+                            if sample.missing_seq > 0#u64
+                            then ok correlate.AttributionClass.UnmatchedTx
+                            else
+                              if sample.rx_delta_us >
+                                thresholds.rx_gap_threshold_us
+                              then ok correlate.AttributionClass.UnmatchedTx
+                              else
+                                if sample.app_burst_observed
+                                then ok correlate.AttributionClass.UnmatchedTx
+                                else
+                                  if sample.verified_kernel_burst
+                                  then
+                                    ok correlate.AttributionClass.UnmatchedTx
+                                  else
+                                    if sample.verified_kernel_gap
+                                    then
+                                      ok correlate.AttributionClass.UnmatchedTx
+                                    else
+                                      if sample.missing_seq > 0#u64
+                                      then
+                                        ok
+                                          correlate.AttributionClass.ConfirmedSendLoss
+                                      else
+                                        let b1 ←
+                                          correlate.has_verified_path_hold
+                                            sample thresholds
+                                        if b1
+                                        then
+                                          ok
+                                            correlate.AttributionClass.VerifiedPathHold
+                                        else
+                                          if sample.recovered_seq > 0#u64
+                                          then
+                                            ok
+                                              correlate.AttributionClass.RecoveredReorder
+                                          else
+                                            if sample.app_burst_observed
+                                            then
+                                              ok
+                                                correlate.AttributionClass.AppObservedBurst
+                                            else
+                                              if sample.rx_delta_us >
+                                                thresholds.rx_gap_threshold_us
+                                              then
+                                                ok
+                                                  correlate.AttributionClass.UnverifiedRxGap
+                                              else
+                                                ok
+                                                  correlate.AttributionClass.Clean
+                else
+                  if sample.rx_queue_delay_us >
+                    thresholds.vm_queue_threshold_us
+                  then ok correlate.AttributionClass.VmReadDelay
+                  else
+                    if sample.duplicate_or_reorder
+                    then ok correlate.AttributionClass.DuplicateOrReorder
+                    else
+                      if sample.unconfirmed_missing_seq > 0#u64
+                      then ok correlate.AttributionClass.UnmatchedTx
+                      else
+                        if sample.tx_matched
+                        then
+                          if sample.missing_seq > 0#u64
+                          then ok correlate.AttributionClass.ConfirmedSendLoss
+                          else
+                            let b ←
+                              correlate.has_verified_path_hold sample
+                                thresholds
+                            if b
+                            then ok correlate.AttributionClass.VerifiedPathHold
+                            else
+                              if sample.recovered_seq > 0#u64
+                              then
+                                ok correlate.AttributionClass.RecoveredReorder
+                              else
+                                if sample.app_burst_observed
+                                then
+                                  ok
+                                    correlate.AttributionClass.AppObservedBurst
+                                else
+                                  if sample.rx_delta_us >
+                                    thresholds.rx_gap_threshold_us
+                                  then
+                                    ok
+                                      correlate.AttributionClass.UnverifiedRxGap
+                                  else ok correlate.AttributionClass.Clean
+                        else
+                          if sample.missing_seq > 0#u64
+                          then ok correlate.AttributionClass.UnmatchedTx
+                          else
+                            if sample.rx_delta_us >
+                              thresholds.rx_gap_threshold_us
+                            then ok correlate.AttributionClass.UnmatchedTx
+                            else
+                              if sample.app_burst_observed
+                              then ok correlate.AttributionClass.UnmatchedTx
+                              else
+                                if sample.verified_kernel_burst
+                                then ok correlate.AttributionClass.UnmatchedTx
+                                else
+                                  if sample.verified_kernel_gap
+                                  then
+                                    ok correlate.AttributionClass.UnmatchedTx
+                                  else
+                                    if sample.missing_seq > 0#u64
+                                    then
+                                      ok
+                                        correlate.AttributionClass.ConfirmedSendLoss
+                                    else
+                                      let b ←
+                                        correlate.has_verified_path_hold sample
+                                          thresholds
+                                      if b
+                                      then
+                                        ok
+                                          correlate.AttributionClass.VerifiedPathHold
+                                      else
+                                        if sample.recovered_seq > 0#u64
+                                        then
+                                          ok
+                                            correlate.AttributionClass.RecoveredReorder
+                                        else
+                                          if sample.app_burst_observed
+                                          then
+                                            ok
+                                              correlate.AttributionClass.AppObservedBurst
+                                          else
+                                            if sample.rx_delta_us >
+                                              thresholds.rx_gap_threshold_us
+                                            then
+                                              ok
+                                                correlate.AttributionClass.UnverifiedRxGap
+                                            else
+                                              ok
+                                                correlate.AttributionClass.Clean
+            else
               if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
               then ok correlate.AttributionClass.VmReadDelay
+              else
+                if sample.duplicate_or_reorder
+                then ok correlate.AttributionClass.DuplicateOrReorder
+                else
+                  if sample.unconfirmed_missing_seq > 0#u64
+                  then ok correlate.AttributionClass.UnmatchedTx
+                  else
+                    if sample.tx_matched
+                    then
+                      if sample.missing_seq > 0#u64
+                      then ok correlate.AttributionClass.ConfirmedSendLoss
+                      else
+                        let b ←
+                          correlate.has_verified_path_hold sample thresholds
+                        if b
+                        then ok correlate.AttributionClass.VerifiedPathHold
+                        else
+                          if sample.recovered_seq > 0#u64
+                          then ok correlate.AttributionClass.RecoveredReorder
+                          else
+                            if sample.app_burst_observed
+                            then ok correlate.AttributionClass.AppObservedBurst
+                            else
+                              if sample.rx_delta_us >
+                                thresholds.rx_gap_threshold_us
+                              then
+                                ok correlate.AttributionClass.UnverifiedRxGap
+                              else ok correlate.AttributionClass.Clean
+                    else
+                      if sample.missing_seq > 0#u64
+                      then ok correlate.AttributionClass.UnmatchedTx
+                      else
+                        if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                        then ok correlate.AttributionClass.UnmatchedTx
+                        else
+                          if sample.app_burst_observed
+                          then ok correlate.AttributionClass.UnmatchedTx
+                          else
+                            if sample.verified_kernel_burst
+                            then ok correlate.AttributionClass.UnmatchedTx
+                            else
+                              if sample.verified_kernel_gap
+                              then ok correlate.AttributionClass.UnmatchedTx
+                              else
+                                if sample.missing_seq > 0#u64
+                                then
+                                  ok
+                                    correlate.AttributionClass.ConfirmedSendLoss
+                                else
+                                  let b ←
+                                    correlate.has_verified_path_hold sample
+                                      thresholds
+                                  if b
+                                  then
+                                    ok
+                                      correlate.AttributionClass.VerifiedPathHold
+                                  else
+                                    if sample.recovered_seq > 0#u64
+                                    then
+                                      ok
+                                        correlate.AttributionClass.RecoveredReorder
+                                    else
+                                      if sample.app_burst_observed
+                                      then
+                                        ok
+                                          correlate.AttributionClass.AppObservedBurst
+                                      else
+                                        if sample.rx_delta_us >
+                                          thresholds.rx_gap_threshold_us
+                                        then
+                                          ok
+                                            correlate.AttributionClass.UnverifiedRxGap
+                                        else
+                                          ok correlate.AttributionClass.Clean
+      else
+        if sample.tx_matched
+        then
+          if sample.duplicate_or_reorder
+          then
+            if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
+            then ok correlate.AttributionClass.VmReadDelay
+            else
+              if sample.duplicate_or_reorder
+              then ok correlate.AttributionClass.DuplicateOrReorder
               else
                 if sample.unconfirmed_missing_seq > 0#u64
                 then ok correlate.AttributionClass.UnmatchedTx
@@ -896,157 +1515,173 @@ def correlate.classify_event
                                           correlate.AttributionClass.UnverifiedRxGap
                                       else ok correlate.AttributionClass.Clean
           else
-            if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
-            then ok correlate.AttributionClass.VmReadDelay
-            else
-              if sample.unconfirmed_missing_seq > 0#u64
-              then ok correlate.AttributionClass.UnmatchedTx
+            if sample.tx_delta_known
+            then
+              let b ← correlate.is_sender_gap sample.tx_delta_us thresholds
+              if b
+              then ok correlate.AttributionClass.SenderGap
               else
-                if sample.tx_matched
-                then
-                  if sample.missing_seq > 0#u64
-                  then ok correlate.AttributionClass.ConfirmedSendLoss
+                if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
+                then ok correlate.AttributionClass.VmReadDelay
+                else
+                  if sample.duplicate_or_reorder
+                  then ok correlate.AttributionClass.DuplicateOrReorder
                   else
-                    let b ←
-                      correlate.has_verified_path_hold sample thresholds
-                    if b
-                    then ok correlate.AttributionClass.VerifiedPathHold
+                    if sample.unconfirmed_missing_seq > 0#u64
+                    then ok correlate.AttributionClass.UnmatchedTx
                     else
-                      if sample.recovered_seq > 0#u64
-                      then ok correlate.AttributionClass.RecoveredReorder
+                      if sample.tx_matched
+                      then
+                        if sample.missing_seq > 0#u64
+                        then ok correlate.AttributionClass.ConfirmedSendLoss
+                        else
+                          let b1 ←
+                            correlate.has_verified_path_hold sample thresholds
+                          if b1
+                          then ok correlate.AttributionClass.VerifiedPathHold
+                          else
+                            if sample.recovered_seq > 0#u64
+                            then ok correlate.AttributionClass.RecoveredReorder
+                            else
+                              if sample.app_burst_observed
+                              then
+                                ok correlate.AttributionClass.AppObservedBurst
+                              else
+                                if sample.rx_delta_us >
+                                  thresholds.rx_gap_threshold_us
+                                then
+                                  ok correlate.AttributionClass.UnverifiedRxGap
+                                else ok correlate.AttributionClass.Clean
                       else
-                        if sample.app_burst_observed
-                        then ok correlate.AttributionClass.AppObservedBurst
+                        if sample.missing_seq > 0#u64
+                        then ok correlate.AttributionClass.UnmatchedTx
                         else
                           if sample.rx_delta_us >
                             thresholds.rx_gap_threshold_us
-                          then ok correlate.AttributionClass.UnverifiedRxGap
-                          else ok correlate.AttributionClass.Clean
-                else
-                  if sample.missing_seq > 0#u64
-                  then ok correlate.AttributionClass.UnmatchedTx
-                  else
-                    if sample.rx_delta_us > thresholds.rx_gap_threshold_us
-                    then ok correlate.AttributionClass.UnmatchedTx
-                    else
-                      if sample.app_burst_observed
-                      then ok correlate.AttributionClass.UnmatchedTx
-                      else
-                        if sample.verified_kernel_burst
-                        then ok correlate.AttributionClass.UnmatchedTx
-                        else
-                          if sample.verified_kernel_gap
                           then ok correlate.AttributionClass.UnmatchedTx
                           else
-                            if sample.missing_seq > 0#u64
-                            then
-                              ok correlate.AttributionClass.ConfirmedSendLoss
+                            if sample.app_burst_observed
+                            then ok correlate.AttributionClass.UnmatchedTx
                             else
-                              let b ←
-                                correlate.has_verified_path_hold sample
-                                  thresholds
-                              if b
-                              then
-                                ok correlate.AttributionClass.VerifiedPathHold
+                              if sample.verified_kernel_burst
+                              then ok correlate.AttributionClass.UnmatchedTx
                               else
-                                if sample.recovered_seq > 0#u64
-                                then
-                                  ok
-                                    correlate.AttributionClass.RecoveredReorder
+                                if sample.verified_kernel_gap
+                                then ok correlate.AttributionClass.UnmatchedTx
                                 else
-                                  if sample.app_burst_observed
+                                  if sample.missing_seq > 0#u64
                                   then
                                     ok
-                                      correlate.AttributionClass.AppObservedBurst
+                                      correlate.AttributionClass.ConfirmedSendLoss
                                   else
-                                    if sample.rx_delta_us >
-                                      thresholds.rx_gap_threshold_us
+                                    let b1 ←
+                                      correlate.has_verified_path_hold sample
+                                        thresholds
+                                    if b1
                                     then
                                       ok
-                                        correlate.AttributionClass.UnverifiedRxGap
-                                    else ok correlate.AttributionClass.Clean
-      else
-        if sample.tx_matched
-        then
-          if sample.tx_delta_known
-          then
-            let b ← correlate.is_sender_gap sample.tx_delta_us thresholds
-            if b
-            then ok correlate.AttributionClass.SenderGap
+                                        correlate.AttributionClass.VerifiedPathHold
+                                    else
+                                      if sample.recovered_seq > 0#u64
+                                      then
+                                        ok
+                                          correlate.AttributionClass.RecoveredReorder
+                                      else
+                                        if sample.app_burst_observed
+                                        then
+                                          ok
+                                            correlate.AttributionClass.AppObservedBurst
+                                        else
+                                          if sample.rx_delta_us >
+                                            thresholds.rx_gap_threshold_us
+                                          then
+                                            ok
+                                              correlate.AttributionClass.UnverifiedRxGap
+                                          else
+                                            ok correlate.AttributionClass.Clean
             else
               if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
               then ok correlate.AttributionClass.VmReadDelay
               else
-                if sample.unconfirmed_missing_seq > 0#u64
-                then ok correlate.AttributionClass.UnmatchedTx
+                if sample.duplicate_or_reorder
+                then ok correlate.AttributionClass.DuplicateOrReorder
                 else
-                  if sample.tx_matched
-                  then
-                    if sample.missing_seq > 0#u64
-                    then ok correlate.AttributionClass.ConfirmedSendLoss
-                    else
-                      let b1 ←
-                        correlate.has_verified_path_hold sample thresholds
-                      if b1
-                      then ok correlate.AttributionClass.VerifiedPathHold
-                      else
-                        if sample.recovered_seq > 0#u64
-                        then ok correlate.AttributionClass.RecoveredReorder
-                        else
-                          if sample.app_burst_observed
-                          then ok correlate.AttributionClass.AppObservedBurst
-                          else
-                            if sample.rx_delta_us >
-                              thresholds.rx_gap_threshold_us
-                            then ok correlate.AttributionClass.UnverifiedRxGap
-                            else ok correlate.AttributionClass.Clean
+                  if sample.unconfirmed_missing_seq > 0#u64
+                  then ok correlate.AttributionClass.UnmatchedTx
                   else
-                    if sample.missing_seq > 0#u64
-                    then ok correlate.AttributionClass.UnmatchedTx
+                    if sample.tx_matched
+                    then
+                      if sample.missing_seq > 0#u64
+                      then ok correlate.AttributionClass.ConfirmedSendLoss
+                      else
+                        let b ←
+                          correlate.has_verified_path_hold sample thresholds
+                        if b
+                        then ok correlate.AttributionClass.VerifiedPathHold
+                        else
+                          if sample.recovered_seq > 0#u64
+                          then ok correlate.AttributionClass.RecoveredReorder
+                          else
+                            if sample.app_burst_observed
+                            then ok correlate.AttributionClass.AppObservedBurst
+                            else
+                              if sample.rx_delta_us >
+                                thresholds.rx_gap_threshold_us
+                              then
+                                ok correlate.AttributionClass.UnverifiedRxGap
+                              else ok correlate.AttributionClass.Clean
                     else
-                      if sample.rx_delta_us > thresholds.rx_gap_threshold_us
+                      if sample.missing_seq > 0#u64
                       then ok correlate.AttributionClass.UnmatchedTx
                       else
-                        if sample.app_burst_observed
+                        if sample.rx_delta_us > thresholds.rx_gap_threshold_us
                         then ok correlate.AttributionClass.UnmatchedTx
                         else
-                          if sample.verified_kernel_burst
+                          if sample.app_burst_observed
                           then ok correlate.AttributionClass.UnmatchedTx
                           else
-                            if sample.verified_kernel_gap
+                            if sample.verified_kernel_burst
                             then ok correlate.AttributionClass.UnmatchedTx
                             else
-                              if sample.missing_seq > 0#u64
-                              then
-                                ok correlate.AttributionClass.ConfirmedSendLoss
+                              if sample.verified_kernel_gap
+                              then ok correlate.AttributionClass.UnmatchedTx
                               else
-                                let b1 ←
-                                  correlate.has_verified_path_hold sample
-                                    thresholds
-                                if b1
+                                if sample.missing_seq > 0#u64
                                 then
                                   ok
-                                    correlate.AttributionClass.VerifiedPathHold
+                                    correlate.AttributionClass.ConfirmedSendLoss
                                 else
-                                  if sample.recovered_seq > 0#u64
+                                  let b ←
+                                    correlate.has_verified_path_hold sample
+                                      thresholds
+                                  if b
                                   then
                                     ok
-                                      correlate.AttributionClass.RecoveredReorder
+                                      correlate.AttributionClass.VerifiedPathHold
                                   else
-                                    if sample.app_burst_observed
+                                    if sample.recovered_seq > 0#u64
                                     then
                                       ok
-                                        correlate.AttributionClass.AppObservedBurst
+                                        correlate.AttributionClass.RecoveredReorder
                                     else
-                                      if sample.rx_delta_us >
-                                        thresholds.rx_gap_threshold_us
+                                      if sample.app_burst_observed
                                       then
                                         ok
-                                          correlate.AttributionClass.UnverifiedRxGap
-                                      else ok correlate.AttributionClass.Clean
+                                          correlate.AttributionClass.AppObservedBurst
+                                      else
+                                        if sample.rx_delta_us >
+                                          thresholds.rx_gap_threshold_us
+                                        then
+                                          ok
+                                            correlate.AttributionClass.UnverifiedRxGap
+                                        else
+                                          ok correlate.AttributionClass.Clean
+        else
+          if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
+          then ok correlate.AttributionClass.VmReadDelay
           else
-            if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
-            then ok correlate.AttributionClass.VmReadDelay
+            if sample.duplicate_or_reorder
+            then ok correlate.AttributionClass.DuplicateOrReorder
             else
               if sample.unconfirmed_missing_seq > 0#u64
               then ok correlate.AttributionClass.UnmatchedTx
@@ -1114,74 +1749,9 @@ def correlate.classify_event
                                       ok
                                         correlate.AttributionClass.UnverifiedRxGap
                                     else ok correlate.AttributionClass.Clean
-        else
-          if sample.rx_queue_delay_us > thresholds.vm_queue_threshold_us
-          then ok correlate.AttributionClass.VmReadDelay
-          else
-            if sample.unconfirmed_missing_seq > 0#u64
-            then ok correlate.AttributionClass.UnmatchedTx
-            else
-              if sample.tx_matched
-              then
-                if sample.missing_seq > 0#u64
-                then ok correlate.AttributionClass.ConfirmedSendLoss
-                else
-                  let b ← correlate.has_verified_path_hold sample thresholds
-                  if b
-                  then ok correlate.AttributionClass.VerifiedPathHold
-                  else
-                    if sample.recovered_seq > 0#u64
-                    then ok correlate.AttributionClass.RecoveredReorder
-                    else
-                      if sample.app_burst_observed
-                      then ok correlate.AttributionClass.AppObservedBurst
-                      else
-                        if sample.rx_delta_us > thresholds.rx_gap_threshold_us
-                        then ok correlate.AttributionClass.UnverifiedRxGap
-                        else ok correlate.AttributionClass.Clean
-              else
-                if sample.missing_seq > 0#u64
-                then ok correlate.AttributionClass.UnmatchedTx
-                else
-                  if sample.rx_delta_us > thresholds.rx_gap_threshold_us
-                  then ok correlate.AttributionClass.UnmatchedTx
-                  else
-                    if sample.app_burst_observed
-                    then ok correlate.AttributionClass.UnmatchedTx
-                    else
-                      if sample.verified_kernel_burst
-                      then ok correlate.AttributionClass.UnmatchedTx
-                      else
-                        if sample.verified_kernel_gap
-                        then ok correlate.AttributionClass.UnmatchedTx
-                        else
-                          if sample.missing_seq > 0#u64
-                          then ok correlate.AttributionClass.ConfirmedSendLoss
-                          else
-                            let b ←
-                              correlate.has_verified_path_hold sample
-                                thresholds
-                            if b
-                            then ok correlate.AttributionClass.VerifiedPathHold
-                            else
-                              if sample.recovered_seq > 0#u64
-                              then
-                                ok correlate.AttributionClass.RecoveredReorder
-                              else
-                                if sample.app_burst_observed
-                                then
-                                  ok
-                                    correlate.AttributionClass.AppObservedBurst
-                                else
-                                  if sample.rx_delta_us >
-                                    thresholds.rx_gap_threshold_us
-                                  then
-                                    ok
-                                      correlate.AttributionClass.UnverifiedRxGap
-                                  else ok correlate.AttributionClass.Clean
 
 /-- [sprinkler_core::correlate::is_wire_attributed]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 232:0-247:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 265:0-281:1
     Visibility: public -/
 def correlate.is_wire_attributed
   («class» : correlate.AttributionClass) : Result Bool := do
@@ -1192,6 +1762,7 @@ def correlate.is_wire_attributed
   | correlate.AttributionClass.LateTx => ok false
   | correlate.AttributionClass.SenderGap => ok false
   | correlate.AttributionClass.VmReadDelay => ok false
+  | correlate.AttributionClass.DuplicateOrReorder => ok false
   | correlate.AttributionClass.UnmatchedTx => ok false
   | correlate.AttributionClass.RecoveredReorder => ok false
   | correlate.AttributionClass.AppObservedBurst => ok false
@@ -1200,7 +1771,7 @@ def correlate.is_wire_attributed
   | correlate.AttributionClass.VerifiedPathHold => ok true
 
 /-- [sprinkler_core::correlate::is_host_attributed]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 252:0-267:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 286:0-302:1
     Visibility: public -/
 def correlate.is_host_attributed
   («class» : correlate.AttributionClass) : Result Bool := do
@@ -1211,6 +1782,7 @@ def correlate.is_host_attributed
   | correlate.AttributionClass.LateTx => ok true
   | correlate.AttributionClass.SenderGap => ok true
   | correlate.AttributionClass.VmReadDelay => ok true
+  | correlate.AttributionClass.DuplicateOrReorder => ok false
   | correlate.AttributionClass.UnmatchedTx => ok false
   | correlate.AttributionClass.RecoveredReorder => ok false
   | correlate.AttributionClass.AppObservedBurst => ok false
@@ -1219,7 +1791,7 @@ def correlate.is_host_attributed
   | correlate.AttributionClass.VerifiedPathHold => ok false
 
 /-- [sprinkler_core::correlate::is_indeterminate]:
-    Source: 'crates/sprinkler-core/src/correlate.rs', lines 272:0-287:1
+    Source: 'crates/sprinkler-core/src/correlate.rs', lines 308:0-324:1
     Visibility: public -/
 def correlate.is_indeterminate
   («class» : correlate.AttributionClass) : Result Bool := do
@@ -1230,6 +1802,7 @@ def correlate.is_indeterminate
   | correlate.AttributionClass.LateTx => ok false
   | correlate.AttributionClass.SenderGap => ok false
   | correlate.AttributionClass.VmReadDelay => ok false
+  | correlate.AttributionClass.DuplicateOrReorder => ok true
   | correlate.AttributionClass.UnmatchedTx => ok true
   | correlate.AttributionClass.RecoveredReorder => ok true
   | correlate.AttributionClass.AppObservedBurst => ok true
