@@ -1,10 +1,12 @@
 //! Pure, zero-allocation Sans-I/O sink state machine:
 //! - Sequence tracking (`received`, `missing`, `out_of_order`, `invalid_magic`, `highest_seq`)
 //! - Fixed-capacity `MissingWindow` (`[u64; 1024]`, O(1) bounded memory, no `HashSet`)
-//! - Multi-session reset detection
+//! - Fixed-capacity `RetiredSessions` ring buffer (`[u64; 16]`) for v2 straggler immunity
+//! - Multi-session reset detection (v2 explicit `wire_session_id` + legacy v1 heuristic)
 //! - Compressed-release `BurstTrackerCore`
 
 pub const MISSING_WINDOW_CAP: usize = 1024;
+pub const RETIRED_SESSIONS_CAP: usize = 16;
 pub const SESSION_RESET_IDLE_NS: u64 = 2_000_000_000;
 pub const SESSION_RESET_MIN_HI: u64 = 64;
 
@@ -61,6 +63,66 @@ impl Default for MissingWindow {
     }
 }
 
+/// Fixed-capacity ring buffer of recently retired v2 session IDs (zero heap allocations).
+#[cfg_attr(not(aeneas), derive(Debug, Clone, Copy, PartialEq, Eq))]
+pub struct RetiredSessions {
+    pub ids: [u64; RETIRED_SESSIONS_CAP],
+    pub len: usize,
+    pub next_slot: usize,
+}
+
+impl RetiredSessions {
+    pub fn new() -> Self {
+        Self {
+            ids: [0u64; RETIRED_SESSIONS_CAP],
+            len: 0,
+            next_slot: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.next_slot = 0;
+    }
+
+    /// Returns `true` if `sid` is currently recorded as a retired session ID.
+    pub fn contains(&self, sid: u64) -> bool {
+        let mut i: usize = 0;
+        while i < self.len {
+            if self.ids[i] == sid {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Inserts `sid` into the ring buffer, deduplicating existing entries and evicting
+    /// the oldest slot once full.
+    pub fn insert(&mut self, sid: u64) {
+        if self.contains(sid) {
+            return;
+        }
+        if self.len < RETIRED_SESSIONS_CAP {
+            self.ids[self.len] = sid;
+            self.len += 1;
+        } else {
+            self.ids[self.next_slot] = sid;
+            if self.next_slot + 1 < RETIRED_SESSIONS_CAP {
+                self.next_slot += 1;
+            } else {
+                self.next_slot = 0;
+            }
+        }
+    }
+}
+
+impl Default for RetiredSessions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg_attr(not(aeneas), derive(Debug, Clone, Copy, PartialEq, Eq))]
 pub enum SeqOutcome {
     FirstPacket,
@@ -76,10 +138,15 @@ pub enum SeqOutcome {
     SessionReset {
         prev_highest_seq: u64,
     },
+    StaleSessionPacket {
+        packet_session_id: u64,
+        active_session_id: u64,
+    },
 }
 
 /// Pure predicate deciding whether an incoming stamped packet starts a fresh session
 /// under `--multi-session` mode.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn should_reset_session(
     multi_session: bool,
@@ -88,6 +155,8 @@ pub fn should_reset_session(
     highest_seq: Option<u64>,
     last_tx_ns: Option<u64>,
     raw_rx_gap_ns: Option<u64>,
+    active_session_id: Option<u64>,
+    wire_session_id: Option<u64>,
 ) -> bool {
     if !multi_session {
         return false;
@@ -96,19 +165,25 @@ pub fn should_reset_session(
         Some(h) => h,
         None => return false,
     };
-    let idle_enough = match raw_rx_gap_ns {
-        Some(g) => g >= SESSION_RESET_IDLE_NS,
-        None => false,
-    };
-    if seq == 0 && (hi >= SESSION_RESET_MIN_HI || idle_enough) {
-        return true;
-    }
-    if idle_enough && seq < hi {
-        if let Some(prev_tx) = last_tx_ns {
-            return tx_ns < prev_tx;
+    match (active_session_id, wire_session_id) {
+        (Some(active), Some(incoming)) => active != incoming,
+        (None, Some(_)) | (Some(_), None) => true,
+        (None, None) => {
+            let idle_enough = match raw_rx_gap_ns {
+                Some(g) => g >= SESSION_RESET_IDLE_NS,
+                None => false,
+            };
+            if seq == 0 && (hi >= SESSION_RESET_MIN_HI || idle_enough) {
+                return true;
+            }
+            if idle_enough && seq < hi {
+                if let Some(prev_tx) = last_tx_ns {
+                    return tx_ns < prev_tx;
+                }
+            }
+            false
         }
     }
-    false
 }
 
 /// Pure sequence-tracking state machine for stamped packets.
@@ -119,9 +194,12 @@ pub struct SinkSeqState {
     pub out_of_order: u64,
     pub invalid_magic: u64,
     pub session_resets: u64,
+    pub stale_session_packets: u64,
     pub highest_seq: Option<u64>,
     pub last_tx_ns: Option<u64>,
+    pub active_session_id: Option<u64>,
     pub missing_window: MissingWindow,
+    pub retired_sessions: RetiredSessions,
 }
 
 impl SinkSeqState {
@@ -132,9 +210,12 @@ impl SinkSeqState {
             out_of_order: 0,
             invalid_magic: 0,
             session_resets: 0,
+            stale_session_packets: 0,
             highest_seq: None,
             last_tx_ns: None,
+            active_session_id: None,
             missing_window: MissingWindow::new(),
+            retired_sessions: RetiredSessions::new(),
         }
     }
 
@@ -153,8 +234,26 @@ impl SinkSeqState {
         tx_ns: u64,
         multi_session: bool,
         raw_rx_gap_ns: Option<u64>,
+        wire_session_id: Option<u64>,
     ) -> (SeqOutcome, Option<u64>) {
         self.received = self.received.saturating_add(1);
+
+        if multi_session {
+            if let (Some(_), Some(active_sid), Some(in_sid)) =
+                (self.highest_seq, self.active_session_id, wire_session_id)
+            {
+                if in_sid != active_sid && self.retired_sessions.contains(in_sid) {
+                    self.stale_session_packets = self.stale_session_packets.saturating_add(1);
+                    return (
+                        SeqOutcome::StaleSessionPacket {
+                            packet_session_id: in_sid,
+                            active_session_id: active_sid,
+                        },
+                        None,
+                    );
+                }
+            }
+        }
 
         if should_reset_session(
             multi_session,
@@ -163,11 +262,23 @@ impl SinkSeqState {
             self.highest_seq,
             self.last_tx_ns,
             raw_rx_gap_ns,
+            self.active_session_id,
+            wire_session_id,
         ) {
+            if let Some(old_sid) = self.active_session_id {
+                let retire = match wire_session_id {
+                    Some(in_sid) => in_sid != old_sid,
+                    None => true,
+                };
+                if retire {
+                    self.retired_sessions.insert(old_sid);
+                }
+            }
             let prev_hi = self.highest_seq.unwrap_or(0);
             self.session_resets = self.session_resets.saturating_add(1);
             self.highest_seq = Some(seq);
             self.last_tx_ns = Some(tx_ns);
+            self.active_session_id = wire_session_id;
             self.missing_window.clear();
             return (
                 SeqOutcome::SessionReset {
@@ -181,6 +292,7 @@ impl SinkSeqState {
             None => {
                 self.highest_seq = Some(seq);
                 self.last_tx_ns = Some(tx_ns);
+                self.active_session_id = wire_session_id;
                 (SeqOutcome::FirstPacket, None)
             }
             Some(hi) => {
@@ -355,9 +467,12 @@ mod tests {
     #[test]
     fn missing_window_insert_and_recover() {
         let mut st = SinkSeqState::new();
-        assert_eq!(st.on_stamped(0, 0, false, None).0, SeqOutcome::FirstPacket);
         assert_eq!(
-            st.on_stamped(4, 10_000, false, Some(2_500)).0,
+            st.on_stamped(0, 0, false, None, None).0,
+            SeqOutcome::FirstPacket
+        );
+        assert_eq!(
+            st.on_stamped(4, 10_000, false, Some(2_500), None).0,
             SeqOutcome::GapSkipped {
                 from_seq: 1,
                 to_seq: 3,
@@ -367,7 +482,7 @@ mod tests {
         assert_eq!(st.received, 2);
         assert_eq!(st.missing, 3);
         assert_eq!(
-            st.on_stamped(2, 5_000, false, Some(1_000)).0,
+            st.on_stamped(2, 5_000, false, Some(1_000), None).0,
             SeqOutcome::LatePacket {
                 recovered_missing: true
             }
@@ -375,5 +490,336 @@ mod tests {
         assert_eq!(st.received, 3);
         assert_eq!(st.missing, 2);
         assert_eq!(st.out_of_order, 1);
+    }
+
+    #[test]
+    fn v2_session_switch_omitting_seq0_after_3ms_repro() {
+        let mut st = SinkSeqState::new();
+        for seq in 0u64..=63 {
+            let gap = if seq == 0 { None } else { Some(2_500_000) };
+            let (outcome, _) = st.on_stamped(seq, seq * 2_500_000, true, gap, Some(101));
+            if seq == 0 {
+                assert_eq!(outcome, SeqOutcome::FirstPacket);
+            } else {
+                assert_eq!(outcome, SeqOutcome::InOrder);
+            }
+        }
+        assert_eq!(st.active_session_id, Some(101));
+        assert_eq!(st.highest_seq, Some(63));
+
+        // 3 ms later, new v2 session 202 starts at seq 1 (omitting seq 0).
+        let (reset_outcome, reset_tx_gap) =
+            st.on_stamped(1, 2_500_000, true, Some(3_000_000), Some(202));
+        assert_eq!(
+            reset_outcome,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 63
+            }
+        );
+        assert_eq!(reset_tx_gap, None);
+
+        for seq in 2u64..=5 {
+            let (outcome, tx_gap) =
+                st.on_stamped(seq, seq * 2_500_000, true, Some(2_500_000), Some(202));
+            assert_eq!(outcome, SeqOutcome::InOrder);
+            assert_eq!(tx_gap, Some(2_500_000));
+        }
+
+        assert_eq!(st.session_resets, 1);
+        assert_eq!(st.received, 69);
+        assert_eq!(st.missing, 0);
+        assert_eq!(st.out_of_order, 0);
+        assert_eq!(st.stale_session_packets, 0);
+        assert_eq!(st.active_session_id, Some(202));
+        assert_eq!(st.highest_seq, Some(5));
+        assert!(st.retired_sessions.contains(101));
+    }
+
+    #[test]
+    fn v2_session_switch_missing_seq0_when_prev_hi_below_64() {
+        let mut st = SinkSeqState::new();
+        for seq in 0u64..=5 {
+            let gap = if seq == 0 { None } else { Some(2_500_000) };
+            let (outcome, _) = st.on_stamped(seq, seq * 2_500_000, true, gap, Some(101));
+            if seq == 0 {
+                assert_eq!(outcome, SeqOutcome::FirstPacket);
+            } else {
+                assert_eq!(outcome, SeqOutcome::InOrder);
+            }
+        }
+        assert_eq!(st.highest_seq, Some(5));
+
+        // Short gap (< 2s) and previous hi < 64, omitting seq 0 on session 202.
+        let (outcome, tx_gap) = st.on_stamped(1, 100_000, true, Some(3_000_000), Some(202));
+        assert_eq!(
+            outcome,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 5
+            }
+        );
+        assert_eq!(tx_gap, None);
+
+        let (next_outcome, next_gap) =
+            st.on_stamped(2, 2_600_000, true, Some(2_500_000), Some(202));
+        assert_eq!(next_outcome, SeqOutcome::InOrder);
+        assert_eq!(next_gap, Some(2_500_000));
+        assert_eq!(st.session_resets, 1);
+        assert_eq!(st.missing, 0);
+        assert_eq!(st.out_of_order, 0);
+        assert_eq!(st.stale_session_packets, 0);
+        assert_eq!(st.active_session_id, Some(202));
+        assert!(st.retired_sessions.contains(101));
+    }
+
+    #[test]
+    fn delayed_previous_session_straggler_does_not_corrupt_active_session() {
+        let mut st = SinkSeqState::new();
+        for seq in 0u64..=63 {
+            let gap = if seq == 0 { None } else { Some(2_500_000) };
+            st.on_stamped(seq, seq * 2_500_000, true, gap, Some(101));
+        }
+        for seq in 1u64..=5 {
+            let gap = if seq == 1 {
+                Some(3_000_000)
+            } else {
+                Some(2_500_000)
+            };
+            st.on_stamped(seq, seq * 2_500_000, true, gap, Some(202));
+        }
+        assert_eq!(st.session_resets, 1);
+        assert_eq!(st.highest_seq, Some(5));
+        assert_eq!(st.last_tx_ns, Some(5 * 2_500_000));
+
+        // Delayed straggler from retired session 101 arrives while session 202 is active.
+        let (straggler_outcome, straggler_gap) =
+            st.on_stamped(62, 62 * 2_500_000, true, Some(500_000), Some(101));
+        assert_eq!(
+            straggler_outcome,
+            SeqOutcome::StaleSessionPacket {
+                packet_session_id: 101,
+                active_session_id: 202,
+            }
+        );
+        assert_eq!(straggler_gap, None);
+        assert_eq!(st.stale_session_packets, 1);
+        assert_eq!(st.session_resets, 1);
+        assert_eq!(st.out_of_order, 0);
+        assert_eq!(st.missing, 0);
+        assert_eq!(st.highest_seq, Some(5));
+        assert_eq!(st.last_tx_ns, Some(5 * 2_500_000));
+        assert_eq!(st.active_session_id, Some(202));
+
+        // Next session 202 packet stays InOrder with uncorrupted tx_gap_ns.
+        let (next_outcome, next_gap) =
+            st.on_stamped(6, 6 * 2_500_000, true, Some(2_000_000), Some(202));
+        assert_eq!(next_outcome, SeqOutcome::InOrder);
+        assert_eq!(next_gap, Some(2_500_000));
+        assert_eq!(st.session_resets, 1);
+        assert_eq!(st.stale_session_packets, 1);
+        assert_eq!(st.out_of_order, 0);
+        assert_eq!(st.highest_seq, Some(6));
+    }
+
+    #[test]
+    fn same_active_v2_session_after_idle_seq0_does_not_false_reset() {
+        let mut st = SinkSeqState::new();
+        for seq in 0u64..=80 {
+            let gap = if seq == 0 { None } else { Some(2_500_000) };
+            st.on_stamped(seq, seq * 2_500_000, true, gap, Some(101));
+        }
+        assert_eq!(st.session_resets, 0);
+
+        // Same v2 session_id after >= 2s idle with seq == 0 and smaller tx_ns must NOT reset.
+        let (outcome, tx_gap) = st.on_stamped(
+            0,
+            0,
+            true,
+            Some(SESSION_RESET_IDLE_NS + 500_000_000),
+            Some(101),
+        );
+        assert_eq!(
+            outcome,
+            SeqOutcome::LatePacket {
+                recovered_missing: false
+            }
+        );
+        assert_eq!(tx_gap, None);
+        assert_eq!(st.session_resets, 0);
+        assert_eq!(st.out_of_order, 1);
+        assert_eq!(st.stale_session_packets, 0);
+        assert_eq!(st.active_session_id, Some(101));
+        assert_eq!(st.highest_seq, Some(80));
+    }
+
+    #[test]
+    fn legacy_v1_fallback_and_v1_v2_transitions_and_single_session_mode() {
+        // Legacy v1 -> v1 heuristic (wire_session_id == None)
+        let mut v1 = SinkSeqState::new();
+        for seq in 0u64..=5 {
+            let gap = if seq == 0 { None } else { Some(1_000_000) };
+            v1.on_stamped(seq, seq * 1_000_000, true, gap, None);
+        }
+        // hi < 64 and not idle -> seq 0 is LatePacket, not reset.
+        assert_eq!(
+            v1.on_stamped(0, 0, true, Some(1_000_000), None).0,
+            SeqOutcome::LatePacket {
+                recovered_missing: false
+            }
+        );
+        assert_eq!(v1.session_resets, 0);
+
+        // hi < 64 and idle >= 2s -> seq 0 resets.
+        assert_eq!(
+            v1.on_stamped(0, 0, true, Some(SESSION_RESET_IDLE_NS), None)
+                .0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 5
+            }
+        );
+        assert_eq!(v1.session_resets, 1);
+
+        // Reach hi == 64 -> seq 0 resets even with small gap.
+        for seq in 1u64..=64 {
+            v1.on_stamped(seq, seq * 1_000_000, true, Some(1_000_000), None);
+        }
+        assert_eq!(
+            v1.on_stamped(0, 0, true, Some(1_000_000), None).0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 64
+            }
+        );
+        assert_eq!(v1.session_resets, 2);
+
+        // Idle >= 2s, seq < hi, tx_ns < prev_tx -> resets even when seq != 0.
+        for seq in 1u64..=10 {
+            v1.on_stamped(seq, (seq + 100) * 1_000_000, true, Some(1_000_000), None);
+        }
+        assert_eq!(
+            v1.on_stamped(2, 2_000_000, true, Some(SESSION_RESET_IDLE_NS), None)
+                .0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 10
+            }
+        );
+        assert_eq!(v1.session_resets, 3);
+        assert_eq!(v1.active_session_id, None);
+
+        // v1 -> v2 transition under multi_session
+        assert_eq!(
+            v1.on_stamped(1, 5_000_000, true, Some(1_000_000), Some(777))
+                .0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 2
+            }
+        );
+        assert_eq!(v1.session_resets, 4);
+        assert_eq!(v1.active_session_id, Some(777));
+        assert_eq!(v1.retired_sessions.len, 0);
+
+        // v2 -> v1 transition under multi_session retires 777
+        assert_eq!(
+            v1.on_stamped(0, 0, true, Some(1_000_000), None).0,
+            SeqOutcome::SessionReset {
+                prev_highest_seq: 1
+            }
+        );
+        assert_eq!(v1.session_resets, 5);
+        assert_eq!(v1.active_session_id, None);
+        assert!(v1.retired_sessions.contains(777));
+
+        // multi_session == false ignores wire_session_id changes
+        let mut single = SinkSeqState::new();
+        assert_eq!(
+            single.on_stamped(0, 0, false, None, Some(101)).0,
+            SeqOutcome::FirstPacket
+        );
+        assert_eq!(
+            single
+                .on_stamped(1, 2_500_000, false, Some(2_500_000), Some(202))
+                .0,
+            SeqOutcome::InOrder
+        );
+        assert_eq!(
+            single
+                .on_stamped(0, 0, false, Some(SESSION_RESET_IDLE_NS), Some(303))
+                .0,
+            SeqOutcome::LatePacket {
+                recovered_missing: false
+            }
+        );
+        assert_eq!(single.session_resets, 0);
+        assert_eq!(single.stale_session_packets, 0);
+        assert_eq!(single.out_of_order, 1);
+    }
+
+    #[test]
+    fn retired_sessions_ring_wraps_beyond_capacity() {
+        let mut ring = RetiredSessions::new();
+        assert_eq!(ring.len, 0);
+        assert_eq!(ring.next_slot, 0);
+        assert!(!ring.contains(0));
+
+        // Fill up to exact capacity (including sid == 0).
+        for sid in 0u64..(RETIRED_SESSIONS_CAP as u64) {
+            ring.insert(sid);
+        }
+        assert_eq!(ring.len, RETIRED_SESSIONS_CAP);
+        assert_eq!(ring.next_slot, 0);
+        for sid in 0u64..(RETIRED_SESSIONS_CAP as u64) {
+            assert!(ring.contains(sid));
+        }
+
+        // Duplicate insert must be a no-op.
+        ring.insert(5);
+        assert_eq!(ring.len, RETIRED_SESSIONS_CAP);
+        assert_eq!(ring.next_slot, 0);
+
+        // Insert well beyond 2x capacity to exercise multiple wrap-arounds.
+        let total: u64 = (RETIRED_SESSIONS_CAP as u64) * 3 + 5;
+        for sid in (RETIRED_SESSIONS_CAP as u64)..total {
+            ring.insert(sid);
+            assert_eq!(ring.len, RETIRED_SESSIONS_CAP);
+            assert!(ring.next_slot < RETIRED_SESSIONS_CAP);
+        }
+
+        let oldest_kept = total - (RETIRED_SESSIONS_CAP as u64);
+        for sid in 0..oldest_kept {
+            assert!(!ring.contains(sid));
+        }
+        for sid in oldest_kept..total {
+            assert!(ring.contains(sid));
+        }
+
+        ring.clear();
+        assert_eq!(ring.len, 0);
+        assert_eq!(ring.next_slot, 0);
+        assert!(!ring.contains(oldest_kept));
+        assert!(!ring.contains(0));
+
+        // End-to-end SinkSeqState wrap-around across > RETIRED_SESSIONS_CAP transitions.
+        let mut st = SinkSeqState::new();
+        for sid in 1u64..=25 {
+            let (outcome, _) = st.on_stamped(1, 1_000, true, Some(1_000), Some(sid));
+            if sid == 1 {
+                assert_eq!(outcome, SeqOutcome::FirstPacket);
+            } else {
+                assert_eq!(
+                    outcome,
+                    SeqOutcome::SessionReset {
+                        prev_highest_seq: 1
+                    }
+                );
+            }
+        }
+        assert_eq!(st.session_resets, 24);
+        assert_eq!(st.active_session_id, Some(25));
+        assert_eq!(st.retired_sessions.len, RETIRED_SESSIONS_CAP);
+        // Most recent 16 retired sessions (9..=24) are tracked; 1..=8 evicted.
+        for sid in 1u64..=8 {
+            assert!(!st.retired_sessions.contains(sid));
+        }
+        for sid in 9u64..=24 {
+            assert!(st.retired_sessions.contains(sid));
+        }
     }
 }

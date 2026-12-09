@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use sprinkler_core::bimodal::{
-    DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_TYPE_B_THRESHOLD_US, DEFAULT_VOID_LOW_US, HoldClass,
-    WatcherCoverageCore, classify_hold_us, compute_observation_lag_ns, should_bookmark,
+    DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_STALE_TIMEOUT_SECS, DEFAULT_TYPE_B_THRESHOLD_US,
+    DEFAULT_VOID_LOW_US, HoldClass, PeriodicHeartbeatKind, StreamHealth, WatcherCoverageCore,
+    classify_hold_us, compute_observation_lag_ns, should_bookmark,
 };
 
 use crate::time::{format_utc_rfc3339, unix_now_ns};
@@ -39,6 +40,12 @@ pub const DEFAULT_HEARTBEAT_INTERVAL: Duration =
 /// Default CLI string for `--heartbeat-interval`.
 pub const DEFAULT_HEARTBEAT_INTERVAL_STR: &str = "60s";
 
+/// Default stale-stream freshness deadline (`15s`).
+pub const DEFAULT_STALE_TIMEOUT: Duration = Duration::from_secs(DEFAULT_STALE_TIMEOUT_SECS);
+
+/// Default CLI string for `--freshness-deadline` / stale timeout.
+pub const DEFAULT_STALE_TIMEOUT_STR: &str = "15s";
+
 /// JSONL record `kind` value for bookmarked holds.
 pub const RECORD_KIND_BOOKMARK: &str = "bookmark";
 
@@ -55,6 +62,7 @@ pub struct WatchLadderOptions {
     pub type_b_threshold_us: u64,
     pub include_download: bool,
     pub heartbeat_interval: Duration,
+    pub freshness_deadline: Duration,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
 }
@@ -70,6 +78,7 @@ impl Default for WatchLadderOptions {
             type_b_threshold_us: DEFAULT_TYPE_B_THRESHOLD_US,
             include_download: false,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            freshness_deadline: DEFAULT_STALE_TIMEOUT,
             initial_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(30),
         }
@@ -127,14 +136,20 @@ pub struct BookmarkRecord {
 pub struct HeartbeatRecord {
     pub kind: &'static str,
     pub reason: &'static str,
+    pub stream_health: &'static str,
     pub observed_utc: String,
     pub observed_unix_ns: u64,
     pub conn_gen: u64,
     pub lines_read: u64,
+    pub lines_since_last_heartbeat: u64,
+    pub source_advances: u64,
+    pub source_advances_since_last_heartbeat: u64,
     pub holds_seen: u64,
     pub bookmarks_written: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_event_utc: Option<String>,
+    pub source_idle_secs: f64,
+    pub line_idle_secs: f64,
     pub uptime_secs: f64,
 }
 
@@ -147,6 +162,7 @@ pub struct WatchSummary {
     pub holds_seen: u64,
     pub bookmarks_written: u64,
     pub heartbeats_written: u64,
+    pub stale_heartbeats_written: u64,
     pub reconnects: u64,
 }
 
@@ -306,6 +322,13 @@ pub fn hold_class_label(class: HoldClass) -> &'static str {
     }
 }
 
+pub fn stream_health_label(health: StreamHealth) -> &'static str {
+    match health {
+        StreamHealth::Active => "active",
+        StreamHealth::Stalled => "stalled",
+    }
+}
+
 fn duration_to_ns_saturating(dur: Duration) -> u64 {
     dur.as_nanos().min(u64::MAX as u128) as u64
 }
@@ -329,8 +352,10 @@ fn write_jsonl_record<T: Serialize>(
 
 fn build_heartbeat_record(
     reason: &'static str,
+    stream_health: StreamHealth,
     coverage: &WatcherCoverageCore,
     observed_unix_ns: u64,
+    now_mono_ns: u64,
     uptime_secs: f64,
 ) -> HeartbeatRecord {
     let last_event_utc = if coverage.last_event_unix_ns > 0 {
@@ -338,32 +363,48 @@ fn build_heartbeat_record(
     } else {
         None
     };
+    let source_idle_secs = (coverage.source_idle_ns(now_mono_ns) as f64) / 1_000_000_000.0;
+    let line_idle_secs = (coverage.line_idle_ns(now_mono_ns) as f64) / 1_000_000_000.0;
     HeartbeatRecord {
         kind: RECORD_KIND_HEARTBEAT,
         reason,
+        stream_health: stream_health_label(stream_health),
         observed_utc: format_utc_rfc3339(observed_unix_ns),
         observed_unix_ns,
         conn_gen: coverage.conn_gen,
         lines_read: coverage.lines_read,
+        lines_since_last_heartbeat: coverage.lines_since_last_hb(),
+        source_advances: coverage.source_advances,
+        source_advances_since_last_heartbeat: coverage.source_advances_since_last_hb(),
         holds_seen: coverage.holds_seen,
         bookmarks_written: coverage.bookmarks_written,
         last_event_utc,
+        source_idle_secs,
+        line_idle_secs,
         uptime_secs,
     }
 }
 
 fn emit_heartbeat(
     reason: &'static str,
+    stream_health: StreamHealth,
+    is_stalled: bool,
     coverage: &mut WatcherCoverageCore,
-    started_at: Instant,
+    elapsed: Duration,
     out_file: &mut File,
 ) -> Result<(), String> {
     let observed_unix_ns = unix_now_ns();
-    let elapsed = started_at.elapsed();
     let now_mono_ns = duration_to_ns_saturating(elapsed);
-    let record = build_heartbeat_record(reason, coverage, observed_unix_ns, elapsed.as_secs_f64());
+    let record = build_heartbeat_record(
+        reason,
+        stream_health,
+        coverage,
+        observed_unix_ns,
+        now_mono_ns,
+        elapsed.as_secs_f64(),
+    );
     write_jsonl_record(out_file, &record, "heartbeat")?;
-    coverage.on_heartbeat(now_mono_ns);
+    coverage.on_heartbeat(now_mono_ns, is_stalled);
     Ok(())
 }
 
@@ -371,11 +412,25 @@ fn maybe_emit_periodic_heartbeat(
     coverage: &mut WatcherCoverageCore,
     started_at: Instant,
     heartbeat_interval_ns: u64,
+    freshness_deadline_ns: u64,
     out_file: &mut File,
 ) -> Result<(), String> {
-    let now_mono_ns = duration_to_ns_saturating(started_at.elapsed());
+    let elapsed = started_at.elapsed();
+    let now_mono_ns = duration_to_ns_saturating(elapsed);
     if coverage.heartbeat_due(now_mono_ns, heartbeat_interval_ns) {
-        emit_heartbeat("periodic", coverage, started_at, out_file)?;
+        let (reason, stream_health, is_stalled) =
+            match coverage.classify_periodic_heartbeat(now_mono_ns, freshness_deadline_ns) {
+                PeriodicHeartbeatKind::Periodic => ("periodic", StreamHealth::Active, false),
+                PeriodicHeartbeatKind::Stalled => ("stalled", StreamHealth::Stalled, true),
+            };
+        emit_heartbeat(
+            reason,
+            stream_health,
+            is_stalled,
+            coverage,
+            elapsed,
+            out_file,
+        )?;
     }
     Ok(())
 }
@@ -385,6 +440,7 @@ struct WatchContext<'a> {
     threshold_us: u64,
     cooldown_ns: u64,
     heartbeat_interval_ns: u64,
+    freshness_deadline_ns: u64,
     started_at: Instant,
     last_bookmark_unix_ns: u64,
     coverage: WatcherCoverageCore,
@@ -408,6 +464,7 @@ pub fn run_watch_ladder(
     let threshold_us = (opts.threshold_ms * 1000.0).round() as u64;
     let cooldown_ns = opts.cooldown_secs.saturating_mul(1_000_000_000);
     let heartbeat_interval_ns = duration_to_ns_saturating(opts.heartbeat_interval);
+    let freshness_deadline_ns = duration_to_ns_saturating(opts.freshness_deadline);
 
     if let Some(parent) = opts.out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -442,6 +499,7 @@ pub fn run_watch_ladder(
         threshold_us,
         cooldown_ns,
         heartbeat_interval_ns,
+        freshness_deadline_ns,
         started_at: Instant::now(),
         last_bookmark_unix_ns: 0,
         coverage: WatcherCoverageCore::new(),
@@ -477,10 +535,17 @@ pub fn run_watch_ladder(
         backoff = backoff.saturating_mul(2).min(max_backoff);
     }
 
+    let shutdown_elapsed = ctx.started_at.elapsed();
+    let shutdown_mono_ns = duration_to_ns_saturating(shutdown_elapsed);
+    let shutdown_health = ctx
+        .coverage
+        .classify_stream_health(shutdown_mono_ns, ctx.freshness_deadline_ns);
     emit_heartbeat(
         "shutdown",
+        shutdown_health,
+        false,
         &mut ctx.coverage,
-        ctx.started_at,
+        shutdown_elapsed,
         &mut ctx.out_file,
     )?;
 
@@ -489,6 +554,7 @@ pub fn run_watch_ladder(
     summary.holds_seen = ctx.coverage.holds_seen;
     summary.bookmarks_written = ctx.coverage.bookmarks_written;
     summary.heartbeats_written = ctx.coverage.heartbeats_written;
+    summary.stale_heartbeats_written = ctx.coverage.stale_heartbeats_written;
 
     Ok(summary)
 }
@@ -501,14 +567,14 @@ fn connect_and_stream(
     let addr = resolve_socket_addr(&url.host, url.port)?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .map_err(|e| format!("connect {addr}: {e}"))?;
-    let read_timeout = if ctx.heartbeat_interval_ns > 0 {
-        ctx.opts
-            .heartbeat_interval
-            .min(Duration::from_millis(250))
-            .max(Duration::from_millis(20))
-    } else {
-        Duration::from_millis(250)
-    };
+    let mut read_timeout = Duration::from_millis(250);
+    if ctx.heartbeat_interval_ns > 0 {
+        read_timeout = read_timeout.min(ctx.opts.heartbeat_interval);
+    }
+    if ctx.freshness_deadline_ns > 0 {
+        read_timeout = read_timeout.min(ctx.opts.freshness_deadline);
+    }
+    let read_timeout = read_timeout.max(Duration::from_millis(20));
     stream
         .set_read_timeout(Some(read_timeout))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
@@ -557,11 +623,15 @@ fn connect_and_stream(
     }
 
     // Stream connected cleanly: increment monotonic connection generation and log a connect heartbeat.
-    ctx.coverage.on_connect();
+    let connect_elapsed = ctx.started_at.elapsed();
+    let connect_mono_ns = duration_to_ns_saturating(connect_elapsed);
+    ctx.coverage.on_connect(connect_mono_ns);
     emit_heartbeat(
         "connect",
+        StreamHealth::Active,
+        false,
         &mut ctx.coverage,
-        ctx.started_at,
+        connect_elapsed,
         &mut ctx.out_file,
     )?;
 
@@ -571,17 +641,19 @@ fn connect_and_stream(
                 &mut ctx.coverage,
                 ctx.started_at,
                 ctx.heartbeat_interval_ns,
+                ctx.freshness_deadline_ns,
                 &mut ctx.out_file,
             ),
             StreamEvent::Line(line) => {
-                ctx.coverage.on_line();
+                let now_mono_ns = duration_to_ns_saturating(ctx.started_at.elapsed());
+                ctx.coverage.on_line(now_mono_ns);
                 if let Some(ev_ns) = parse_ladder_event_unix_ns(line) {
-                    ctx.coverage.observe_event_time(ev_ns);
+                    ctx.coverage.observe_event_time(ev_ns, now_mono_ns);
                 }
                 if let Some(ev) = parse_ladder_hold_line(line)
                     && (ctx.opts.include_download || ev.direction == HoldDirection::Upload)
                 {
-                    ctx.coverage.on_hold(ev.unix_ns);
+                    ctx.coverage.on_hold(ev.unix_ns, now_mono_ns);
                     if should_bookmark(
                         ev.unix_ns,
                         ctx.last_bookmark_unix_ns,
@@ -621,6 +693,7 @@ fn connect_and_stream(
                     &mut ctx.coverage,
                     ctx.started_at,
                     ctx.heartbeat_interval_ns,
+                    ctx.freshness_deadline_ns,
                     &mut ctx.out_file,
                 )
             }
@@ -808,7 +881,7 @@ fn interruptible_sleep(dur: Duration, shutdown: &AtomicBool) {
 /// Formats a concise human-readable summary of a completed `watch-ladder` session.
 pub fn format_watch_summary_pretty(summary: &WatchSummary) -> String {
     format!(
-        "watch-ladder stopped: url={} out={} conn_gen={} lines={} holds={} bookmarks={} heartbeats={} reconnects={}",
+        "watch-ladder stopped: url={} out={} conn_gen={} lines={} holds={} bookmarks={} heartbeats={} stale_heartbeats={} reconnects={}",
         summary.url,
         summary.out_path,
         summary.conn_gen,
@@ -816,6 +889,7 @@ pub fn format_watch_summary_pretty(summary: &WatchSummary) -> String {
         summary.holds_seen,
         summary.bookmarks_written,
         summary.heartbeats_written,
+        summary.stale_heartbeats_written,
         summary.reconnects
     )
 }
@@ -962,23 +1036,549 @@ mod tests {
         assert_eq!(bm_val["hold_class"].as_str(), Some("TypeB"));
 
         let mut cov = WatcherCoverageCore::new();
-        cov.on_connect();
-        let hb_empty = build_heartbeat_record("connect", &cov, 1_795_215_700_000_000_000, 0.05);
+        cov.on_connect(50_000_000);
+        let hb_empty = build_heartbeat_record(
+            "connect",
+            StreamHealth::Active,
+            &cov,
+            1_795_215_700_000_000_000,
+            50_000_000,
+            0.05,
+        );
         let hb_empty_val: serde_json::Value = serde_json::to_value(&hb_empty).unwrap();
         assert_eq!(hb_empty_val["kind"].as_str(), Some("heartbeat"));
         assert_eq!(hb_empty_val["reason"].as_str(), Some("connect"));
+        assert_eq!(hb_empty_val["stream_health"].as_str(), Some("active"));
         assert_eq!(hb_empty_val["conn_gen"].as_u64(), Some(1));
+        assert_eq!(hb_empty_val["lines_since_last_heartbeat"].as_u64(), Some(0));
+        assert_eq!(hb_empty_val["source_advances"].as_u64(), Some(0));
+        assert_eq!(
+            hb_empty_val["source_advances_since_last_heartbeat"].as_u64(),
+            Some(0)
+        );
+        assert_eq!(hb_empty_val["source_idle_secs"].as_f64(), Some(0.0));
+        assert_eq!(hb_empty_val["line_idle_secs"].as_f64(), Some(0.0));
         assert!(hb_empty_val.get("last_event_utc").is_none());
+        cov.on_heartbeat(50_000_000, false);
 
-        cov.on_line();
-        cov.observe_event_time(1_795_215_712_000_000_000);
-        let hb_with_ev = build_heartbeat_record("periodic", &cov, 1_795_215_760_000_000_000, 60.0);
+        cov.on_line(58_000_000_000);
+        cov.observe_event_time(1_795_215_712_000_000_000, 58_000_000_000);
+        let hb_with_ev = build_heartbeat_record(
+            "periodic",
+            StreamHealth::Active,
+            &cov,
+            1_795_215_760_000_000_000,
+            60_000_000_000,
+            60.0,
+        );
         let hb_ev_val: serde_json::Value = serde_json::to_value(&hb_with_ev).unwrap();
+        assert_eq!(hb_ev_val["stream_health"].as_str(), Some("active"));
         assert_eq!(hb_ev_val["lines_read"].as_u64(), Some(1));
+        assert_eq!(hb_ev_val["lines_since_last_heartbeat"].as_u64(), Some(1));
+        assert_eq!(hb_ev_val["source_advances"].as_u64(), Some(1));
+        assert_eq!(
+            hb_ev_val["source_advances_since_last_heartbeat"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(hb_ev_val["source_idle_secs"].as_f64(), Some(2.0));
+        assert_eq!(hb_ev_val["line_idle_secs"].as_f64(), Some(2.0));
         assert_eq!(
             hb_ev_val["last_event_utc"].as_str(),
             Some("2026-11-20T23:01:52.000000000Z")
         );
         assert_eq!(hb_ev_val["uptime_secs"].as_f64(), Some(60.0));
+
+        let pretty = format_watch_summary_pretty(&WatchSummary {
+            url: DEFAULT_LADDER_URL.to_string(),
+            out_path: "out.jsonl".to_string(),
+            conn_gen: 1,
+            lines_read: 2,
+            holds_seen: 0,
+            bookmarks_written: 0,
+            heartbeats_written: 4,
+            stale_heartbeats_written: 2,
+            reconnects: 0,
+        });
+        assert!(pretty.contains("stale_heartbeats=2"));
+    }
+
+    fn read_jsonl_records(path: &std::path::Path) -> Vec<serde_json::Value> {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .collect()
+    }
+
+    fn wait_for_records<F>(path: &std::path::Path, timeout: Duration, predicate: F) -> bool
+    where
+        F: Fn(&[serde_json::Value]) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let recs = read_jsonl_records(path);
+            if predicate(&recs) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn silent_stream_after_two_lines_flags_stalled_heartbeats() {
+        use std::net::TcpListener;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let out_path = dir.path().join("silent-stream.jsonl");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_bg = Arc::clone(&server_stop);
+
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking listener");
+
+        // Adversarial repro: emit HTTP 200 + 2 valid Ladder lines, then stay open silently forever.
+        let server = thread::spawn(move || {
+            while !server_stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut req = [0u8; 512];
+                        let _ = conn.read(&mut req);
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+                              r 1796756401 gw=1010 modem=3100\n\
+                              r 1796756402 gw=1015 modem=3120\n",
+                        );
+                        let _ = conn.flush();
+                        while !server_stop_bg.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let opts = WatchLadderOptions {
+            url: format!("http://{addr}/ladder/live"),
+            out_path: out_path.clone(),
+            heartbeat_interval: Duration::from_millis(100),
+            freshness_deadline: Duration::from_millis(150),
+            ..Default::default()
+        };
+        let watcher = thread::spawn(move || run_watch_ladder(opts, shutdown_bg));
+
+        assert!(
+            wait_for_records(&out_path, Duration::from_secs(5), |recs| {
+                recs.iter()
+                    .filter(|r| {
+                        r["reason"].as_str() == Some("stalled")
+                            && r["lines_since_last_heartbeat"].as_u64() == Some(0)
+                    })
+                    .count()
+                    >= 2
+            }),
+            "expected >=2 silent stalled heartbeats"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        server_stop.store(true, Ordering::Relaxed);
+        let summary = watcher.join().expect("join watcher").expect("watcher ok");
+        server.join().expect("join server");
+
+        assert_eq!(summary.conn_gen, 1);
+        assert_eq!(summary.lines_read, 2);
+        assert!(summary.stale_heartbeats_written >= 2);
+
+        let records = read_jsonl_records(&out_path);
+        assert_eq!(records.len() as u64, summary.heartbeats_written);
+        assert_eq!(records[0]["reason"].as_str(), Some("connect"));
+        assert_eq!(records[0]["stream_health"].as_str(), Some("active"));
+
+        let first_stalled_idx = records
+            .iter()
+            .position(|r| r["reason"].as_str() == Some("stalled"))
+            .expect("must emit stalled heartbeats");
+
+        // Zero "periodic" records may appear once the stream goes silent.
+        assert!(
+            records[first_stalled_idx..]
+                .iter()
+                .all(|r| r["reason"].as_str() != Some("periodic")),
+            "found periodic heartbeat after stream went silent: {records:?}"
+        );
+
+        // No "periodic" record anywhere may claim active coverage with zero source advances.
+        for r in &records {
+            if r["reason"].as_str() == Some("periodic") {
+                assert_eq!(r["stream_health"].as_str(), Some("active"));
+                assert!(
+                    r["source_advances_since_last_heartbeat"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        > 0
+                );
+            }
+        }
+
+        let silent_stalled: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|r| {
+                r["reason"].as_str() == Some("stalled")
+                    && r["lines_since_last_heartbeat"].as_u64() == Some(0)
+            })
+            .collect();
+        assert!(silent_stalled.len() >= 2);
+        for r in &silent_stalled {
+            assert_eq!(r["stream_health"].as_str(), Some("stalled"));
+            assert_eq!(r["lines_read"].as_u64(), Some(2));
+            assert_eq!(r["lines_since_last_heartbeat"].as_u64(), Some(0));
+            assert_eq!(r["source_advances"].as_u64(), Some(2));
+            assert_eq!(r["source_advances_since_last_heartbeat"].as_u64(), Some(0));
+            assert_eq!(
+                r["last_event_utc"].as_str(),
+                Some(format_utc_rfc3339(1_796_756_402_000_000_000).as_str())
+            );
+        }
+
+        let shutdown_rec = records.last().unwrap();
+        assert_eq!(shutdown_rec["reason"].as_str(), Some("shutdown"));
+        assert_eq!(shutdown_rec["stream_health"].as_str(), Some("stalled"));
+    }
+
+    #[test]
+    fn keepalive_dots_without_advancing_timestamps_flag_stalled() {
+        use std::net::TcpListener;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let out_path = dir.path().join("dot-only-stall.jsonl");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_bg = Arc::clone(&server_stop);
+
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking listener");
+
+        let server = thread::spawn(move || {
+            while !server_stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut req = [0u8; 512];
+                        let _ = conn.read(&mut req);
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+                              r 1796756401 gw=1010 modem=3100\n\
+                              r 1796756402 gw=1015 modem=3120\n",
+                        );
+                        let _ = conn.flush();
+                        while !server_stop_bg.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(30));
+                            if conn.write_all(b".\n").is_err() || conn.flush().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let opts = WatchLadderOptions {
+            url: format!("http://{addr}/ladder/live"),
+            out_path: out_path.clone(),
+            heartbeat_interval: Duration::from_millis(100),
+            freshness_deadline: DEFAULT_STALE_TIMEOUT,
+            ..Default::default()
+        };
+        let watcher = thread::spawn(move || run_watch_ladder(opts, shutdown_bg));
+
+        assert!(
+            wait_for_records(&out_path, Duration::from_secs(5), |recs| {
+                recs.iter()
+                    .filter(|r| {
+                        r["reason"].as_str() == Some("stalled")
+                            && r["lines_since_last_heartbeat"].as_u64().unwrap_or(0) > 0
+                    })
+                    .count()
+                    >= 2
+            }),
+            "expected >=2 stalled heartbeats during keepalive-dot-only stream"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        server_stop.store(true, Ordering::Relaxed);
+        let summary = watcher.join().expect("join watcher").expect("watcher ok");
+        server.join().expect("join server");
+
+        assert!(summary.stale_heartbeats_written >= 2);
+        let records = read_jsonl_records(&out_path);
+        let stalled: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|r| r["reason"].as_str() == Some("stalled"))
+            .collect();
+        assert!(stalled.len() >= 2);
+        for r in &stalled {
+            assert_eq!(r["stream_health"].as_str(), Some("stalled"));
+            assert_eq!(r["source_advances_since_last_heartbeat"].as_u64(), Some(0));
+            assert!(
+                r["lines_since_last_heartbeat"].as_u64().unwrap_or(0) > 0,
+                "dot keepalives should increment lines_since_last_heartbeat: {r:?}"
+            );
+        }
+
+        let first_stalled_idx = records
+            .iter()
+            .position(|r| r["reason"].as_str() == Some("stalled"))
+            .unwrap();
+        assert!(
+            records[first_stalled_idx..]
+                .iter()
+                .all(|r| r["reason"].as_str() != Some("periodic")),
+            "dot-only keepalives must never emit periodic heartbeats: {records:?}"
+        );
+    }
+
+    #[test]
+    fn healthy_advancing_stream_emits_only_active_periodic_heartbeats() {
+        use std::net::TcpListener;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let out_path = dir.path().join("healthy-stream.jsonl");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_bg = Arc::clone(&server_stop);
+
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking listener");
+
+        let server = thread::spawn(move || {
+            while !server_stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut req = [0u8; 512];
+                        let _ = conn.read(&mut req);
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+                        );
+                        let _ = conn.flush();
+                        let mut ts = 1_796_756_401u64;
+                        while !server_stop_bg.load(Ordering::Relaxed) {
+                            let line = format!("r {ts} gw=1010 modem=3100\n");
+                            if conn.write_all(line.as_bytes()).is_err() || conn.flush().is_err() {
+                                break;
+                            }
+                            ts += 1;
+                            thread::sleep(Duration::from_millis(30));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let opts = WatchLadderOptions {
+            url: format!("http://{addr}/ladder/live"),
+            out_path: out_path.clone(),
+            heartbeat_interval: Duration::from_millis(100),
+            freshness_deadline: Duration::from_millis(500),
+            ..Default::default()
+        };
+        let watcher = thread::spawn(move || run_watch_ladder(opts, shutdown_bg));
+
+        assert!(
+            wait_for_records(&out_path, Duration::from_secs(5), |recs| {
+                recs.iter()
+                    .filter(|r| r["reason"].as_str() == Some("periodic"))
+                    .count()
+                    >= 3
+            }),
+            "expected >=3 periodic heartbeats on healthy advancing stream"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        server_stop.store(true, Ordering::Relaxed);
+        let summary = watcher.join().expect("join watcher").expect("watcher ok");
+        server.join().expect("join server");
+
+        assert_eq!(summary.stale_heartbeats_written, 0);
+        let records = read_jsonl_records(&out_path);
+        assert!(
+            records
+                .iter()
+                .all(|r| r["reason"].as_str() != Some("stalled")),
+            "healthy stream must not emit stalled heartbeats: {records:?}"
+        );
+        let periodic: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|r| r["reason"].as_str() == Some("periodic"))
+            .collect();
+        assert!(periodic.len() >= 3);
+        for r in &periodic {
+            assert_eq!(r["stream_health"].as_str(), Some("active"));
+            assert!(
+                r["source_advances_since_last_heartbeat"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    >= 1
+            );
+            assert!(r["lines_since_last_heartbeat"].as_u64().unwrap_or(0) >= 1);
+        }
+        assert_eq!(
+            records.last().unwrap()["stream_health"].as_str(),
+            Some("active")
+        );
+    }
+
+    #[test]
+    fn stream_recovers_from_stalled_to_periodic_when_markers_resume() {
+        use std::net::TcpListener;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let out_path = dir.path().join("recovery-stream.jsonl");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_bg = Arc::clone(&server_stop);
+        let resume_stream = Arc::new(AtomicBool::new(false));
+        let resume_stream_bg = Arc::clone(&resume_stream);
+
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking listener");
+
+        let server = thread::spawn(move || {
+            while !server_stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut req = [0u8; 512];
+                        let _ = conn.read(&mut req);
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+                              r 1796756401 gw=1010 modem=3100\n",
+                        );
+                        let _ = conn.flush();
+
+                        // Hold silently until test observes stalled heartbeats.
+                        while !resume_stream_bg.load(Ordering::Relaxed)
+                            && !server_stop_bg.load(Ordering::Relaxed)
+                        {
+                            thread::sleep(Duration::from_millis(15));
+                        }
+
+                        // Resume emitting advancing markers on the same connection.
+                        let mut ts = 1_796_756_402u64;
+                        while !server_stop_bg.load(Ordering::Relaxed) {
+                            let line = format!("r {ts} gw=1010 modem=3100\n");
+                            if conn.write_all(line.as_bytes()).is_err() || conn.flush().is_err() {
+                                break;
+                            }
+                            ts += 1;
+                            thread::sleep(Duration::from_millis(30));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let opts = WatchLadderOptions {
+            url: format!("http://{addr}/ladder/live"),
+            out_path: out_path.clone(),
+            heartbeat_interval: Duration::from_millis(100),
+            freshness_deadline: Duration::from_millis(150),
+            ..Default::default()
+        };
+        let watcher = thread::spawn(move || run_watch_ladder(opts, shutdown_bg));
+
+        // Phase 1: wait for stalled heartbeats during silence.
+        assert!(
+            wait_for_records(&out_path, Duration::from_secs(5), |recs| {
+                recs.iter()
+                    .filter(|r| r["reason"].as_str() == Some("stalled"))
+                    .count()
+                    >= 2
+            }),
+            "expected >=2 stalled heartbeats before resuming stream"
+        );
+
+        // Phase 2: resume advancing markers and wait for a recovered "periodic" heartbeat.
+        resume_stream.store(true, Ordering::Relaxed);
+        assert!(
+            wait_for_records(&out_path, Duration::from_secs(5), |recs| {
+                if let Some(first_stalled) = recs
+                    .iter()
+                    .position(|r| r["reason"].as_str() == Some("stalled"))
+                {
+                    recs[first_stalled + 1..]
+                        .iter()
+                        .any(|r| r["reason"].as_str() == Some("periodic"))
+                } else {
+                    false
+                }
+            }),
+            "expected periodic heartbeat recovery after markers resumed"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        server_stop.store(true, Ordering::Relaxed);
+        let summary = watcher.join().expect("join watcher").expect("watcher ok");
+        server.join().expect("join server");
+
+        assert_eq!(summary.conn_gen, 1);
+        assert!(summary.stale_heartbeats_written >= 2);
+
+        let records = read_jsonl_records(&out_path);
+        let first_stalled_idx = records
+            .iter()
+            .position(|r| r["reason"].as_str() == Some("stalled"))
+            .expect("stalled record");
+        let recovered = records[first_stalled_idx + 1..]
+            .iter()
+            .find(|r| r["reason"].as_str() == Some("periodic"))
+            .expect("recovered periodic record after stall");
+        assert_eq!(recovered["stream_health"].as_str(), Some("active"));
+        assert!(
+            recovered["source_advances_since_last_heartbeat"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+        assert_eq!(
+            records.last().unwrap()["stream_health"].as_str(),
+            Some("active")
+        );
     }
 }

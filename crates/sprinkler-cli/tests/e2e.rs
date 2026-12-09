@@ -1113,16 +1113,36 @@ fn rx_socket_drop_attribution_overrides_loss_and_delay() {
     assert_eq!(delta, 4);
     assert_eq!(tracker.total_drops, 4);
 
-    // Even with missing_seq_count > 0, high queue delay, and compressed kernel gap,
+    // Even with missing_seq_count > 0, clock_step, high queue delay, and compressed kernel gap,
     // a non-zero kernel socket drop delta must attribute to RxSocketDrop.
-    let attr = classify_rx_event(Some(50_000), 20_000_000, delta, 4, 1_250_000, 2_500_000);
+    let attr = classify_rx_event(
+        Some(50_000),
+        20_000_000,
+        delta,
+        4,
+        1_250_000,
+        2_500_000,
+        true,
+    );
     assert_eq!(attr, RxAttribution::RxSocketDrop);
 
     // Subsequent identical reading yields delta == 0; missing seqs now attribute to WireLoss.
     let delta2 = tracker.observe(4);
     assert_eq!(delta2, 0);
-    let attr2 = classify_rx_event(Some(50_000), 20_000_000, delta2, 2, 1_250_000, 2_500_000);
+    let attr2 = classify_rx_event(
+        Some(50_000),
+        20_000_000,
+        delta2,
+        2,
+        1_250_000,
+        2_500_000,
+        true,
+    );
     assert_eq!(attr2, RxAttribution::WireLoss);
+
+    // With zero drops and zero missing seqs, a clock step wins over VmReadDelay and WireBurst.
+    let attr3 = classify_rx_event(Some(50_000), 20_000_000, 0, 0, 1_250_000, 2_500_000, true);
+    assert_eq!(attr3, RxAttribution::ClockStep);
 }
 
 #[test]

@@ -26,7 +26,8 @@ use sprinkler::ui::{
 };
 use sprinkler::watch_ladder::{
     DEFAULT_COOLDOWN_SECS, DEFAULT_HEARTBEAT_INTERVAL_STR, DEFAULT_LADDER_URL,
-    DEFAULT_THRESHOLD_MS, WatchLadderOptions, format_watch_summary_pretty, run_watch_ladder,
+    DEFAULT_STALE_TIMEOUT_STR, DEFAULT_THRESHOLD_MS, WatchLadderOptions,
+    format_watch_summary_pretty, run_watch_ladder,
 };
 
 #[derive(Debug, Parser)]
@@ -349,6 +350,9 @@ struct WatchLadderArgs {
     /// Periodic stream-progress heartbeat interval (e.g. 60s, 0s to disable periodic heartbeats)
     #[arg(long, default_value = DEFAULT_HEARTBEAT_INTERVAL_STR)]
     heartbeat_interval: String,
+    /// Maximum time since the last advancing Ladder source timestamp before flagging heartbeats stalled (e.g. 15s, 0s to disable)
+    #[arg(long, default_value = DEFAULT_STALE_TIMEOUT_STR)]
+    freshness_deadline: String,
     /// Also bookmark download ('d') holds in addition to upload ('u') holds
     #[arg(long)]
     include_download: bool,
@@ -950,6 +954,13 @@ fn handle_watch_ladder(args: WatchLadderArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let freshness_deadline = match parse_duration(&args.freshness_deadline) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: invalid --freshness-deadline: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let opts = WatchLadderOptions {
         url: args.url,
         out_path: args.out,
@@ -957,6 +968,7 @@ fn handle_watch_ladder(args: WatchLadderArgs) -> ExitCode {
         cooldown_secs: args.cooldown_secs,
         include_download: args.include_download,
         heartbeat_interval,
+        freshness_deadline,
         ..Default::default()
     };
     let shutdown = install_signal_flag();
