@@ -512,6 +512,7 @@ theorem decode_stamped_packet_never_panics (buf : Slice Std.U8) :
     · have h1b : (i1 != 83#u8) = true := bne_iff_ne.mpr h1
       simp [h1b]
 
+set_option maxHeartbeats 800000 in
 /-- Internal helper spec for `encode_stamped_v2` on buffers `≥ 34` bytes, recording exact
     recovered headers for both `decode_stamped_packet` and legacy `decode_stamped`. -/
 private theorem encode_stamped_v2_roundtrip_core

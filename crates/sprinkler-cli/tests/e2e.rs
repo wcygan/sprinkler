@@ -1588,6 +1588,7 @@ fn watch_ladder_loopback_e2e_bookmarks_only_non_duplicate_type_b() {
 
     // Connect heartbeat first, shutdown heartbeat last with final stream progress.
     assert_eq!(heartbeats[0]["reason"].as_str(), Some("connect"));
+    assert_eq!(heartbeats[0]["stream_health"].as_str(), Some("unproven"));
     assert_eq!(heartbeats[0]["conn_gen"].as_u64(), Some(1));
     let shutdown_hb = heartbeats.last().unwrap();
     assert_eq!(shutdown_hb["reason"].as_str(), Some("shutdown"));
@@ -1620,6 +1621,11 @@ fn watch_ladder_periodic_heartbeats_and_reconnect_conn_gen() {
         .set_nonblocking(true)
         .expect("set_nonblocking listener");
 
+    let base_s = sprinkler::time::unix_now_ns() / 1_000_000_000;
+    let b_s = base_s.saturating_sub(10);
+    let r1_s = base_s.saturating_sub(2);
+    let r2_s = base_s;
+
     let server_handle = thread::spawn(move || {
         let mut conn_num = 0u32;
         while !server_stop_bg.load(Ordering::Relaxed) {
@@ -1634,10 +1640,10 @@ fn watch_ladder_periodic_heartbeats_and_reconnect_conn_gen() {
                         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n";
                     let _ = conn.write_all(headers.as_bytes());
                     if conn_num == 1 {
-                        // Quiet stream with zero holds; stay open across >=2 periodic heartbeat ticks, then drop.
-                        let _ = conn.write_all(
-                            b"b live-20261209-0100 20000 1796778000\nr 1796778010 gw=1000 modem=3100\n.\n",
-                        );
+                        // Quiet stream with zero holds and current timestamps; stay open across periodic heartbeat ticks, then drop.
+                        let body =
+                            format!("b live-test 20000 {b_s}\nr {r1_s} gw=1000 modem=3100\n.\n");
+                        let _ = conn.write_all(body.as_bytes());
                         let _ = conn.flush();
                         let hold_until = Instant::now() + Duration::from_millis(260);
                         while Instant::now() < hold_until && !server_stop_bg.load(Ordering::Relaxed)
@@ -1645,8 +1651,9 @@ fn watch_ladder_periodic_heartbeats_and_reconnect_conn_gen() {
                             thread::sleep(Duration::from_millis(15));
                         }
                     } else {
-                        // Second generation sends a newer rung line and stays open until test stops.
-                        let _ = conn.write_all(b"r 1796778020 gw=1010 modem=3100\n.\n");
+                        // Second generation sends a newer current rung line and stays open until test stops.
+                        let body = format!("r {r2_s} gw=1010 modem=3100\n.\n");
+                        let _ = conn.write_all(body.as_bytes());
                         let _ = conn.flush();
                         while !server_stop_bg.load(Ordering::Relaxed) {
                             thread::sleep(Duration::from_millis(20));
@@ -1712,6 +1719,7 @@ fn watch_ladder_periodic_heartbeats_and_reconnect_conn_gen() {
         serde_json::from_slice(&output.stdout).expect("valid summary JSON");
     assert_eq!(summary["bookmarks_written"].as_u64(), Some(0));
     assert_eq!(summary["holds_seen"].as_u64(), Some(0));
+    assert_eq!(summary["backlog_heartbeats_written"].as_u64(), Some(0));
     assert!(summary["conn_gen"].as_u64().unwrap_or(0) >= 2);
     assert!(summary["reconnects"].as_u64().unwrap_or(0) >= 1);
     assert!(summary["heartbeats_written"].as_u64().unwrap_or(0) >= 4);
@@ -1733,21 +1741,19 @@ fn watch_ladder_periodic_heartbeats_and_reconnect_conn_gen() {
         records.len() as u64,
         summary["heartbeats_written"].as_u64().unwrap()
     );
-    assert!(
-        records
-            .iter()
-            .any(|r| r["reason"].as_str() == Some("connect") && r["conn_gen"].as_u64() == Some(1))
-    );
-    assert!(
-        records
-            .iter()
-            .any(|r| r["reason"].as_str() == Some("periodic"))
-    );
-    assert!(
-        records
-            .iter()
-            .any(|r| r["reason"].as_str() == Some("connect") && r["conn_gen"].as_u64() == Some(2))
-    );
+    assert!(records.iter().any(|r| {
+        r["reason"].as_str() == Some("connect")
+            && r["stream_health"].as_str() == Some("unproven")
+            && r["conn_gen"].as_u64() == Some(1)
+    }));
+    assert!(records.iter().any(|r| {
+        r["reason"].as_str() == Some("periodic") && r["stream_health"].as_str() == Some("active")
+    }));
+    assert!(records.iter().any(|r| {
+        r["reason"].as_str() == Some("connect")
+            && r["stream_health"].as_str() == Some("unproven")
+            && r["conn_gen"].as_u64() == Some(2)
+    }));
 
     // Verify monotonic conn_gen and uptime_secs across all heartbeats.
     let mut prev_gen = 0u64;
@@ -1772,6 +1778,6 @@ fn watch_ladder_periodic_heartbeats_and_reconnect_conn_gen() {
     assert!(last["lines_read"].as_u64().unwrap_or(0) >= 5);
     assert_eq!(
         last["last_event_utc"].as_str(),
-        Some(sprinkler::time::format_utc_rfc3339(1_796_778_020_000_000_000).as_str())
+        Some(sprinkler::time::format_utc_rfc3339(r2_s * 1_000_000_000).as_str())
     );
 }

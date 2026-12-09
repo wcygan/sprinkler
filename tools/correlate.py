@@ -268,6 +268,12 @@ def analyze_seq_matched(
             session_resets += 1
         elif ev == "stale_session_packet":
             stale_session_packets += 1
+            if rec.get("recovered_missing") and "seq" in rec:
+                raw_sid = rec.get("wire_session_id")
+                if raw_sid is None:
+                    raw_sid = rec.get("session_id")
+                sid = int(raw_sid) if raw_sid is not None else sole_session
+                recovered_by_session.setdefault(sid, set()).add(int(rec["seq"]))
         elif ev == "late_recovery":
             late_recoveries += 1
             if rec.get("recovered_missing") and "seq" in rec:
@@ -492,13 +498,28 @@ def analyze(
     rx_gaps = [e for e in rx_events if e.get("event") == "rx_long_gap"]
     rx_bursts = [e for e in rx_events if e.get("event") == "rx_burst"]
 
-    recovered_seqs = {
-        int(e["seq"]) for e in late_events if e.get("recovered_missing") and "seq" in e
-    }
+    recovered_keys: set[tuple[int | None, int]] = set()
+    for e in rx_events:
+        if (
+            e.get("event") in ("late_recovery", "stale_session_packet")
+            and e.get("recovered_missing")
+            and "seq" in e
+        ):
+            raw_sid = e.get("wire_session_id")
+            if raw_sid is None:
+                raw_sid = e.get("session_id")
+            sid = int(raw_sid) if raw_sid is not None else None
+            recovered_keys.add((sid, int(e["seq"])))
     unrecovered_missing_pkts = 0
     for e in missing_events:
+        raw_sid = e.get("wire_session_id")
+        if raw_sid is None:
+            raw_sid = e.get("session_id")
+        sid = int(raw_sid) if raw_sid is not None else None
         lo, hi = int(e["from_seq"]), int(e["to_seq"])
-        unrecovered_missing_pkts += sum(1 for s in range(lo, hi + 1) if s not in recovered_seqs)
+        unrecovered_missing_pkts += sum(
+            1 for s in range(lo, hi + 1) if (sid, s) not in recovered_keys
+        )
 
     # Classify every rx_long_gap using its own stamped tx_gap_us + nearby bursts/loss.
     host_attributed_rx_gaps = 0
