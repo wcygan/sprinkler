@@ -3,3 +3,5 @@
 sprinkler.toml
 *.jsonl
 .DS_Store
+/desktop/target
+__pycache__/
