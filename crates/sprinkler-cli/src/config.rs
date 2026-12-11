@@ -167,6 +167,7 @@ impl RawDscp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpinLeadSpec {
+    Adaptive,
     Auto,
     Explicit(Duration),
 }
@@ -174,7 +175,9 @@ pub enum SpinLeadSpec {
 impl SpinLeadSpec {
     pub fn parse_str(s: &str) -> Result<Self, String> {
         let trimmed = s.trim();
-        if trimmed.eq_ignore_ascii_case("auto") {
+        if trimmed.eq_ignore_ascii_case("adaptive") {
+            Ok(Self::Adaptive)
+        } else if trimmed.eq_ignore_ascii_case("auto") {
             Ok(SpinLeadSpec::Auto)
         } else {
             let d = parse_duration(trimmed).map_err(|e| format!("invalid spin_lead: {}", e))?;
@@ -190,7 +193,7 @@ impl SpinLeadSpec {
     /// `--spin-lead` equal to `interval`.
     pub fn resolved(self, interval: Duration) -> (Duration, bool) {
         match self {
-            SpinLeadSpec::Auto => {
+            SpinLeadSpec::Adaptive | SpinLeadSpec::Auto => {
                 let base_ns = auto_spin_lead().as_nanos().min(u64::MAX as u128) as u64;
                 let interval_ns = interval.as_nanos().min(u64::MAX as u128) as u64;
                 let (ns, clamped) = core_guardrails::clamp_auto_spin_lead(base_ns, interval_ns);
@@ -399,7 +402,7 @@ impl EffectiveConfig {
             },
             is_ipv6: self.target_addr.is_ipv6(),
             spin_lead: match self.spin_lead_spec {
-                SpinLeadSpec::Auto => SpinLeadModeCore::Auto {
+                SpinLeadSpec::Adaptive | SpinLeadSpec::Auto => SpinLeadModeCore::Auto {
                     platform_default_ns: auto_spin_lead().as_nanos().min(u64::MAX as u128) as u64,
                 },
                 SpinLeadSpec::Explicit(d) => SpinLeadModeCore::Explicit {
@@ -427,6 +430,7 @@ impl EffectiveConfig {
             .map(format_duration)
             .unwrap_or_else(|| "infinite".to_string());
         let spin_mode = match self.spin_lead_spec {
+            SpinLeadSpec::Adaptive => "adaptive".into(),
             SpinLeadSpec::Auto if self.spin_lead_clamped => {
                 format!("{} (auto, clamped to 50%)", format_duration(self.spin_lead))
             }
@@ -504,6 +508,7 @@ impl EffectiveConfig {
             wire_bytes: self.wire_bytes,
             wire_kbps: self.wire_kbps,
             spin_lead_us: self.spin_lead.as_nanos() as f64 / 1000.0,
+            adaptive: self.spin_lead_spec == SpinLeadSpec::Adaptive,
             spin_lead_auto: matches!(self.spin_lead_spec, SpinLeadSpec::Auto),
             spin_lead_clamped: self.spin_lead_clamped,
             pure_spin: self.pure_spin,
@@ -540,6 +545,7 @@ pub struct EffectiveConfigSummary {
     pub wire_kbps: f64,
     pub spin_lead_us: f64,
     pub spin_lead_auto: bool,
+    pub adaptive: bool,
     pub spin_lead_clamped: bool,
     pub pure_spin: bool,
     pub duration_secs: Option<f64>,
@@ -888,7 +894,7 @@ pub fn resolve_and_validate(
         },
         is_ipv6,
         spin_lead: match spin_lead_spec {
-            SpinLeadSpec::Auto => SpinLeadModeCore::Auto {
+            SpinLeadSpec::Adaptive | SpinLeadSpec::Auto => SpinLeadModeCore::Auto {
                 platform_default_ns: auto_spin_lead().as_nanos().min(u64::MAX as u128) as u64,
             },
             SpinLeadSpec::Explicit(d) => SpinLeadModeCore::Explicit {

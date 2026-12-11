@@ -276,7 +276,42 @@ pub fn thread_cpu_time_ns() -> Option<u64> {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        impl FileTime {
+            fn ticks(&self) -> u64 {
+                (self.high as u64) << 32 | self.low as u64
+            }
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn GetThreadTimes(
+                thread: *mut std::ffi::c_void,
+                created: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+        }
+        let mut times = [
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+        ];
+        let [created, exit, kernel, user] = &mut times;
+        // SAFETY: current-thread pseudo handle and four independent FILETIME buffers.
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), created, exit, kernel, user) };
+        (ok != 0).then(|| (kernel.ticks() + user.ticks()) * 100)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
@@ -387,12 +422,12 @@ mod tests {
         }
         std::hint::black_box(acc);
         let t1 = thread_cpu_time_ns();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             let (a, b) = (t0.expect("t0"), t1.expect("t1"));
             assert!(b >= a, "thread CPU time should be monotonic: {a} -> {b}");
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         assert!(t0.is_none() && t1.is_none());
     }
 }

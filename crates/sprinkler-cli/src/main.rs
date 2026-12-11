@@ -101,7 +101,7 @@ struct ConfigOverrideArgs {
     /// Override [pacing].payload_mode (stamped or zero)
     #[arg(long)]
     payload_mode: Option<String>,
-    /// Override [pacing].spin_lead (auto or duration, e.g. 500us, 0s)
+    /// Override [pacing].spin_lead (auto, adaptive or duration, e.g. 500us, 0s)
     #[arg(long)]
     spin_lead: Option<String>,
     /// Override [pacing].duration (e.g. 30s, 2h, none)
@@ -317,7 +317,7 @@ struct SweepArgs {
     /// Override [pacing].payload_mode (stamped or zero)
     #[arg(long)]
     payload_mode: Option<String>,
-    /// Override [pacing].spin_lead (auto or duration)
+    /// Override [pacing].spin_lead (auto, adaptive or duration)
     #[arg(long)]
     spin_lead: Option<String>,
     /// Override [network].dscp for --mode spacing or --mode payload
