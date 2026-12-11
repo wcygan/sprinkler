@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "sprinkler-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["runtime_shaders", "x11", "wayland"] }
+tray-icon = { version = "0.26", optional = true }
+serde_json = "1"
+async-channel = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
+
+[features]
+default = ["tray"]
+tray = ["dep:tray-icon", "dep:gtk"]

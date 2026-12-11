@@ -36,6 +36,11 @@ jobs:
       - name: Unit tests (macOS VM — avoids virtualized timer coalescing in loopback E2E)
         if: runner.os == 'macOS'
         run: cargo test --workspace --lib
+      - name: Service and measurement fixtures
+        if: runner.os == 'Linux'
+        run: |
+          cargo build
+          python3 -m unittest discover -s tools
       - name: Release build & selftest
         run: |
           cargo build --release
@@ -115,3 +120,23 @@ jobs:
         run: nix build --no-link
       - name: Smoke-test nix develop shell
         run: nix develop --command cargo fmt --check
+
+  desktop:
+    name: Desktop check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libx11-xcb-dev libasound2-dev
+      - run: cargo check --locked --manifest-path desktop/Cargo.toml
+      - run: cargo check --locked --manifest-path desktop/Cargo.toml --no-default-features
