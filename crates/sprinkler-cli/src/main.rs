@@ -1,3 +1,4 @@
+mod service;
 use std::io::{self, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -43,6 +44,27 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Supervise a single sender. Supply one or more named TOML paths.
+    Serve {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(required = true)]
+        profiles: Vec<PathBuf>,
+    },
+    /// Local status, start, stop, pause, resume or profile NAME.
+    Ctl {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(required = true)]
+        words: Vec<String>,
+    },
+    /// Restricted SSH forced command. Reads SSH_ORIGINAL_COMMAND only.
+    Gateway {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        control: bool,
+    },
     /// Run the one-way UDP pacer using sprinkler.toml (plus optional CLI overrides).
     Run(RunArgs),
     /// Validate sprinkler.toml, print resolved effective config and exact wire bitrate.
@@ -386,6 +408,28 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Serve { state, profiles } => {
+            service::finish(service::serve(&state, profiles, install_signal_flag()))
+        }
+        Command::Ctl { state, words } => {
+            service::finish(service::client(&state, words, service::Role::Local))
+        }
+        Command::Gateway { state, control } => {
+            let words = std::env::var("SSH_ORIGINAL_COMMAND")
+                .unwrap_or_default()
+                .split_ascii_whitespace()
+                .map(String::from)
+                .collect();
+            service::finish(service::client(
+                &state,
+                words,
+                if control {
+                    service::Role::Control
+                } else {
+                    service::Role::Monitor
+                },
+            ))
+        }
         Command::Check(args) => handle_check(args),
         Command::Run(args) => handle_run(args),
         Command::Probe(args) => handle_probe(args),
