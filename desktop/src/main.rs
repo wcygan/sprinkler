@@ -1,33 +1,53 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod panel;
+mod settings;
 use gpui::{
-    App, Bounds, Context, QuitMode, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
-    size,
+    App, Bounds, Context, QuitMode, Window, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use serde_json::{Value, json};
 use std::{
+    io::Read,
     process::{Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-fn request(target: &str, words: &str) -> Option<Value> {
-    let mut cmd = if let Some(path) = target.strip_prefix("local:") {
+// A normal launch uses the independent OpenSSH profile written by install.py.
+// Explicit aliases and local: paths still work for one-off use and diagnostics.
+fn connection(target: &str) -> Option<Command> {
+    let cmd = if let Some(path) = target.strip_prefix("local:") {
         let mut c = Command::new("sprinkler");
         c.args(["ctl", "--state", path]);
         c
     } else {
         let mut c = Command::new("ssh");
+        let host = if target.is_empty() {
+            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+            let config = std::path::PathBuf::from(home).join(".ssh/sprinkler-controller.conf");
+            if !config.is_file() {
+                return None;
+            }
+            c.arg("-F").arg(config);
+            "sprinkler-controller"
+        } else {
+            target
+        };
         c.args([
             "-T",
             "-oBatchMode=yes",
             "-oStrictHostKeyChecking=yes",
             "-oConnectTimeout=3",
             "--",
-            target,
+            host,
         ]);
         c
     };
+    Some(cmd)
+}
+
+fn request(target: &str, words: &str) -> Option<Value> {
+    let mut cmd = connection(target)?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -40,6 +60,14 @@ fn request(target: &str, words: &str) -> Option<Value> {
         .stdout(Stdio::piped())
         .spawn()
         .ok()?;
+    // A full list of profiles can exceed a Windows pipe buffer. Drain while
+    // the child is alive, still bounding time and size on an untrusted reply.
+    let stdout = proc.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut bytes = vec![];
+        stdout.take(65537).read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= 65536).then_some(bytes)
+    });
     let start = Instant::now();
     while proc.try_wait().ok()?.is_none() {
         if start.elapsed() > Duration::from_secs(6) {
@@ -49,8 +77,7 @@ fn request(target: &str, words: &str) -> Option<Value> {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    let out = proc.wait_with_output().ok()?;
-    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let v: Value = serde_json::from_slice(&reader.join().ok()??).ok()?;
     if v["version"] != 1 {
         return Some(json!({"observed":"unknown"}));
     }
@@ -65,12 +92,55 @@ struct Panel {
     interval: u64,
     status: Value,
     commands: mpsc::Sender<Action>,
-    pending: bool,
+    pending: Option<String>,
     message: String,
+    history: std::collections::VecDeque<(Instant, f64)>,
+    editor: Option<panel::Editor>,
+    confirm: Option<panel::Confirm>,
+    local: bool,
+    focus: gpui::FocusHandle,
 }
 impl Panel {
-    fn new(target: String, cx: &mut Context<Self>) -> Self {
+    fn new(target: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |panel, cx| {
+                if panel.pending.is_some() {
+                    return false;
+                }
+                if panel.editor.as_ref().is_some_and(|ed| ed.dirty(cx)) {
+                    panel.confirm = Some(panel::Confirm::Discard(panel::Destination::Close));
+                    cx.notify();
+                    return false;
+                }
+                true
+            })
+            .unwrap_or(true)
+        });
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        gpui_component::Theme::sync_system_appearance(Some(window), cx);
+        cx.observe_window_appearance(window, |_, window, cx| {
+            gpui_component::Theme::sync_system_appearance(Some(window), cx);
+        })
+        .detach();
         let (commands, rx) = mpsc::channel::<Action>();
+        let mut panel = Self {
+            interval: 2,
+            commands,
+            status: json!({"observed":"connecting"}),
+            pending: None,
+            message: String::new(),
+            history: Default::default(),
+            editor: None,
+            confirm: None,
+            local: target.starts_with("local:"),
+            focus,
+        };
+        if target.is_empty() && connection(&target).is_none() {
+            panel.status = json!({"observed":"unpaired"});
+            return panel;
+        }
         let (tx, results) = async_channel::unbounded();
         thread::spawn(move || {
             let mut interval = 2;
@@ -91,22 +161,16 @@ impl Panel {
                 };
             }
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Ok((changed, result)) = results.recv().await {
                 if this
-                    .update(cx, |panel, cx| {
-                        panel.status = result.unwrap_or_else(|| json!({"observed":"disconnected"}));
-                        if changed {
-                            panel.pending = false;
-                            panel.message = if panel.status["error"].is_string() {
-                                "Conflict · check current state"
-                            } else if panel.status["revision"].is_string() {
-                                "Sender acknowledged"
-                            } else {
-                                "Unconfirmed · check status"
-                            }
-                            .into();
-                        }
+                    .update_in(cx, |panel, window, cx| {
+                        panel.observe(
+                            result.unwrap_or_else(|| json!({"observed":"disconnected"})),
+                            changed,
+                            window,
+                            cx,
+                        );
                         cx.notify();
                     })
                     .is_err()
@@ -116,135 +180,27 @@ impl Panel {
             }
         })
         .detach();
-        Self {
-            interval: 2,
-            commands,
-            status: json!({"observed":"unknown"}),
-            pending: false,
-            message: String::new(),
-        }
-    }
-}
-impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let v = &self.status;
-        let state = v["observed"].as_str().unwrap_or("unknown");
-        let color = match state {
-            "running" => 0x68edbc,
-            "paused" | "stopped" => 0x94bfff,
-            _ => 0xffbe78,
-        };
-        let access = v["access"].as_str().unwrap_or("offline");
-        let profile = v["profile"].as_str().unwrap_or("—");
-        let mut body = div()
-            .id("panel")
-            .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
-            .bg(rgb(0x111b2b))
-            .text_color(rgb(0xdde8f6))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(0x9eb4cb))
-                    .child(format!("SPRINKLER    /    {}", access.to_uppercase())),
-            )
-            .child(
-                div()
-                    .text_2xl()
-                    .text_color(rgb(color))
-                    .child(format!("{state}   ·   {profile}")),
-            );
-        if let Some(rate) = v["pps"].as_f64() {
-            body = body
-                .child(format!(
-                    "{rate:.1} packets/s    ·    {} ms old at source",
-                    v["sample_age_ms"]
-                ))
-                .child(format!(
-                    "{} long gaps    ·    {} µs worst",
-                    v["long_gaps"], v["max_gap_us"]
-                ))
-                .child(format!(
-                    "{} write errors    ·    {} slips",
-                    v["write_errors"], v["slipped_slots"]
-                ));
-        } else {
-            body = body.child("Sender state unknown. Retrying…")
-        }
-        if matches!(access, "local" | "control") && !self.pending {
-            let rev = v["revision"].as_str().unwrap_or("");
-            let mut buttons = vec![];
-            match v["requested"].as_str() {
-                Some("running") => buttons.push(("Pause".to_string(), format!("pause {rev}"))),
-                Some("paused") => buttons.push(("Resume".to_string(), format!("resume {rev}"))),
-                _ => {}
-            }
-            if let Some(names) = v["profiles"].as_array() {
-                for name in names
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|n| *n != profile)
-                {
-                    buttons.push((format!("Select {name}"), format!("profile {name} {rev}")));
-                }
-            }
-            for (i, (label, cmd)) in buttons.into_iter().enumerate() {
-                body = body.child(
-                    div()
-                        .id(("action", i))
-                        .cursor_pointer()
-                        .rounded_md()
-                        .px_3()
-                        .py_2()
-                        .bg(rgb(0x24476a))
-                        .hover(|s| s.bg(rgb(0x305e86)))
-                        .child(label)
-                        .on_click(cx.listener(move |panel, _, _, cx| {
-                            if !panel.pending {
-                                panel.pending =
-                                    panel.commands.send(Action::Request(cmd.clone())).is_ok();
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-        }
-        body.child(
-            div()
-                .id("refresh")
-                .cursor_pointer()
-                .text_sm()
-                .text_color(rgb(0x94bfff))
-                .child(format!("Refresh every {} s  ·  Change", self.interval))
-                .on_click(cx.listener(|panel, _, _, cx| {
-                    panel.interval = if panel.interval == 2 { 10 } else { 2 };
-                    let _ = panel.commands.send(Action::Refresh(panel.interval));
-                    cx.notify();
-                })),
-        )
-        .child(if self.pending {
-            "Awaiting sender…".into()
-        } else {
-            self.message.clone()
-        })
+        panel
     }
 }
 fn open(cx: &mut App, target: String) {
+    cx.activate(true);
     if let Some(w) = cx.windows().first() {
         let _ = w.update(cx, |_, window, _| window.activate_window());
         return;
     }
-    let bounds = Bounds::centered(None, size(px(390.), px(400.)), cx);
+    let bounds = Bounds::centered(None, size(px(730.), px(616.)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(670.), px(456.))),
             ..Default::default()
         },
-        |_, cx| cx.new(|cx| Panel::new(target, cx)),
+        |window, cx| {
+            window.set_window_title("Sprinkler");
+            let panel = cx.new(|cx| Panel::new(target, window, cx));
+            cx.new(|cx| gpui_component::Root::new(panel, window, cx))
+        },
     )
     .detach();
 }
@@ -265,77 +221,86 @@ fn tray(
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let _ = events.try_send(event.id == id);
     }));
-    let mut rgba = vec![];
-    for y in -16i32..16 {
-        for x in -16i32..16 {
-            let r = x * x + y * y;
-            rgba.extend([
-                56,
-                196,
-                170,
-                if r < 20 || (100..196).contains(&r) {
-                    255
-                } else {
-                    0
-                },
-            ]);
+    let mut rgba = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32 {
+        for x in 0..32 {
+            let r = (x as f32 - 15.5).hypot(y as f32 - 15.5);
+            let coverage = (4.5 - r).max(2.25 - (r - 11.75).abs()).clamp(0., 1.);
+            rgba.extend([56, 196, 170, (255. * coverage) as u8]);
         }
     }
-    Ok(TrayIconBuilder::new()
+    let icon = Icon::from_rgba(rgba, 32, 32)?;
+    let builder = TrayIconBuilder::new()
         .with_tooltip("Sprinkler")
-        .with_menu(Box::new(menu))
-        .with_icon(Icon::from_rgba(rgba, 32, 32)?)
-        .build()?)
+        .with_menu(Box::new(menu));
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.with_icon(icon);
+    Ok(builder.build()?)
 }
 fn main() {
+    #[cfg(feature = "tray")]
+    let hidden = std::env::args().skip(1).any(|arg| arg == "--hidden");
     let target = std::env::args()
-        .nth(1)
-        .expect("supply SSH alias or local:STATE_DIR");
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx| {
-            #[cfg(feature = "tray")]
-            {
-                let (tx, rx) = async_channel::unbounded();
-                #[cfg(target_os = "linux")]
-                let ready = {
-                    let (ready, wait) = mpsc::channel();
-                    thread::spawn(move || {
-                        if gtk::init().is_ok()
-                            && let Ok(_icon) = tray(tx)
-                        {
-                            let _ = ready.send(true);
-                            gtk::main();
-                        }
-                    });
-                    wait.recv().unwrap_or(false)
-                };
-                #[cfg(not(target_os = "linux"))]
-                let icon = tray(tx).ok();
-                #[cfg(not(target_os = "linux"))]
-                let ready = icon.is_some();
-                if ready {
-                    cx.set_quit_mode(QuitMode::Explicit);
-                    let host = target.clone();
-                    cx.spawn(async move |cx| {
-                        #[cfg(not(target_os = "linux"))]
-                        let _icon = icon;
-                        while let Ok(show) = rx.recv().await {
-                            cx.update(|cx| {
-                                if show {
-                                    open(cx, host.clone())
-                                } else {
-                                    cx.quit()
-                                }
-                            });
-                        }
-                    })
-                    .detach();
-                }
-                if ready && std::env::args().nth(2).as_deref() == Some("--hidden") {
-                    return;
-                }
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))
+        .unwrap_or_default();
+    let app = gpui_platform::application()
+        .with_assets(gpui_kit_assets::AllAssets)
+        .with_quit_mode(QuitMode::LastWindowClosed);
+    #[cfg(target_os = "macos")]
+    {
+        let host = target.clone();
+        app.on_reopen(move |cx| open(cx, host.clone()));
+    }
+    app.run(move |cx| {
+        gpui_component::init(cx);
+        panel::bind_keys(cx);
+        #[cfg(feature = "tray")]
+        {
+            let (tx, rx) = async_channel::unbounded();
+            #[cfg(target_os = "linux")]
+            let ready = {
+                let (ready, wait) = mpsc::channel();
+                thread::spawn(move || {
+                    if gtk::init().is_ok()
+                        && let Ok(_icon) = tray(tx)
+                    {
+                        let _ = ready.send(true);
+                        gtk::main();
+                    }
+                });
+                wait.recv().unwrap_or(false)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let icon = tray(tx).ok();
+            #[cfg(not(target_os = "linux"))]
+            let ready = icon.is_some();
+            if ready {
+                cx.set_quit_mode(QuitMode::Explicit);
+                #[cfg(target_os = "macos")]
+                cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
+                let host = target.clone();
+                cx.spawn(async move |cx| {
+                    #[cfg(not(target_os = "linux"))]
+                    let _icon = icon;
+                    while let Ok(show) = rx.recv().await {
+                        cx.update(|cx| {
+                            if show {
+                                open(cx, host.clone())
+                            } else {
+                                cx.quit()
+                            }
+                        });
+                    }
+                })
+                .detach();
             }
-            open(cx, target);
-        });
+            if ready && hidden {
+                return;
+            }
+        }
+        open(cx, target);
+    });
 }

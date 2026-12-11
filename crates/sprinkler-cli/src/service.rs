@@ -1,9 +1,11 @@
 //! Single writer for durable intent and TX lifetime. The loopback capability
 //! stays in the owner's private directory, including when invoked through ssh.
+mod profiles;
+use profiles::{Edits, Profiles, Templates};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sprinkler::{
-    config::{EffectiveConfig, load_raw_config, resolve_and_validate},
+    config::EffectiveConfig,
     pacer::{LiveStats, run_pacer_with_stats},
 };
 use std::{
@@ -35,12 +37,15 @@ struct Intent {
     // Remains bounded across pauses, profile changes and service restarts.
     #[serde(default)]
     remaining: Option<Duration>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    edits: Edits,
 }
 #[derive(PartialEq)]
 pub enum Role {
     Local,
     Control,
     Monitor,
+    Editor,
 }
 
 fn nonce() -> Result<String> {
@@ -77,7 +82,13 @@ pub fn finish(result: Result<()>) -> ExitCode {
     }
 }
 fn allowed(words: &[String], role: &Role) -> bool {
+    if words.iter().any(|w| w.len() > 64) {
+        return false;
+    }
+    let edit = matches!(role, Role::Local | Role::Editor);
     match words {
+        [verb, _, _, _, _, _, _, _, _] if edit => verb == "save",
+        [verb, _, _] if edit && matches!(verb.as_str(), "reset" | "remove") => true,
         [a] if a == "status" => true,
         [a] if *role == Role::Local => matches!(a.as_str(), "start" | "stop" | "pause" | "resume"),
         [a, _] if *role == Role::Local && a == "profile" => true,
@@ -98,6 +109,7 @@ pub fn client(dir: &Path, words: Vec<String>, role: Role) -> Result<()> {
     v["access"] = json!(match role {
         Role::Monitor => "monitor",
         Role::Control => "control",
+        Role::Editor => "editor",
         Role::Local => "local",
     });
     println!("{v}");
@@ -108,6 +120,7 @@ pub fn client(dir: &Path, words: Vec<String>, role: Role) -> Result<()> {
 }
 
 struct Worker {
+    session: String,
     started: Instant,
     stop: Arc<AtomicBool>,
     stats: Arc<LiveStats>,
@@ -121,7 +134,8 @@ impl Worker {
 }
 struct Service {
     path: PathBuf,
-    profiles: BTreeMap<String, EffectiveConfig>,
+    profiles: Profiles,
+    templates: Templates,
     intent: Intent,
     revision: String,
     worker: Option<Worker>,
@@ -132,9 +146,13 @@ struct Service {
     rate: f64,
 }
 impl Service {
-    fn apply(&mut self, mut next: Intent) -> Result<()> {
-        let mut cfg = self.profiles[&next.profile].clone();
-        if next.state != "stopped" {
+    fn apply(&mut self, mut next: Intent, profiles: Option<Profiles>) -> Result<()> {
+        // Saving an inactive profile must not reset stats, advance the finite
+        // budget twice or interrupt an active worker.
+        let inactive_only = profiles.is_some()
+            && next.edits.get(&next.profile) == self.intent.edits.get(&next.profile);
+        let mut cfg = profiles.as_ref().unwrap_or(&self.profiles)[&next.profile].clone();
+        if next.state != "stopped" && !inactive_only {
             if let Some(w) = &self.worker
                 && let Some(remaining) = next.remaining
             {
@@ -154,7 +172,7 @@ impl Service {
         let running = next.state == "running";
         // A finite run is a one-shot. Never renew its budget on supervisor restart.
         let mut durable = next.clone();
-        if running && cfg.duration.is_some() {
+        if running && next.remaining.is_some() {
             durable.state = "stopped".into();
             durable.remaining = None;
         }
@@ -162,6 +180,12 @@ impl Service {
         save(&self.path, &durable)?;
         self.revision = revision;
         self.intent = next;
+        if let Some(profiles) = profiles {
+            self.profiles = profiles;
+        }
+        if inactive_only {
+            return Ok(());
+        }
         self.failed = self.worker.take().is_some_and(|w| !w.finish());
         self.sent = 0;
         self.rate = 0.;
@@ -176,6 +200,7 @@ impl Service {
             self.sample = Instant::now();
             self.progress = SystemTime::now();
             self.worker = Some(Worker {
+                session: self.revision.clone(),
                 started,
                 stop,
                 stats,
@@ -189,7 +214,7 @@ impl Service {
             if w.join.is_finished() {
                 let mut next = self.intent.clone();
                 next.state = "stopped".into();
-                self.apply(next)?;
+                self.apply(next, None)?;
             } else if self.sample.elapsed() >= Duration::from_millis(250) {
                 let sent = w.stats.packets_sent.load(Relaxed);
                 self.rate = (sent - self.sent) as f64 / self.sample.elapsed().as_secs_f64();
@@ -210,9 +235,29 @@ impl Service {
             v["error"] = json!(msg);
             v
         };
-        let n = if words[0] == "profile" { 2 } else { 1 };
-        if words.len() > n && words[n] != self.revision {
+        let verb = words[0].as_str();
+        let required = match verb {
+            "save" => 8,
+            "profile" | "reset" | "remove" => 2,
+            _ => 1,
+        };
+        if words.len() > required && words[required] != self.revision {
             return Ok(error(status, "conflict"));
+        }
+        if matches!(verb, "save" | "reset" | "remove") {
+            if let Err(msg) = self.templates.modify(&mut next.edits, &next.profile, words) {
+                return Ok(error(status, msg));
+            }
+            if next == self.intent {
+                return Ok(status);
+            }
+            let profiles = match self.templates.resolve(&next.edits) {
+                Ok(profiles) => profiles,
+                Err(msg) => return Ok(error(status, msg)),
+            };
+            self.apply(next, Some(profiles))?;
+            self.tick()?;
+            return Ok(self.status());
         }
         match words[0].as_str() {
             "status" => return Ok(status),
@@ -227,7 +272,7 @@ impl Service {
             _ => return Ok(error(status, "unapproved profile")),
         }
         if next != self.intent || self.failed {
-            self.apply(next)?;
+            self.apply(next, None)?;
             self.tick()?;
             status = self.status();
         }
@@ -275,8 +320,9 @@ impl Service {
         } else {
             "running"
         };
-        json!({"version":1,"revision":self.revision,"session":self.worker.as_ref().map(|_|&self.revision),
+        json!({"version":1,"revision":self.revision,"session":self.worker.as_ref().map(|w|&w.session),
             "requested":self.intent.state,"observed":observed,"profile":self.intent.profile,
+            "can_create":self.templates.has_room(&self.profiles), "template":self.templates.first, "settings":profiles::settings(&self.profiles,&self.intent.edits),
             "profiles":self.profiles.keys().collect::<Vec<_>>(),"effective":effective,
             "sample_age_ms":if self.worker.is_some(){self.sample.elapsed().as_millis()}else{0},
             "progress_age_ms":self.worker.as_ref().map(|_|age),"packets_sent":packets,"pps":self.rate,
@@ -312,41 +358,19 @@ pub fn serve(dir: &Path, files: Vec<PathBuf>, shutdown: Arc<AtomicBool>) -> Resu
         .write(true)
         .open(dir.join("owner"))?;
     lock.try_lock().map_err(|_| "deployment already owned")?;
-    let mut profiles = BTreeMap::new();
-    let mut first = None;
-    for file in files {
-        let name = file
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or("invalid profile")?
-            .to_owned();
-        if name.len() > 64
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-        {
-            return Err("invalid profile name".into());
-        }
-        let (raw, src) = load_raw_config(Some(&file))?;
-        let cfg = resolve_and_validate(raw, src, &Default::default())?;
-        if profiles.len() >= 32 {
-            return Err("at most 32 profiles".into());
-        }
-        first.get_or_insert(name.clone());
-        if profiles.insert(name, cfg).is_some() {
-            return Err("duplicate profile".into());
-        }
-    }
+    let templates = Templates::load(files)?;
     let path = dir.join("intent");
     let intent: Intent = if path.try_exists()? {
         serde_json::from_slice(&fs::read(&path)?)?
     } else {
         Intent {
             state: "stopped".into(),
-            profile: first.unwrap(),
+            profile: templates.first.clone(),
+            edits: Edits::new(),
             remaining: None,
         }
     };
+    let profiles = templates.resolve(&intent.edits)?;
     if !profiles.contains_key(&intent.profile)
         || !matches!(intent.state.as_str(), "running" | "paused" | "stopped")
     {
@@ -360,6 +384,7 @@ pub fn serve(dir: &Path, files: Vec<PathBuf>, shutdown: Arc<AtomicBool>) -> Resu
     };
     let mut svc = Service {
         path,
+        templates,
         profiles,
         intent: intent.clone(),
         revision: String::new(),
@@ -370,7 +395,7 @@ pub fn serve(dir: &Path, files: Vec<PathBuf>, shutdown: Arc<AtomicBool>) -> Resu
         sent: 0,
         rate: 0.,
     };
-    svc.apply(intent)?;
+    svc.apply(intent, None)?;
     save(&dir.join("endpoint"), &ep)?;
     while !shutdown.load(Relaxed) {
         svc.tick()?;

@@ -1,5 +1,19 @@
 # Measuring a shared sender
 
+## Standard profiles
+
+These profiles use a stamped 41-byte payload, CS1 and a fixed 500 µs spin lead. The rates follow the spacing experiments. The spin policy follows the fixed pacing reference. They retain the operator’s approved destination and safety limits.
+
+| Profile | Packet interval | IPv4 wire rate | Evidence |
+| --- | ---: | ---: | --- |
+| Peak gaming | 1,667 µs | 331.1 kbps | Fewest severe stalls in the busiest matched comparison |
+| Balanced | 2,500 µs | 220.8 kbps | About one third less traffic than Peak gaming |
+| Light | 5,000 µs | 110.4 kbps | Lower traffic option from a separate trial |
+
+In the December 8 evening trial, four matched sets each compared three ten-minute conditions. The independent probe counted severe upload stalls lasting at least 40 ms. In the busiest set the counts were **276 with pacing off, 3 with Balanced and 0 with Peak gaming**. The other three sets together recorded **25, 12 and 11**. One set favored Balanced over Peak gaming. On December 7, a separate six-pair comparison recorded 116 severe stalls without pacing and 54 at 200 pps.
+
+Peak gaming is the starting choice for heavy congestion on a similar uplink. One unusually busy set accounts for much of the difference. These measurements do not establish a universal optimum, guarantee smooth play or measure missed inputs. The minimum-rate study below uses a different threshold and needs its own data.
+
 ## Witness a benchmark without changing traffic
 
 Run the witness for the entire benchmark, allowing time for the first and last polls. Install `sprinkler` on PATH for local observations. Use [monitor-only SSH aliases](service.md) for remote observations. Configure every possible sender, including local machines that should remain idle. A local witness needs a stopped or paused service in the specified directory. A missing service is unknown. The desktop by itself needs no local service.

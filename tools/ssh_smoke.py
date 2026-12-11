@@ -10,11 +10,11 @@ from test_service import BIN
 
 
 def check(root):
-    for name in ("host", "monitor", "control"):
+    for name in ("host", "monitor", "control", "editor"):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", root/name], check=True)
     with (root/"keys").open("w") as keys:
-        for name in ("monitor", "control"):
-            mode = " --control" if name == "control" else ""
+        for name in ("monitor", "control", "editor"):
+            mode = "" if name == "monitor" else f" --{name}"
             cmd = f"{BIN} gateway --state {root}{mode}"
             print(f'restrict,command="{cmd}" ' + (root/f"{name}.pub").read_text().strip(), file=keys)
     with socket.socket() as sock:
@@ -54,6 +54,14 @@ DisableForwarding yes
                     assert ssh("control", "start").returncode != 0
                     assert json.loads(ssh("control", "status").stdout)["access"] == "control"
                     assert json.loads(ssh("monitor", "status").stdout) == v
+                    args = ("save", "evening", v["template"], "4000000", "41",
+                            "stamped", "8", "500000", v["revision"])
+                    assert ssh("control", *args).returncode != 0
+                    assert ssh("editor", "start").returncode != 0
+                    saved = json.loads(ssh("editor", *args).stdout)
+                    assert saved["access"] == "editor" and saved["observed"] == "stopped"
+                    assert saved["settings"]["evening"]["interval_ns"] == 4000000
+                    assert ssh("editor", "remove", "standard-peak", saved["revision"]).returncode != 0
                 finally:
                     svc.terminate()
         finally:

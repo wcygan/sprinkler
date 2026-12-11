@@ -4,7 +4,7 @@ A lightweight, constant-cadence, **one-way UDP packet pacer** written in pure sy
 
 Built for precision network latency diagnostics, DOCSIS/MAC grant-continuity testing, and reproducible one-way UDP pacing without async runtime jitter, hot-loop heap allocations, or return-path echo traffic.
 
-**One shared sender** — [Run the supervised service, pair SSH keys and use the desktop panel](docs/service.md). [Verify benchmark windows and compare spin policies or packet rates](docs/measurement.md).
+**One shared sender** — [Run the supervised service](docs/service.md). [Install the controller from source](#install-the-controller-from-source). [Verify benchmark windows and compare spin policies or packet rates](docs/measurement.md).
 
 **Live terminal dashboard** — real-time throughput, inter-packet gap sparkline, and health telemetry while `sprinkler run` paces traffic:
 
@@ -13,6 +13,78 @@ Built for precision network latency diagnostics, DOCSIS/MAC grant-continuity tes
 **How it fits on your network** — `sprinkler` runs strictly on client-owned endpoints, sending a tiny one-way `DSCP CS1` trickle across your ISP to keep shared uplinks warm with zero return traffic:
 
 ![sprinkler network topology](docs/topology.webp)
+
+## Install the controller from source
+
+Use one supervised sender per uplink. Other machines run only the controller. The controller can reach the same sender over **direct LAN** or **Tailscale**. It never starts a second packet stream.
+
+### 1. Prepare the sender once
+
+For profile editing, build both the sender and controller from this revision. The sender’s status should include `settings`. If an older sender is running, schedule a [supervised upgrade](docs/service.md#supervised-handoff-and-rollback-on-macos). Otherwise follow the [sender setup guide](docs/service.md). The automatic pairing flow expects a macOS or Linux sender with OpenSSH, the executable at `~/.local/bin/sprinkler` and the service state at `~/.local/state/sprinkler`. On the sender, confirm the service can answer:
+
+```sh
+~/.local/bin/sprinkler ctl --state ~/.local/state/sprinkler status
+```
+
+### 2. Build on each client
+
+Use a source checkout on the device where the tray icon should appear. Install Git, Python 3.9+, OpenSSH Client and Rust 1.100+ with Cargo. If using rustup, check `rustc --version` and run `rustup update stable` if needed.
+
+| Client | Additional build requirements | Run from the checkout |
+| --- | --- | --- |
+| Windows | MSVC Rust toolchain, Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK including `fxc.exe` | `py desktop/install.py --login` |
+| macOS | Xcode Command Line Tools (`xcode-select --install`) | `python3 desktop/install.py --login` |
+| Linux | GTK 3, AppIndicator and [graphics libraries](desktop/README.md#linux) | `python3 desktop/install.py --login` |
+
+For a fresh checkout, run:
+
+```sh
+git clone https://github.com/wcygan/sprinkler.git
+cd sprinkler
+```
+
+Run the command in the table **as your normal user**. Setup builds the Rust controller locally from the locked dependencies, installs it for your account and opens the status panel. `--login` also starts it hidden at sign-in. Omit that flag for manual launch.
+
+To create and change custom profiles, add **`--editor`** to the install command. For example, run `py desktop/install.py --login --editor` on Windows or `python3 desktop/install.py --login --editor` on macOS. The default control role can select profiles, pause and resume. Existing pairings keep their role until you explicitly pair again.
+
+### 3. Choose the sender when prompted
+
+Enter the SSH address of the machine that runs Sprinkler. This is independent of the UDP destination. Substitute your actual sender account and address locally.
+
+| Route | Example input | Requirement |
+| --- | --- | --- |
+| Direct LAN | `operator@192.0.2.10` | Use the sender’s actual LAN address or local DNS name. |
+| Tailscale | `operator@sender.example.ts.net` | Both devices must be connected to the tailnet. Use the sender’s MagicDNS name or Tailscale IP. |
+| Existing SSH alias | `my-sender` | The alias must resolve to a direct SSH connection. |
+
+Confirm the requested role and authenticate to the sender once. On a first connection, compare the host fingerprint with the sender’s trusted host key before accepting it. Setup generates a device key, authorizes only the Sprinkler gateway and verifies a live status response before saving the connection. Use `--monitor` for read-only access. For Tailscale, use the sender’s ordinary OpenSSH server over the tailnet so the restricted key is enforced.
+
+### 4. Check and control
+
+Choose **Show Sprinkler** from the menu bar or tray. **Overview** shows the live rate, gaps, errors and sample age. **Pause** persists across restarts. **Resume** starts a fresh session. A stopped sender requires a local start. Closing the window stops polling. Quitting the controller leaves the sender running.
+
+### 5. Choose or create a profile
+
+Select a name in the sidebar to inspect it. The checkmark marks the sender’s current profile. **Use profile** switches to the one you’re viewing. Switching restarts a running session and leaves a paused sender paused.
+
+| Standard profile | Nominal rate | When to use it |
+| --- | ---: | --- |
+| Peak gaming | 600 pps | First choice for gaming during heavy congestion |
+| Balanced | 400 pps | Lower upload cost with tight pacing |
+| Light | 200 pps | Lowest traffic of the three, tested separately |
+
+Standard profiles are locked. They can’t be edited, removed or duplicated. [See the measurements and limitations](docs/measurement.md#standard-profiles). A sender only offers presets that fit its local safety limits.
+
+With **Editor access**, choose **New profile** and enter a name and rate. Adjust the payload size and format, DSCP and spin policy. Check the estimated bandwidth. **Create profile** saves it on the sender without switching. Select **Use profile** when ready. **Apply changes** to a running custom profile restarts its session. The sender retains control of the UDP destination, duration, safety limits and logs.
+
+To check the saved connection or choose another route without rebuilding, run the following commands separately. Use `py` in place of `python3` on Windows.
+
+```sh
+python3 desktop/install.py --check
+python3 desktop/install.py --pair-only --editor
+```
+
+Quit the controller before changing targets and reopen it afterward. See [device setup and troubleshooting](desktop/README.md) for key storage, revocation, upgrades and manual pairing.
 
 ## Highlights
 
@@ -47,6 +119,9 @@ sprinkler run --target 127.0.0.1:54321 --interval 2.5ms --dscp cs1 --duration 10
 
 | Subcommand | Purpose | Key Flags |
 | --- | --- | --- |
+| `sprinkler serve` | Supervise a single sender with persistent controls | `--state DIR PROFILE.toml ...` |
+| `sprinkler ctl` | Read status or control the local service | `--state DIR status`, `start`, `pause`, `resume`, `stop`, `profile NAME` |
+| `sprinkler gateway` | Restrict SSH clients to status, control or profile editing | `--state DIR`, `--control`, `--editor` |
 | `sprinkler run` | Sends constant-cadence one-way UDP packets with live TUI or headless JSON summary | `--config`, `--target`, `--bind`, `--interval`, `--payload-bytes`, `--payload-mode`, `--spin-lead`, `--duration`, `--allow-infinite`, `--dscp`, `--ttl`, `--long-gap-multiplier`, `--max-long-gap-pct`, `--gap-log`, `--dry-run`, `--strict`, `--json`, `--no-tui` |
 | `sprinkler sink` | Synchronous UDP receiver with bounded-memory histograms, loss/reorder tracking, compressed-release `rx_burst` detection, and optional multi-session stream resets | `--bind`, `--duration`, `--expect-interval`, `--expect-bytes`, `--expect-stamped`, `--long-gap-multiplier`, `--max-long-gap-pct`, `--max-loss-pct`, `--event-log`, `--multi-session`, `--json`, `--no-tui` |
 | `sprinkler probe` | Connected-UDP pre-flight check confirming a discard target drops packets silently without ICMP `Port Unreachable` (`ECONNREFUSED`) or unexpected replies (no `sudo` needed) | `--config`, `--target`, `--dscp`, `--ttl`, `--count`, `--spacing`, `--wait`, `--json` |

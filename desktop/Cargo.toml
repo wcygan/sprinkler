@@ -7,7 +7,9 @@ edition = "2024"
 
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.16" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["runtime_shaders", "x11", "wayland"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["runtime_shaders", "font-kit", "x11", "wayland"] }
+gpui-component = "=0.13.0"
+gpui-kit-assets = "=0.13.0"
 tray-icon = { version = "0.26", optional = true }
 serde_json = "1"
 async-channel = "2"

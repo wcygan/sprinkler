@@ -64,6 +64,9 @@ enum Command {
         state: PathBuf,
         #[arg(long)]
         control: bool,
+        /// Permit validated profile edits in addition to ordinary control.
+        #[arg(long, conflicts_with = "control")]
+        editor: bool,
     },
     /// Run the one-way UDP pacer using sprinkler.toml (plus optional CLI overrides).
     Run(RunArgs),
@@ -414,7 +417,11 @@ fn main() -> ExitCode {
         Command::Ctl { state, words } => {
             service::finish(service::client(&state, words, service::Role::Local))
         }
-        Command::Gateway { state, control } => {
+        Command::Gateway {
+            state,
+            control,
+            editor,
+        } => {
             let words = std::env::var("SSH_ORIGINAL_COMMAND")
                 .unwrap_or_default()
                 .split_ascii_whitespace()
@@ -423,7 +430,9 @@ fn main() -> ExitCode {
             service::finish(service::client(
                 &state,
                 words,
-                if control {
+                if editor {
+                    service::Role::Editor
+                } else if control {
                     service::Role::Control
                 } else {
                     service::Role::Monitor
