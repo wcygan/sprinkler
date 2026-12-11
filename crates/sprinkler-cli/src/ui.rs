@@ -113,6 +113,7 @@ pub fn format_config_pretty(cfg: &EffectiveConfig, header: &str) -> String {
         .map(format_duration)
         .unwrap_or_else(|| "infinite".to_string());
     let spin_mode = match cfg.spin_lead_spec {
+        SpinLeadSpec::Adaptive => "adaptive".into(),
         SpinLeadSpec::Auto if cfg.spin_lead_clamped => {
             format!(
                 "{} {}",

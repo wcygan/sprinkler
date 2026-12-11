@@ -280,7 +280,7 @@ impl Service {
             "profiles":self.profiles.keys().collect::<Vec<_>>(),"effective":effective,
             "sample_age_ms":if self.worker.is_some(){self.sample.elapsed().as_millis()}else{0},
             "progress_age_ms":self.worker.as_ref().map(|_|age),"packets_sent":packets,"pps":self.rate,
-            "long_gaps":gaps,"long_gap_pct":pct,"max_gap_us":stats.max_gap_ns.load(Relaxed)/1000,
+            "effective_spin_us":stats.effective_spin_ns.load(Relaxed)/1000,"long_gaps":gaps,"long_gap_pct":pct,"max_gap_us":stats.max_gap_ns.load(Relaxed)/1000,
             "slipped_slots":stats.slipped_slots.load(Relaxed),"write_errors":errors})
     }
 }

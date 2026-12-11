@@ -131,6 +131,7 @@ impl PacerSchedule {
 /// Lock-free live counters updated by the dedicated TX thread and read by the reporter or TUI.
 #[derive(Debug, Default)]
 pub struct LiveStats {
+    pub effective_spin_ns: AtomicU64,
     pub packets_sent: AtomicU64,
     pub bytes_sent: AtomicU64,
     pub write_errors: AtomicU64,
@@ -208,6 +209,9 @@ pub struct RunSummary {
     pub dscp_hex: String,
     pub applied_tos_hex: String,
     pub spin_lead_us: f64,
+    pub adaptive_fallback: bool,
+    pub max_sleep_late_us: f64,
+    pub max_send_us: f64,
     pub qos_elevated: bool,
     pub bg_throttled: bool,
     pub timer_calibration_overshoot_us: u64,
@@ -359,6 +363,70 @@ fn spawn_tx_logger(path: PathBuf) -> io::Result<TxLoggerHandle> {
     })
 }
 
+// Track the worst sleep overshoot per 64 sleeps, leaving 50 us for
+// scheduling jitter. A persistent budget violation latches auto until exit.
+struct Adaptive {
+    ceiling: Duration,
+    peak: Duration,
+    count: u32,
+    misses: u32,
+    fallback: bool,
+}
+impl Adaptive {
+    fn new(ceiling: Duration, calibrated: bool) -> Self {
+        Self {
+            ceiling,
+            peak: Duration::ZERO,
+            count: 0,
+            misses: 0,
+            fallback: !calibrated,
+        }
+    }
+    fn observe(&mut self, current: Duration, late: Duration) -> Duration {
+        if self.fallback {
+            return self.ceiling;
+        }
+        self.peak = self.peak.max(late);
+        self.count += 1;
+        if late >= self.ceiling {
+            self.misses += 1;
+        }
+        if self.misses >= 3 {
+            self.fallback = true;
+            return self.ceiling;
+        }
+        if self.count < 64 {
+            return current;
+        }
+        let desired = (self.peak + Duration::from_micros(50)).min(self.ceiling);
+        self.count = 0;
+        self.misses = 0;
+        self.peak = Duration::ZERO;
+        desired.clamp(
+            current.saturating_sub(Duration::from_micros(25)),
+            current + Duration::from_micros(100),
+        )
+    }
+}
+
+#[test]
+fn adaptive_bounds_and_fallback() {
+    let ceiling = Duration::from_micros(500);
+    let mut policy = Adaptive::new(ceiling, true);
+    let mut spin = ceiling;
+    for _ in 0..2048 {
+        spin = policy.observe(spin, Duration::ZERO);
+        assert!(spin <= ceiling)
+    }
+    assert_eq!(spin, Duration::from_micros(50));
+    for _ in 0..3 {
+        spin = policy.observe(spin, ceiling)
+    }
+    assert_eq!(spin, ceiling);
+    assert!(policy.fallback);
+    assert!(Adaptive::new(ceiling, false).fallback);
+}
+
 /// Runs the dedicated TX pacer on the current (or dedicated) OS thread, updating `stats`
 /// lock-free and stopping cleanly on `shutdown` or `cfg.duration`.
 pub fn run_pacer_with_stats(
@@ -493,7 +561,18 @@ pub fn run_pacer_with_stats_strict(
     let payload = &mut buf[..cfg.payload_bytes];
     let target = cfg.target_addr;
     let interval = cfg.interval;
-    let spin_lead = cfg.spin_lead;
+    let mut spin_lead = cfg.spin_lead;
+    let mut adaptive = (cfg.spin_lead_spec == crate::config::SpinLeadSpec::Adaptive).then(|| {
+        Adaptive::new(
+            spin_lead,
+            timer_preflight_ok && timer_calibration_overshoot_us < spin_lead.as_micros() as u64,
+        )
+    });
+    let mut max_late = Duration::ZERO;
+    let mut max_send_ns = 0;
+    stats
+        .effective_spin_ns
+        .store(spin_lead.as_nanos() as u64, Ordering::Relaxed);
     let payload_mode = cfg.payload_mode;
     let long_gap_threshold_ns =
         ((interval.as_nanos() as f64) * cfg.long_gap_multiplier).min(u64::MAX as f64) as u64;
@@ -554,7 +633,16 @@ pub fn run_pacer_with_stats_strict(
                         sleep_dur = until_stop;
                     }
                 }
-                sleep_precise(sleep_dur.min(Duration::from_millis(25)));
+                let sleep = sleep_dur.min(Duration::from_millis(25));
+                sleep_precise(sleep);
+                let late = now.elapsed().saturating_sub(sleep);
+                max_late = max_late.max(late);
+                if let Some(policy) = &mut adaptive {
+                    spin_lead = policy.observe(spin_lead, late);
+                    stats
+                        .effective_spin_ns
+                        .store(spin_lead.as_nanos() as u64, Ordering::Relaxed);
+                }
             } else {
                 std::hint::spin_loop();
             }
@@ -601,6 +689,7 @@ pub fn run_pacer_with_stats_strict(
             .as_nanos()
             .min(u64::MAX as u128) as u64;
 
+        max_send_ns = max_send_ns.max(send_ns);
         match send_res {
             Ok(n) => {
                 local_sent += 1;
@@ -716,6 +805,9 @@ pub fn run_pacer_with_stats_strict(
         wire_bytes: cfg.wire_bytes,
         dscp_hex: cfg.dscp.tos_hex(),
         applied_tos_hex: format!("0x{:02x}", applied_tos),
+        adaptive_fallback: adaptive.is_some_and(|p| p.fallback),
+        max_sleep_late_us: max_late.as_secs_f64() * 1e6,
+        max_send_us: max_send_ns as f64 / 1000.,
         spin_lead_us: spin_lead.as_nanos() as f64 / 1000.0,
         qos_elevated,
         bg_throttled,
