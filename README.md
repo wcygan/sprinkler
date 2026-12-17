@@ -6,6 +6,8 @@ Built for precision network latency diagnostics, DOCSIS/MAC grant-continuity tes
 
 **One shared sender** — [Run the supervised service](docs/service.md). [Install the controller from source](#install-the-controller-from-source). [Verify benchmark windows and compare spin policies or packet rates](docs/measurement.md).
 
+**Packet spacing experiment** — [Check or rehearse a finite even/grouped crossover](docs/spacing.md). The normal service keeps its constant pacing.
+
 **Live terminal dashboard** — real-time throughput, inter-packet gap sparkline, and health telemetry while `sprinkler run` paces traffic:
 
 ![sprinkler live terminal dashboard](docs/tui-preview.png)

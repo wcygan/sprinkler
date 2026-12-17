@@ -1,4 +1,5 @@
 mod service;
+mod spacing;
 use std::io::{self, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -70,6 +71,10 @@ enum Command {
     },
     /// Run the one-way UDP pacer using sprinkler.toml (plus optional CLI overrides).
     Run(RunArgs),
+    /// Validate or execute the finite even/grouped packet timing experiment.
+    Spacing(spacing::Args),
+    /// Write per-packet receive metadata for a finite spacing session.
+    SpacingReceive(spacing::Receive),
     /// Validate sprinkler.toml, print resolved effective config and exact wire bitrate.
     Check(CheckArgs),
     /// Opt-in pre-flight check for ICMP Port Unreachable or unexpected UDP replies.
@@ -438,6 +443,10 @@ fn main() -> ExitCode {
                     service::Role::Monitor
                 },
             ))
+        }
+        Command::Spacing(args) => spacing::dispatch(|| spacing::send(args, install_signal_flag())),
+        Command::SpacingReceive(args) => {
+            spacing::dispatch(|| spacing::receive(args, install_signal_flag()))
         }
         Command::Check(args) => handle_check(args),
         Command::Run(args) => handle_run(args),
